@@ -444,8 +444,9 @@ lazy_static! {
 /// =====================
 ///
 /// Run with `--stats INTERVAL` to enable stats monitoring. There is
-/// also an scx_stat server listening on /var/run/scx/root/stat that can
-/// be monitored by running `scx_layered --monitor INTERVAL` separately.
+/// also an scx_stats server listening under the stats base path
+/// (`SCX_STATS_BASE_PATH`, default `/var/run/scx`) that can be monitored
+/// by running `scx_layered --monitor INTERVAL` separately.
 ///
 ///   ```bash
 ///   $ scx_layered --monitor 1
