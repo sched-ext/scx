@@ -135,6 +135,7 @@ enum consts_internal {
 
 	LAVD_LB_NEAR_DIST		= 1,	/* force stealing scans only the nearest distance */
 	LAVD_FORCE_STEAL_BACKOFF_NS	= 1000000ULL,	/* 1 ms */
+	LAVD_NUMA_IMB_MIN		= 2,	/* idle CPU lead a new process ignores */
 
 	LAVD_FUTEX_OP_INVALID		= -1,
 };
@@ -169,9 +170,11 @@ enum consts_flags {
 	LAVD_FLAG_DOMAIN_PINNED		= (0x1 << 15), /* task's cpumask is confined to a single compute domain */
 	LAVD_FLAG_IS_EFFECTIVELY_PINNED	= (0x1 << 16), /* effective cpumask weight is 1 (permanent or migrate-disable) */
 	LAVD_FLAG_WARM_CPU		= (0x1 << 17), /* wait on the previous CPU: enqueue on its per-CPU DSQ */
+	LAVD_FLAG_MIGRATION_NUMA	= (0x1 << 18), /* just exec'ed: the next pick may start it on another NUMA node */
 };
 
-#define LAVD_MASK_MIGRATION		(LAVD_FLAG_MIGRATION_AGGRESSIVE)
+#define LAVD_MASK_MIGRATION		(LAVD_FLAG_MIGRATION_AGGRESSIVE | \
+					 LAVD_FLAG_MIGRATION_NUMA)
 
 /*
  * Suffix convention for time-related variables
@@ -619,6 +622,7 @@ extern const volatile bool	no_wake_sync;
 extern const volatile bool	no_slice_boost;
 extern const volatile u8	verbose;
 extern const volatile u8	numa_on; /* keep tasks on their NUMA home node */
+extern const volatile u32	numa_imb_nr; /* tasks a node runs before a new process looks elsewhere */
 
 #define debugln(fmt, ...)						\
 ({									\

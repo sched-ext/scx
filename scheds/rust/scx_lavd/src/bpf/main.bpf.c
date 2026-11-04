@@ -241,6 +241,7 @@ struct numa_ctx		numa_ctxs[LAVD_NUMA_ID_MAX];
 
 /* Keep tasks on their NUMA home node; set when more than one node has CPUs. */
 const volatile u8	numa_on = 0;
+const volatile u32	numa_imb_nr = 1;
 
 /*
  * Skip periodic load balancing when average system utilization is below this
@@ -1332,6 +1333,15 @@ void consume_prev(struct task_struct *prev, task_ctx *taskc_prev, struct cpu_ctx
 		return;
 
 	/*
+	 * A task that has just exec'ed is not kept: with its slice left at
+	 * zero the kernel enqueues it again, and the pick may start it on
+	 * another NUMA node.
+	 */
+	if (unlikely(test_task_flag(taskc_prev, LAVD_FLAG_MIGRATION_NUMA)) &&
+	    !is_migration_disabled(prev))
+		return;
+
+	/*
 	 * Update stats, then recheck the cpu.max throttle before recalculating
 	 * the time slice. Both run cache-only: ops.dispatch() operates on the
 	 * CPU, not on @prev, so scx_bpf_task_cgroup() must not run here. A cold
@@ -1825,6 +1835,13 @@ void BPF_STRUCT_OPS(lavd_running, struct task_struct *p)
 		scx_bpf_error("Failed to lookup context for task %d", p->pid);
 		return;
 	}
+
+	/*
+	 * A new task makes its home where it first runs. A kernel thread
+	 * has no memory of its own to stay near.
+	 */
+	if (numa_on && get_task_home_node(taskc) < 0 && !is_kernel_task(p))
+		set_task_home_node(taskc, cpu_to_numa_id(cpuc->cpu_id));
 
 	unaccount_queued_load(taskc);
 	unaccount_queued_load_pcpu(taskc);
@@ -2440,6 +2457,9 @@ s32 BPF_STRUCT_OPS_SLEEPABLE(lavd_init_task, struct task_struct *p,
 	taskc->cpu_heat = 0;
 	taskc->last_stopping_clk = scx_bpf_now();
 	set_task_home_node(taskc, NUMA_NO_NODE);
+	/* At attach the memory was first touched where the task is. */
+	if (numa_on && !args->fork && !is_kernel_task(p))
+		set_task_home_node(taskc, cpu_to_numa_id(scx_bpf_task_cpu(p)));
 
 	bpf_rcu_read_lock();
 	set_affinity_flags(taskc, p->cpus_ptr);
@@ -3055,17 +3075,22 @@ int set_aggressive_migration(void)
 	struct cpdom_ctx *cpdc;
 	struct cpu_ctx *cpuc;
 	task_ctx *taskc;
+	bool kick = false;
 	u32 cpu;
 
 	/*
-	 * When a task is about to call execv() and the current CPU is
+	 * When a task has called execv() and the current CPU is
 	 * overloaded (is_stealee), set the LAVD_FLAG_MIGRATION_AGGRESSIVE
 	 * flag and preempt itself to trigger aggressive migration right
 	 * now.
 	 *
+	 * The exec has also dropped the task's address space, so the task
+	 * may start over on another NUMA node as a new process may: set the
+	 * LAVD_FLAG_MIGRATION_NUMA flag and preempt itself, so that the pick
+	 * weighs the nodes, see pick_idle_cpu_at_fork().
+	 *
 	 * Self-preemption is not cheap because it issues a self-IPI.
-	 * We assume calling execve() is rare and we send an IPI only when
-	 * the domain is overloaded, so it should be okay.
+	 * We assume calling execve() is rare, so it should be okay.
 	 */
 	if (nr_cpdoms == 1)
 		return 0;
@@ -3075,26 +3100,44 @@ int set_aggressive_migration(void)
 	if (cpuc &&
 	    (curr = bpf_get_current_task_btf()) &&
 	    (taskc = find_task_ctx(curr)) &&
-	    (cpdc = MEMBER_VPTR(cpdom_ctxs, [cpuc->cpdom_id])) &&
-	    READ_ONCE(cpdc->is_stealee)) {
-		set_task_flag(taskc, LAVD_FLAG_MIGRATION_AGGRESSIVE);
-		scx_bpf_kick_cpu(cpu, SCX_KICK_PREEMPT);
+	    (cpdc = MEMBER_VPTR(cpdom_ctxs, [cpuc->cpdom_id]))) {
+		if (READ_ONCE(cpdc->is_stealee)) {
+			set_task_flag(taskc, LAVD_FLAG_MIGRATION_AGGRESSIVE);
+			kick = true;
+		}
+		if (numa_on) {
+			set_task_flag(taskc, LAVD_FLAG_MIGRATION_NUMA);
+			kick = true;
+		}
+		if (kick)
+			scx_bpf_kick_cpu(cpu, SCX_KICK_PREEMPT);
 	}
 	return 0;
 }
 
-SEC("?tracepoint/syscalls/sys_enter_execve")
-int BPF_PROG(cond_hook_sys_enter_execve)
+/*
+ * An exec drops the old address space. The new one is first touched on
+ * the CPU the exec runs on, so that becomes the home. Runs as the task
+ * that has exec'ed.
+ *
+ * This is a perf-style tracepoint program: the kernel runs it with
+ * preemption disabled, so the self-kick of set_aggressive_migration() is
+ * taken once it has returned. It returns 1, or perf would no longer see
+ * the tracepoint.
+ */
+SEC("?tracepoint/sched/sched_process_exec")
+int BPF_PROG(lavd_sched_process_exec)
 {
-	set_aggressive_migration();
-	return 0;
-}
+	struct task_struct *p = bpf_get_current_task_btf();
+	task_ctx *taskc;
 
-SEC("?tracepoint/syscalls/sys_enter_execveat")
-int BPF_PROG(cond_hook_sys_enter_execveat)
-{
+	if (!p || !(taskc = find_task_ctx(p)))
+		return 1;
+
+	if (numa_on)
+		set_task_home_node(taskc, cpu_to_numa_id(bpf_get_smp_processor_id()));
 	set_aggressive_migration();
-	return 0;
+	return 1;
 }
 
 SCX_OPS_DEFINE(lavd_ops,
