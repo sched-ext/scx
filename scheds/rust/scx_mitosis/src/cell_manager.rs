@@ -1128,6 +1128,11 @@ impl CellManager {
         self.enforced_holdout.load(Ordering::Relaxed)
     }
 
+    /// Number of CPUs split between the cells.
+    pub fn nr_cpus(&self) -> usize {
+        self.all_cpus.weight()
+    }
+
     fn should_exclude(&self, path: &Path) -> bool {
         path.file_name()
             .and_then(|n| n.to_str())
@@ -1379,8 +1384,9 @@ impl CellManager {
 
     /// Compute CPU assignments weighted by per-cell demand.
     ///
-    /// `cell_demands` maps cell_id -> smoothed_util_pct. All active cells must be
-    /// present in the map; missing entries or negative weights are errors.
+    /// `cell_demands` maps cell_id -> the cell's weight in the split. All active
+    /// cells must be present in the map; missing entries or negative weights
+    /// are errors.
     ///
     /// If `compute_borrowable` is true, each assignment includes a borrowable cpumask
     /// (all system CPUs minus the cell's own, intersected with cpuset if present).
