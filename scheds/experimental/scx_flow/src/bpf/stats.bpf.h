@@ -10,10 +10,11 @@
  * time on when nothing else does while tasks wait. With --helicoprion,
  * every tenth run also closes the cgroup period that the busy tasks count
  * into, and decides from it whether cgroups compete for the CPUs. With
- * --performance, it also tells which CPUs have been busy lately, and the
- * tasks in the strands of the LLCs count as queued, see helix.bpf.h. The
- * timer only looks at the online CPUs, since the scheduler is loaded again
- * whenever a CPU comes or goes.
+ * --performance, it also tells which CPUs have been busy lately. When the
+ * CPUs differ in capacity, the performance target of an idle CPU is scaled
+ * to its capacity, see flow_cpuperf_idle(). The timer only looks at the
+ * online CPUs, since the scheduler is loaded again whenever a CPU comes or
+ * goes.
  *
  * Copyright (c) 2026 Galih Tama <galpt@v.recipes>
  */
@@ -22,7 +23,6 @@
 
 #include "maps.bpf.h"
 #include "fair.bpf.h"
-#include "helix.bpf.h"
 
 enum flow_timer_clock {
 	FLOW_CLOCK_BOOTTIME	= 7,
@@ -63,12 +63,26 @@ static __always_inline void flow_cpuperf_commit(s32 cpu, struct flow_cpu_state *
 }
 
 /*
+ * The performance target of @cpu once it is idle: half of what it can do.
+ * The kernel weighs a target against the capacity of the CPU, so on a CPU
+ * of less than full capacity, half of SCX_CPUPERF_ONE would ask for more
+ * than half, or for everything on the slowest cores. A busy CPU asks for
+ * SCX_CPUPERF_ONE, which is the highest level of any CPU.
+ */
+static __always_inline u32 flow_cpuperf_idle(s32 cpu)
+{
+	if (!flow_hybrid)
+		return FLOW_CPUPERF_IDLE;
+	return flow_max(scx_bpf_cpuperf_cap(cpu) / 2, 1);
+}
+
+/*
  * Move the system virtual time up to @vtime. A compare-and-swap keeps it
  * from going backward when several CPUs update it at once.
  */
 static void flow_advance_vtime_now(u64 vtime)
 {
-	u64 now = READ_ONCE(flow_clock.vtime_now);
+	u64 now = flow_vtime_now();
 	u32 i;
 
 	bpf_for(i, 0, FLOW_CLOCK_RETRIES) {
@@ -127,7 +141,7 @@ static void flow_update_lat_cri(u64 avg_lat, u64 max_lat)
 
 /*
  * With --performance, keep a running average of the share of each period
- * in which the CPU of @cs had a task to run, with a gain of 1/8, where
+ * in which the CPU of @m had a task to run, with a gain of 1/8, where
  * FLOW_UTIL_ONE stands for the whole period. The CPU counts as busy once
  * the average reaches FLOW_UTIL_BUSY and until it drops below
  * FLOW_UTIL_IDLE, so that it does not flip between the two with every
@@ -135,24 +149,27 @@ static void flow_update_lat_cri(u64 avg_lat, u64 max_lat)
  * that take time to leave, see pmqos.rs. @idle_start is when the CPU last
  * ran out of work, zero if it has a task now.
  */
-static void flow_track_busy(struct flow_cpu_state *cs, u64 idle_start, u64 now)
+static void flow_track_busy(struct flow_cpu_meter *m, u64 idle_start, u64 now)
 {
-	u64 idle = READ_ONCE(cs->idle_ns), idled, busy;
+	u64 idle = READ_ONCE(m->idle_ns), idled, busy;
 	u32 util;
 
 	if (idle_start && time_after(now, idle_start))
 		idle += now - idle_start;
-	/* An ops.running() between the two reads above makes idle smaller than last time. */
-	idled = time_after(idle, cs->idle_seen) ? idle - cs->idle_seen : 0;
-	cs->idle_seen = idle;
+	/*
+	 * An ops.running() between the two reads above makes idle smaller than
+	 * last time.
+	 */
+	idled = time_after(idle, m->idle_seen) ? idle - m->idle_seen : 0;
+	m->idle_seen = idle;
 	busy = FLOW_STAT_INTERVAL_NS - flow_min(idled, FLOW_STAT_INTERVAL_NS);
 
-	util = cs->util - (cs->util >> 3) + ((busy * FLOW_UTIL_ONE / FLOW_STAT_INTERVAL_NS) >> 3);
-	cs->util = util;
+	util = m->util - (m->util >> 3) + ((busy * FLOW_UTIL_ONE / FLOW_STAT_INTERVAL_NS) >> 3);
+	m->util = util;
 	if (util >= FLOW_UTIL_BUSY)
-		WRITE_ONCE(cs->shallow, 1);
+		WRITE_ONCE(m->shallow, 1);
 	else if (util < FLOW_UTIL_IDLE)
-		WRITE_ONCE(cs->shallow, 0);
+		WRITE_ONCE(m->shallow, 0);
 }
 
 /*
@@ -174,7 +191,10 @@ __hidden int flow_sample_cpu(u32 cpu, u64 now)
 	if (lat > flow_period.max_lat_cri)
 		flow_period.max_lat_cri = lat;
 
-	/* A CPU idle since an earlier period counts as idle, though it did not go idle again. */
+	/*
+	 * A CPU idle since an earlier period counts as idle, though it did not
+	 * go idle again.
+	 */
 	if (flow_helicoprion) {
 		u32 idled = __atomic_exchange_n(&cs->idled, 0, __ATOMIC_RELAXED);
 		bool idle = READ_ONCE(cs->idle_start_clk);
@@ -183,16 +203,16 @@ __hidden int flow_sample_cpu(u32 cpu, u64 now)
 		WRITE_ONCE(cs->busy, !idled && !idle);
 	}
 
-	q = scx_bpf_dsq_nr_queued(FLOW_CPU_DSQ_BASE + cpu);
+	q = scx_bpf_dsq_nr_queued(flow_cpu_dsq(cpu));
 	flow_period.llc_nr_queued[flow_llc_of(cpu)] += q;
 	flow_period.nr_queued += q;
 
 	idle_start = READ_ONCE(cs->idle_start_clk);
 	if (flow_performance)
-		flow_track_busy(cs, idle_start, now);
+		flow_track_busy(&cs->meter, idle_start, now);
 	if (idle_start && now - idle_start >= FLOW_STAT_INTERVAL_NS &&
-	    READ_ONCE(cs->cpuperf_cur) != FLOW_CPUPERF_IDLE && flow_cpu_runs_idle(cpu))
-		flow_cpuperf_commit(cpu, cs, FLOW_CPUPERF_IDLE, now);
+	    READ_ONCE(cs->cpuperf_cur) != flow_cpuperf_idle(cpu) && flow_cpu_runs_idle(cpu))
+		flow_cpuperf_commit(cpu, cs, flow_cpuperf_idle(cpu), now);
 	return 0;
 }
 
@@ -222,11 +242,11 @@ static void flow_roll_cgrp_period(void)
  */
 static void flow_unfreeze_vtime(u64 nr_queued)
 {
-	u64 vtime = READ_ONCE(flow_clock.vtime_now);
+	u64 vtime = flow_vtime_now();
 
 	if (vtime == flow_stat_vtime && nr_queued)
 		flow_advance_vtime_now(vtime + FLOW_STAT_INTERVAL_NS);
-	flow_stat_vtime = READ_ONCE(flow_clock.vtime_now);
+	flow_stat_vtime = flow_vtime_now();
 }
 
 static int flow_stat_timer_fn(void *map, int *key, struct bpf_timer *timer)
@@ -248,7 +268,7 @@ static int flow_stat_timer_fn(void *map, int *key, struct bpf_timer *timer)
 
 		if (i >= FLOW_MAX_LLCS)
 			break;
-		q = scx_bpf_dsq_nr_queued(FLOW_LLC_DSQ_BASE + i) + flow_helix_queued(i);
+		q = scx_bpf_dsq_nr_queued(flow_llc_dsq(i));
 		WRITE_ONCE(flow_llc_nr_queued[i], flow_period.llc_nr_queued[i] + q);
 		flow_period.nr_queued += q;
 	}

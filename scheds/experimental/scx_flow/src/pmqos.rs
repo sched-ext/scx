@@ -50,45 +50,6 @@ fn parse_saved(saved: &str) -> Vec<(&str, &str)> {
         .collect()
 }
 
-/// Remove SAVED_LIMITS, and its directory once nothing else is in it.
-fn forget_saved_limits() {
-    let path = Path::new(SAVED_LIMITS);
-    if let Err(e) = fs::remove_file(path) {
-        warn!("failed to remove {SAVED_LIMITS}: {e}");
-    }
-    if let Some(dir) = path.parent() {
-        let _ = fs::remove_dir(dir);
-    }
-}
-
-/// Write back the limits that a scheduler which was killed left behind.
-/// The file is kept if any of them cannot be written back.
-pub fn restore_saved_limits() {
-    let Ok(saved) = fs::read_to_string(SAVED_LIMITS) else {
-        return;
-    };
-    let mut restored = 0;
-    let mut failed = false;
-    for (path, old) in parse_saved(&saved) {
-        if fs::read_to_string(path).is_ok_and(|cur| cur.trim() == old) {
-            continue;
-        }
-        match fs::write(path, old) {
-            Ok(()) => restored += 1,
-            Err(e) => {
-                warn!("failed to restore {old} in {path}: {e}");
-                failed = true;
-            }
-        }
-    }
-    if restored > 0 {
-        info!("restored the idle state limits of {restored} CPUs left behind by an earlier run");
-    }
-    if !failed {
-        forget_saved_limits();
-    }
-}
-
 struct CpuLimit {
     cpu: usize,
     path: String,
@@ -98,6 +59,19 @@ struct CpuLimit {
 }
 
 impl CpuLimit {
+    /// The limit of @cpu as it is now, or None if the CPU has no limit file.
+    fn read(cpu: usize) -> Option<Self> {
+        let path = limit_path(cpu);
+        let old = fs::read_to_string(&path).ok()?.trim().to_string();
+
+        Some(Self {
+            cpu,
+            path,
+            old,
+            limited: false,
+        })
+    }
+
     /// Apply the busy limit or the old one. Returns whether it holds now.
     fn set(&mut self, limited: bool) -> bool {
         if self.limited == limited {
@@ -124,6 +98,47 @@ pub struct IdleLimits {
 }
 
 impl IdleLimits {
+    /// Remove SAVED_LIMITS, and its directory once nothing else is in it.
+    fn forget_saved() {
+        let path = Path::new(SAVED_LIMITS);
+        if let Err(e) = fs::remove_file(path) {
+            warn!("failed to remove {SAVED_LIMITS}: {e}");
+        }
+        if let Some(dir) = path.parent() {
+            let _ = fs::remove_dir(dir);
+        }
+    }
+
+    /// Write back the limits that a scheduler which was killed left behind.
+    /// The file is kept if any of them cannot be written back.
+    pub fn restore_saved() {
+        let Ok(saved) = fs::read_to_string(SAVED_LIMITS) else {
+            return;
+        };
+        let mut restored = 0;
+        let mut failed = false;
+        for (path, old) in parse_saved(&saved) {
+            if fs::read_to_string(path).is_ok_and(|cur| cur.trim() == old) {
+                continue;
+            }
+            match fs::write(path, old) {
+                Ok(()) => restored += 1,
+                Err(e) => {
+                    warn!("failed to restore {old} in {path}: {e}");
+                    failed = true;
+                }
+            }
+        }
+        if restored > 0 {
+            info!(
+                "restored the idle state limits of {restored} CPUs left behind by an earlier run"
+            );
+        }
+        if !failed {
+            Self::forget_saved();
+        }
+    }
+
     /// Prepare to limit @cpus. CPUs without a limit file are left alone, and
     /// so is every CPU if the old limits cannot be saved, or if an earlier
     /// run left limits behind that could not be written back. The current
@@ -135,19 +150,7 @@ impl IdleLimits {
             );
             return Self { cpus: Vec::new() };
         }
-        let mut cpus: Vec<CpuLimit> = cpus
-            .into_iter()
-            .filter_map(|cpu| {
-                let path = limit_path(cpu);
-                let old = fs::read_to_string(&path).ok()?.trim().to_string();
-                Some(CpuLimit {
-                    cpu,
-                    path,
-                    old,
-                    limited: false,
-                })
-            })
-            .collect();
+        let mut cpus: Vec<CpuLimit> = cpus.into_iter().filter_map(CpuLimit::read).collect();
         let saved: String = cpus
             .iter()
             .map(|c| format!("{} {}\n", c.path, c.old))
@@ -185,7 +188,7 @@ impl Drop for IdleLimits {
             restored &= c.set(false);
         }
         if restored {
-            forget_saved_limits();
+            Self::forget_saved();
         }
     }
 }

@@ -6,6 +6,7 @@ mod bpf_skel;
 pub use bpf_skel::*;
 pub mod bpf_intf;
 pub mod cache;
+pub mod capacity;
 pub mod cli;
 pub mod metrics;
 pub mod pmqos;
@@ -36,18 +37,14 @@ fn main() -> Result<()> {
         return Ok(());
     }
     if opts.help_stats {
-        stats::server_data().describe_meta(&mut std::io::stdout(), Some(&["Metrics"]))?;
+        stats::Metrics::server_data().describe_meta(&mut std::io::stdout(), Some(&["Metrics"]))?;
         return Ok(());
     }
 
     cli::init_logging(opts.verbose)?;
     info!("{} {}", cli::SCHEDULER_NAME, cli::full_version());
-    if opts.helicoprion {
-        info!(
-            "The --helicoprion mode is for research into whether it benefits users more than \
-             running without it. User feedback may be shared with other developers to help \
-             improve other schedulers and, where possible, the helicoprion benchmark itself."
-        );
+    if let Some(notice) = opts.mode().startup_notice() {
+        info!("{notice}");
     }
-    run::drive(&opts)
+    run::Scheduler::drive(&opts)
 }

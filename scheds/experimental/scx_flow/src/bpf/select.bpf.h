@@ -5,7 +5,13 @@
  * The kernel's idle CPU picker already walks the topology in the order
  * flow wants: the previous CPU if its core is fully idle, a fully idle
  * core in the same LLC, then in the same node, then anywhere, and only
- * then partially idle cores. Flow adds two steps in front of it.
+ * then partially idle cores. Flow adds up to three steps in front of it.
+ *
+ * When the CPUs differ in capacity, tasks that are more latency critical
+ * than most try the fastest CPUs first and tasks that compute for long
+ * try the slowest first, see flow_pick_by_capacity(). The picker knows
+ * nothing about capacities, and on its own it would keep a task on the
+ * kind of core it last ran on.
  *
  * On a CPU whose LLCs differ in size, a latency critical task that last
  * ran outside of the largest LLC first tries a fully idle core in it, so
@@ -47,8 +53,110 @@ static __always_inline void flow_tag_wakeup(struct flow_task_ctx *t, u64 wake_fl
 static bool flow_wants_big_cache(const struct flow_task_ctx *t, s32 prev_cpu)
 {
 	return flow_has_big_cache &&
-	       t->lat_cri >= READ_ONCE(flow_sys_stat.avg_lat_cri) &&
+	       t->lat_cri >= flow_avg_lat_cri() &&
 	       !bpf_cpumask_test_cpu(prev_cpu, cast_mask(&flow_big_cache_cpumask));
+}
+
+/* With flow_hybrid: a whole core of the fastest kind is idle. */
+static bool flow_fast_core_idle(void)
+{
+	const struct cpumask *idle = scx_bpf_get_idle_smtmask();
+	bool found;
+
+	found = bpf_cpumask_intersects(cast_mask(&flow_cap_cpumask[FLOW_CAP_TOP]), idle);
+	scx_bpf_put_idle_cpumask(idle);
+	return found;
+}
+
+/*
+ * Claim an idle CPU for @p among the fastest kind of core if @fast is set,
+ * or else among the slowest. The fastest need a whole idle core. When there
+ * are more than two kinds of core and none of that kind has one, the CPUs
+ * above the slowest kind are tried in the first case, and those below the
+ * fastest kind in the second. Returns a negative value if there is none.
+ */
+static s32 flow_pick_in_caps(struct task_struct *p, s32 prev_cpu, u64 wake_flags, bool fast)
+{
+	u32 first = fast ? FLOW_CAP_TOP : FLOW_CAP_LOW;
+	u32 second = fast ? FLOW_CAP_ABOVE_LOW : FLOW_CAP_BELOW_TOP;
+	u64 flags = fast ? SCX_PICK_IDLE_CORE : 0;
+	struct bpf_cpumask *mask = flow_cap_mask(first);
+	s32 cpu;
+
+	if (!mask)
+		return -EBUSY;
+	cpu = scx_bpf_select_cpu_and(p, prev_cpu, wake_flags, cast_mask(mask), flags);
+	if (cpu >= 0 || !flow_cap_mid)
+		return cpu;
+	mask = flow_cap_mask(second);
+	if (!mask)
+		return -EBUSY;
+	return scx_bpf_select_cpu_and(p, prev_cpu, wake_flags, cast_mask(mask), flags);
+}
+
+/* @t runs in short bursts and sleeps often. */
+static __always_inline bool flow_short_sleeper(const struct flow_task_ctx *t)
+{
+	return t->avg_runtime_ns < FLOW_SLEEPER_BURST_NS && t->wait_freq >= FLOW_SLEEPER_WAIT_HZ;
+}
+
+/*
+ * Claim an idle CPU of the capacity that suits @p, when the CPUs differ in
+ * capacity. A task that is more latency critical than most, or one that
+ * runs in short bursts and sleeps often, takes a fully idle core among the
+ * fastest CPUs, and failing that, if there are more than two kinds of
+ * core, one anywhere but among the slowest. Its bursts then end soonest,
+ * and on the faster cores it leaves its SMT sibling alone. The latency
+ * criticality alone would leave out half of a group of tasks that behave
+ * alike, such as the threads of a game that wake up for every frame, as
+ * each of them is measured against the average of all.
+ *
+ * A task whose bursts outlast a boosted slice, which counts as a hog, see
+ * flow_is_hog(), takes an idle CPU among the slowest and then anywhere but
+ * among the fastest, so that it leaves the fastest CPUs to the tasks that
+ * wake up. It only does so while no whole core of the fastest kind is
+ * idle: on a machine with little else to do, it may as well compute on a
+ * fast core, and it moves to a slower one once the fast cores fill up,
+ * see flow_hog_leaves().
+ *
+ * Returns a negative value when there is no such CPU or @p is neither
+ * kind of task. The caller then looks at every idle CPU, so that no CPU
+ * idles while a task waits.
+ */
+static s32 flow_pick_by_capacity(struct task_struct *p, const struct flow_task_ctx *t,
+				 s32 prev_cpu, u64 wake_flags)
+{
+	if (flow_burst(t) >= FLOW_SLICE_BOOST_MAX_NS) {
+		if (flow_fast_core_idle())
+			return -EBUSY;
+		return flow_pick_in_caps(p, prev_cpu, wake_flags, false);
+	}
+	if (flow_short_sleeper(t) || t->lat_cri >= flow_avg_lat_cri())
+		return flow_pick_in_caps(p, prev_cpu, wake_flags, true);
+	return -EBUSY;
+}
+
+/*
+ * With flow_hybrid: a hog that has computed for @acc since it woke up and
+ * ran out its slice on @cpu, one of the fastest CPUs, gives that CPU up
+ * for an idle slower one, as no whole core of the fastest kind is idle
+ * for the tasks that wake up. It is charged for the work it gets done
+ * there, so it loses no ground for computing more slowly. A fast core
+ * that frees up later does not draw it back, or a hog would move back and
+ * forth with every slice while one fast core is free.
+ */
+static bool flow_hog_leaves(u64 acc, s32 cpu)
+{
+	const struct cpumask *idle;
+	bool leave;
+
+	if (acc < FLOW_SLICE_BOOST_MAX_NS || !flow_cpu_valid(cpu) ||
+	    flow_capacity(cpu) != SCX_CPUPERF_ONE || flow_fast_core_idle())
+		return false;
+	idle = scx_bpf_get_idle_cpumask();
+	leave = bpf_cpumask_intersects(cast_mask(&flow_cap_cpumask[FLOW_CAP_BELOW_TOP]), idle);
+	scx_bpf_put_idle_cpumask(idle);
+	return leave;
 }
 
 /* Claim an idle CPU for @p, or return a negative value if there is none. */
@@ -57,6 +165,11 @@ static s32 flow_pick_idle_cpu(struct task_struct *p, const struct flow_task_ctx 
 {
 	s32 cpu;
 
+	if (flow_hybrid) {
+		cpu = flow_pick_by_capacity(p, t, prev_cpu, wake_flags);
+		if (cpu >= 0)
+			return cpu;
+	}
 	if (flow_wants_big_cache(t, prev_cpu)) {
 		cpu = scx_bpf_select_cpu_and(p, prev_cpu, wake_flags,
 					     cast_mask(&flow_big_cache_cpumask),
@@ -67,7 +180,7 @@ static s32 flow_pick_idle_cpu(struct task_struct *p, const struct flow_task_ctx 
 	if (flow_nr_groups > flow_nr_llcs && flow_cpu_valid(prev_cpu)) {
 		struct bpf_cpumask *group;
 
-		group = MEMBER_VPTR(flow_group_cpumask, [flow_cpu_group[prev_cpu]]);
+		group = flow_group_mask(flow_cpu_group[prev_cpu]);
 		if (group) {
 			cpu = scx_bpf_select_cpu_and(p, prev_cpu, wake_flags,
 						     cast_mask(group), SCX_PICK_IDLE_CORE);
@@ -95,7 +208,7 @@ static __always_inline bool flow_smt_contended(s32 cpu, u64 now)
 
 	if (sib == cpu || sib >= FLOW_MAX_CPUS)
 		return false;
-	cs = &flow_cpu_states[sib];
+	cs = flow_cpu_state(sib);
 	if (READ_ONCE(cs->idle_start_clk) ||
 	    (!READ_ONCE(cs->busy) && now - READ_ONCE(cs->handoff_clk) > FLOW_SLICE_MIN_NS))
 		return false;
@@ -156,31 +269,32 @@ static bool flow_sync_handoff(struct task_struct *p, struct flow_task_ctx *t,
 
 	if (wt->sync_score < FLOW_SYNC_SCORE_MIN ||
 	    t->avg_runtime_ns >= FLOW_SYNC_WAKE_NS || wt->avg_runtime_ns >= FLOW_SYNC_WAKE_NS ||
-	    t->flags & (FLOW_FLAG_HARDIRQ_WAKEUP | FLOW_FLAG_SOFTIRQ_WAKEUP) ||
+	    flow_has_flag(t, FLOW_FLAG_HARDIRQ_WAKEUP | FLOW_FLAG_SOFTIRQ_WAKEUP) ||
 	    !flow_cpu_valid(cpu) || !flow_may_run_on(p, cpu))
 		return false;
 
 	queued = scx_bpf_dsq_nr_queued(SCX_DSQ_LOCAL);
 
-	/* The queue length is sampled, so only look at the DSQ when it was in use. */
+	/*
+	 * The queue length is sampled, so only look at the DSQ when it was in
+	 * use.
+	 */
 	llc = flow_llc_of(cpu);
-	if (READ_ONCE(flow_llc_nr_queued[llc]))
-		head = __COMPAT_scx_bpf_dsq_peek(FLOW_LLC_DSQ_BASE + llc);
+	if (flow_llc_queued(llc))
+		head = __COMPAT_scx_bpf_dsq_peek(flow_llc_dsq(llc));
 	else if (flow_smt_contended(cpu, now))
 		return false;
 
 	deadline = flow_handoff_deadline(p, t, now);
-	WRITE_ONCE(flow_cpu_states[cpu].handoff_clk, now);
+	WRITE_ONCE(flow_cpu_state(cpu)->handoff_clk, now);
 
-	if (queued || READ_ONCE(flow_cpu_states[cpu].nr_pinned) ||
-	    scx_bpf_dsq_nr_queued(FLOW_CPU_DSQ_BASE + cpu) > 0 ||
+	if (queued || flow_nr_pinned(cpu) || scx_bpf_dsq_nr_queued(flow_cpu_dsq(cpu)) > 0 ||
 	    (head && time_before(head->scx.dsq_vtime, deadline - FLOW_SLICE_MAX_NS) &&
 	     time_after(bpf_jiffies64(), head->scx.runnable_at + 1) &&
 	     bpf_cpumask_test_cpu(cpu, head->cpus_ptr))) {
-		scx_bpf_dsq_insert_vtime(p, FLOW_CPU_DSQ_BASE + cpu, FLOW_SYNC_SLICE_NS, deadline,
-					 0);
-	} else if (head && READ_ONCE(flow_sys_stat.saturated)) {
-		wt->flags |= FLOW_FLAG_YIELDED;
+		scx_bpf_dsq_insert_vtime(p, flow_cpu_dsq(cpu), FLOW_SYNC_SLICE_NS, deadline, 0);
+	} else if (head && flow_saturated()) {
+		flow_set_flag(wt, FLOW_FLAG_YIELDED);
 		scx_bpf_task_set_dsq_vtime(p, deadline);
 		scx_bpf_dsq_insert(p, SCX_DSQ_LOCAL, FLOW_SYNC_SLICE_NS, SCX_ENQ_PREEMPT);
 		return true;
@@ -230,9 +344,9 @@ static __always_inline void flow_learn_sync(struct flow_task_ctx *t)
 {
 	if (t->acc_runtime_ns >= FLOW_SYNC_WAKE_NS)
 		t->sync_score >>= 1;
-	else if (t->flags & FLOW_FLAG_WOKE)
+	else if (flow_has_flag(t, FLOW_FLAG_WOKE))
 		t->sync_score = flow_min(t->sync_score + FLOW_SYNC_SCORE_STEP, FLOW_SYNC_SCORE_MAX);
-	t->flags &= ~(FLOW_FLAG_WOKE | FLOW_FLAG_YIELDED);
+	flow_clear_flag(t, FLOW_FLAG_WOKE | FLOW_FLAG_YIELDED);
 }
 
 /*
@@ -256,8 +370,19 @@ static __always_inline void flow_wake_task(struct task_struct *p, struct flow_ta
 	if (!wt)
 		return;
 	flow_note_wakeup(t, wt, now);
-	wt->flags |= FLOW_FLAG_WOKE;
+	flow_set_flag(wt, FLOW_FLAG_WOKE);
 	t->last_waker = waker->pid;
+}
+
+/*
+ * The task running here, which wakes up another one when called from a
+ * wakeup, and its context. The context is NULL for a task without one, such
+ * as the idle task.
+ */
+static __always_inline struct flow_task_ctx *flow_waker_ctx(struct task_struct **waker)
+{
+	*waker = bpf_get_current_task_btf();
+	return flow_task_ctx(*waker);
 }
 
 /*
@@ -271,28 +396,29 @@ static __always_inline void flow_wake_task(struct task_struct *p, struct flow_ta
  */
 static __always_inline void flow_note_waker(struct task_struct *p, struct flow_task_ctx *t)
 {
-	struct task_struct *waker = bpf_get_current_task_btf();
-	struct flow_task_ctx *wt = flow_task_ctx(waker);
+	struct task_struct *waker;
+	struct flow_task_ctx *wt = flow_waker_ctx(&waker);
 
-	t->flags |= FLOW_FLAG_NOTED;
+	flow_set_flag(t, FLOW_FLAG_NOTED);
 	if (wt && waker != p)
 		flow_note_wakeup(t, wt, flow_now());
 }
 
-s32 BPF_STRUCT_OPS(flow_select_cpu, struct task_struct *p, s32 prev_cpu, u64 wake_flags)
+/*
+ * The work that a mode adds to the wakeup of @p, in one place. With queued
+ * wakeups, the waker is noted. With --helicoprion, the callbacks that are
+ * left out are done here, see flow_wake_task(), and @p may take over the CPU
+ * of its waker, which returns true with that CPU in @cpu, or claim the
+ * hardware thread next to it, which only sets @cpu.
+ */
+static __always_inline bool flow_mode_wakeup(struct task_struct *p, struct flow_task_ctx *t,
+					     u64 wake_flags, s32 *cpu)
 {
-	struct flow_task_ctx *t = flow_task_ctx(p);
-	s32 cpu = -EBUSY;
-
-	if (!t)
-		return prev_cpu;
-
-	flow_tag_wakeup(t, wake_flags);
 	if (flow_queued_wakeup && (wake_flags & SCX_WAKE_TTWU))
 		flow_note_waker(p, t);
 	if (flow_helicoprion && (wake_flags & SCX_WAKE_TTWU)) {
-		struct task_struct *waker = bpf_get_current_task_btf();
-		struct flow_task_ctx *wt = flow_task_ctx(waker);
+		struct task_struct *waker;
+		struct flow_task_ctx *wt = flow_waker_ctx(&waker);
 		u64 now = flow_now();
 		bool related;
 
@@ -309,11 +435,27 @@ s32 BPF_STRUCT_OPS(flow_select_cpu, struct task_struct *p, s32 prev_cpu, u64 wak
 
 		flow_wake_task(p, t, waker, wt, now);
 		if (related) {
-			if (flow_sync_handoff(p, t, waker, wt, now))
-				return bpf_get_smp_processor_id();
-			cpu = flow_claim_sibling(p, t, wt);
+			if (flow_sync_handoff(p, t, waker, wt, now)) {
+				*cpu = bpf_get_smp_processor_id();
+				return true;
+			}
+			*cpu = flow_claim_sibling(p, t, wt);
 		}
 	}
+	return false;
+}
+
+s32 BPF_STRUCT_OPS(flow_select_cpu, struct task_struct *p, s32 prev_cpu, u64 wake_flags)
+{
+	struct flow_task_ctx *t = flow_task_ctx(p);
+	s32 cpu = -EBUSY;
+
+	if (!t)
+		return prev_cpu;
+
+	flow_tag_wakeup(t, wake_flags);
+	if (flow_mode_wakeup(p, t, wake_flags, &cpu))
+		return cpu;
 
 	if (cpu < 0)
 		cpu = flow_pick_idle_cpu(p, t, prev_cpu, wake_flags);
