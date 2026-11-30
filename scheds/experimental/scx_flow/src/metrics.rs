@@ -18,72 +18,81 @@ use crate::stats::Metrics;
 const NR_STATS: usize = bpf_intf::flow_stat_idx_FLOW_NR_STATS as usize;
 
 /// Counters of one CPU, indexed by `enum flow_stat_idx`.
-fn parse_cpu_stats(val: &[u8]) -> [u64; NR_STATS] {
-    let mut cnt = [0u64; NR_STATS];
+struct CpuCounters([u64; NR_STATS]);
 
-    for (slot, bytes) in cnt.iter_mut().zip(val.as_chunks::<8>().0) {
-        *slot = u64::from_ne_bytes(*bytes);
-    }
-    cnt
-}
+impl CpuCounters {
+    /// The counters from the raw per-CPU value of the BPF map. A value that
+    /// is too short leaves the rest at zero.
+    fn parse(val: &[u8]) -> Self {
+        let mut cnt = [0u64; NR_STATS];
 
-fn add_cpu_stats(row: &mut Metrics, cnt: &[u64; NR_STATS]) {
-    let get = |idx: bpf_intf::flow_stat_idx| cnt[idx as usize];
-
-    row.add(&Metrics {
-        queued: 0,
-        dispatched: get(bpf_intf::flow_stat_idx_FLOW_STAT_DISPATCHED),
-        direct: get(bpf_intf::flow_stat_idx_FLOW_STAT_DIRECT),
-        steal: get(bpf_intf::flow_stat_idx_FLOW_STAT_STEAL),
-        fallback: get(bpf_intf::flow_stat_idx_FLOW_STAT_FALLBACK),
-        kick_idle: get(bpf_intf::flow_stat_idx_FLOW_STAT_KICK_IDLE),
-        kick_preempt: get(bpf_intf::flow_stat_idx_FLOW_STAT_KICK_PREEMPT),
-        keep: get(bpf_intf::flow_stat_idx_FLOW_STAT_KEEP),
-        preempted: get(bpf_intf::flow_stat_idx_FLOW_STAT_PREEMPTED),
-        helix: get(bpf_intf::flow_stat_idx_FLOW_STAT_HELIX),
-    });
-}
-
-/// Counters of each LLC, indexed by the LLC id of the BPF program.
-pub fn collect_per_llc(skel: &BpfSkel<'_>) -> Vec<Metrics> {
-    let (Some(rodata), Some(bss)) = (skel.maps.rodata_data.as_ref(), skel.maps.bss_data.as_ref())
-    else {
-        warn!("BPF global data is not mapped");
-        return Vec::new();
-    };
-    let mut rows = vec![Metrics::default(); rodata.flow_nr_llcs as usize];
-
-    for (row, queued) in rows.iter_mut().zip(bss.flow_llc_nr_queued.iter()) {
-        row.queued = *queued;
+        for (slot, bytes) in cnt.iter_mut().zip(val.as_chunks::<8>().0) {
+            *slot = u64::from_ne_bytes(*bytes);
+        }
+        Self(cnt)
     }
 
-    match skel
-        .maps
-        .cpu_stats
-        .lookup_percpu(&0u32.to_ne_bytes(), MapFlags::ANY)
-    {
-        Ok(Some(per_cpu)) => {
-            for (cpu, val) in per_cpu.iter().enumerate() {
-                let llc = rodata.flow_cpu_llc.get(cpu).copied().unwrap_or(0) as usize;
-                if let Some(row) = rows.get_mut(llc) {
-                    add_cpu_stats(row, &parse_cpu_stats(val));
+    /// The counters as statistics. The queue length is not a counter.
+    fn metrics(&self) -> Metrics {
+        let get = |idx: bpf_intf::flow_stat_idx| self.0[idx as usize];
+
+        Metrics {
+            queued: 0,
+            dispatched: get(bpf_intf::flow_stat_idx_FLOW_STAT_DISPATCHED),
+            direct: get(bpf_intf::flow_stat_idx_FLOW_STAT_DIRECT),
+            steal: get(bpf_intf::flow_stat_idx_FLOW_STAT_STEAL),
+            fallback: get(bpf_intf::flow_stat_idx_FLOW_STAT_FALLBACK),
+            kick_idle: get(bpf_intf::flow_stat_idx_FLOW_STAT_KICK_IDLE),
+            kick_preempt: get(bpf_intf::flow_stat_idx_FLOW_STAT_KICK_PREEMPT),
+            keep: get(bpf_intf::flow_stat_idx_FLOW_STAT_KEEP),
+            preempted: get(bpf_intf::flow_stat_idx_FLOW_STAT_PREEMPTED),
+        }
+    }
+}
+
+impl Metrics {
+    /// Counters of each LLC, indexed by the LLC id of the BPF program.
+    pub fn read_per_llc(skel: &BpfSkel<'_>) -> Vec<Self> {
+        let (Some(rodata), Some(bss)) =
+            (skel.maps.rodata_data.as_ref(), skel.maps.bss_data.as_ref())
+        else {
+            warn!("BPF global data is not mapped");
+            return Vec::new();
+        };
+        let mut rows = vec![Self::default(); rodata.flow_nr_llcs as usize];
+
+        for (row, queued) in rows.iter_mut().zip(bss.flow_llc_nr_queued.iter()) {
+            row.queued = *queued;
+        }
+
+        match skel
+            .maps
+            .cpu_stats
+            .lookup_percpu(&0u32.to_ne_bytes(), MapFlags::ANY)
+        {
+            Ok(Some(per_cpu)) => {
+                for (cpu, val) in per_cpu.iter().enumerate() {
+                    let llc = rodata.flow_cpu_llc.get(cpu).copied().unwrap_or(0) as usize;
+                    if let Some(row) = rows.get_mut(llc) {
+                        row.add(&CpuCounters::parse(val).metrics());
+                    }
                 }
             }
+            Ok(None) => {}
+            Err(e) => warn!("failed to read the CPU counters: {e:#}"),
         }
-        Ok(None) => {}
-        Err(e) => warn!("failed to read the CPU counters: {e:#}"),
+        rows
     }
-    rows
-}
 
-/// Counters summed over all LLCs.
-pub fn collect(skel: &BpfSkel<'_>) -> Metrics {
-    collect_per_llc(skel)
-        .iter()
-        .fold(Metrics::default(), |mut total, row| {
-            total.add(row);
-            total
-        })
+    /// Counters summed over all LLCs.
+    pub fn read(skel: &BpfSkel<'_>) -> Self {
+        Self::read_per_llc(skel)
+            .iter()
+            .fold(Self::default(), |mut total, row| {
+                total.add(row);
+                total
+            })
+    }
 }
 
 #[cfg(test)]
@@ -96,9 +105,8 @@ mod tests {
         for i in 0..NR_STATS as u64 {
             val.extend_from_slice(&(i + 1).to_ne_bytes());
         }
-        let cnt = parse_cpu_stats(&val);
         let mut row = Metrics::default();
-        add_cpu_stats(&mut row, &cnt);
+        row.add(&CpuCounters::parse(&val).metrics());
 
         assert_eq!(
             row.dispatched,
@@ -108,17 +116,13 @@ mod tests {
             row.preempted,
             1 + bpf_intf::flow_stat_idx_FLOW_STAT_PREEMPTED as u64
         );
-        assert_eq!(
-            row.helix,
-            1 + bpf_intf::flow_stat_idx_FLOW_STAT_HELIX as u64
-        );
         assert_eq!(row.queued, 0);
     }
 
     #[test]
     fn short_values_leave_zeros() {
-        let cnt = parse_cpu_stats(&7u64.to_ne_bytes());
-        assert_eq!(cnt[0], 7);
-        assert!(cnt[1..].iter().all(|c| *c == 0));
+        let cnt = CpuCounters::parse(&7u64.to_ne_bytes());
+        assert_eq!(cnt.0[0], 7);
+        assert!(cnt.0[1..].iter().all(|c| *c == 0));
     }
 }

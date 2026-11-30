@@ -5844,7 +5844,7 @@ dependencies = [
 
 [[package]]
 name = "scx_flow"
-version = "5.3.5"
+version = "5.3.9"
 dependencies = [
  "anyhow",
  "clap",

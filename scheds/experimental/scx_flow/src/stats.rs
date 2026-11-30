@@ -39,15 +39,13 @@ pub struct Metrics {
     pub keep: u64,
     #[stat(desc = "Tasks stopped while still runnable")]
     pub preempted: u64,
-    #[stat(desc = "Tasks queued in the double helix queue of their LLC pair")]
-    pub helix: u64,
 }
 
 impl Metrics {
     fn format<W: Write>(&self, w: &mut W) -> Result<()> {
         writeln!(
             w,
-            "queued={} dispatched={} direct={} steal={} fallback={} kick_idle={} kick_preempt={} keep={} preempted={} helix={}",
+            "queued={} dispatched={} direct={} steal={} fallback={} kick_idle={} kick_preempt={} keep={} preempted={}",
             self.queued,
             self.dispatched,
             self.direct,
@@ -57,7 +55,6 @@ impl Metrics {
             self.kick_preempt,
             self.keep,
             self.preempted,
-            self.helix,
         )?;
         Ok(())
     }
@@ -85,7 +82,38 @@ impl Metrics {
         self.kick_preempt = self.kick_preempt.wrapping_add(rhs.kick_preempt);
         self.keep = self.keep.wrapping_add(rhs.keep);
         self.preempted = self.preempted.wrapping_add(rhs.preempted);
-        self.helix = self.helix.wrapping_add(rhs.helix);
+    }
+
+    /// Print the statistics of a running scheduler every @intv.
+    pub fn monitor(intv: Duration, shutdown: Arc<AtomicBool>) -> Result<()> {
+        scx_utils::monitor_stats::<Self>(
+            &[],
+            intv,
+            || shutdown.load(Ordering::Relaxed),
+            |metrics| metrics.format_total(&mut std::io::stdout()),
+        )
+    }
+
+    /// What the statistics server offers: the events since the last read of
+    /// each client.
+    pub fn server_data() -> StatsServerData<(), Self> {
+        let open: Box<dyn StatsOpener<(), Self>> = Box::new(move |(req_ch, res_ch)| {
+            req_ch.send(())?;
+            let mut prev: Self = res_ch.recv()?;
+
+            let read: Box<dyn StatsReader<(), Self>> = Box::new(move |_args, (req_ch, res_ch)| {
+                req_ch.send(())?;
+                let cur: Self = res_ch.recv()?;
+                let delta = cur.delta(&prev);
+                prev = cur;
+                delta.to_json()
+            });
+            Ok(read)
+        });
+
+        StatsServerData::new()
+            .add_meta(Self::meta())
+            .add_ops("top", StatsOps { open, close: None })
     }
 
     /// Events since @rhs was taken. The queue length is a gauge and is
@@ -101,39 +129,8 @@ impl Metrics {
             kick_preempt: self.kick_preempt.wrapping_sub(rhs.kick_preempt),
             keep: self.keep.wrapping_sub(rhs.keep),
             preempted: self.preempted.wrapping_sub(rhs.preempted),
-            helix: self.helix.wrapping_sub(rhs.helix),
         }
     }
-}
-
-/// Print the statistics of a running scheduler every @intv.
-pub fn monitor(intv: Duration, shutdown: Arc<AtomicBool>) -> Result<()> {
-    scx_utils::monitor_stats::<Metrics>(
-        &[],
-        intv,
-        || shutdown.load(Ordering::Relaxed),
-        |metrics| metrics.format_total(&mut std::io::stdout()),
-    )
-}
-
-pub fn server_data() -> StatsServerData<(), Metrics> {
-    let open: Box<dyn StatsOpener<(), Metrics>> = Box::new(move |(req_ch, res_ch)| {
-        req_ch.send(())?;
-        let mut prev: Metrics = res_ch.recv()?;
-
-        let read: Box<dyn StatsReader<(), Metrics>> = Box::new(move |_args, (req_ch, res_ch)| {
-            req_ch.send(())?;
-            let cur: Metrics = res_ch.recv()?;
-            let delta = cur.delta(&prev);
-            prev = cur;
-            delta.to_json()
-        });
-        Ok(read)
-    });
-
-    StatsServerData::new()
-        .add_meta(Metrics::meta())
-        .add_ops("top", StatsOps { open, close: None })
 }
 
 #[cfg(test)]
@@ -172,13 +169,11 @@ mod tests {
             kick_preempt: 7,
             keep: 8,
             preempted: 9,
-            helix: 10,
         };
         let mut sum = one.clone();
         sum.add(&one);
         assert_eq!(sum.delta(&one).dispatched, one.dispatched);
         assert_eq!(sum.queued, 2);
         assert_eq!(sum.preempted, 18);
-        assert_eq!(sum.helix, 20);
     }
 }

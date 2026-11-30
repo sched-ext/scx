@@ -20,6 +20,14 @@
  * logarithm so that no single one dominates. A waker and its wakee share
  * part of their score, which keeps a producer and its consumers close.
  *
+ * When the CPUs differ in capacity, CPU time counts as the work it got
+ * done, see flow_work_on(): a millisecond on a core of half the capacity
+ * of the fastest counts as half a millisecond. The charges, the bursts
+ * and everything decided from the bursts, such as the latency criticality,
+ * the deadline offset and whether a task computes for long, then come out
+ * the same whichever core a task ran on. Only the slice is given in the
+ * time of the CPU it runs on.
+ *
  * With --helicoprion, the CPUs are shared between cgroups by their
  * cpu.weight while they compete, that is while busy tasks of at least two
  * cgroups outnumber the CPUs. Every 100 ms, a task counts as busy in its
@@ -66,12 +74,19 @@ static __always_inline u64 flow_task_weight(const struct task_struct *p)
 {
 	u64 weight = p->scx.weight ?: FLOW_WEIGHT_DFLT;
 
-	/* Kernel and I/O workers often sit on the critical path of user tasks. */
+	/*
+	 * Kernel and I/O workers often sit on the critical path of user tasks.
+	 */
 	if (p->flags & (PF_KTHREAD | PF_WQ_WORKER | PF_IO_WORKER))
 		weight += weight >> 1;
 	return flow_min(weight, FLOW_WEIGHT_MAX);
 }
 
+/* @ran of CPU time, scaled by the weight of @p against the default weight. */
+static __always_inline u64 flow_by_weight(const struct task_struct *p, u64 ran)
+{
+	return ran * FLOW_WEIGHT_DFLT / flow_task_weight(p);
+}
 
 static __always_inline u32 flow_log2_u64(u64 v)
 {
@@ -126,6 +141,18 @@ static __always_inline u64 flow_calc_avg_freq(u64 old_freq, u64 interval_ns)
 }
 
 /*
+ * An event happened at @now. @last_clk holds when the previous one did and
+ * @freq the rate so far, which now takes in the interval between the two.
+ * The first event only starts the clock.
+ */
+static __always_inline void flow_note_event(u64 *last_clk, u64 *freq, u64 now)
+{
+	if (*last_clk && time_after(now, *last_clk))
+		*freq = flow_calc_avg_freq(*freq, now - *last_clk);
+	*last_clk = now;
+}
+
+/*
  * Virtual time charged to @p for @ran of CPU time, when it has been running
  * for @acc since it last woke up. A burst that fits in a boosted slice is
  * charged at the weight of the task. Beyond that, the charge grows by one
@@ -138,7 +165,7 @@ static __always_inline u64 flow_charge(const struct task_struct *p, u64 ran, u64
 {
 	u64 scale = 1 + flow_log2_u64(acc / FLOW_SLICE_BOOST_MAX_NS + 1);
 
-	return ran * FLOW_WEIGHT_DFLT / flow_task_weight(p) * scale;
+	return flow_by_weight(p, ran) * scale;
 }
 
 /*
@@ -178,17 +205,17 @@ static __noinline void flow_refresh_cgrp(struct task_struct *p, struct flow_task
 	u32 period = READ_ONCE(flow_cgrp_stat.period);
 	u64 b = READ_ONCE(flow_cgrp_stat.nr_busy_prev);
 	u64 s = READ_ONCE(flow_cgrp_stat.weight_sum_prev);
-	bool busy = t->busy_ns >= FLOW_SLICE_MAX_NS;
+	bool busy = t->cgrp.busy_ns >= FLOW_SLICE_MAX_NS;
 	u64 n = 0, w = 0, factor;
 	struct flow_cgrp_ctx *cc;
 	struct cgroup *cgrp;
 	bool first = false;
 
-	if (t->cgrp_period == period)
+	if (t->cgrp.period == period)
 		return;
-	t->cgrp_period = period;
-	t->busy_ns = 0;
-	t->cgrp_factor = FLOW_FACTOR_ONE;
+	t->cgrp.period = period;
+	t->cgrp.busy_ns = 0;
+	t->cgrp.factor = FLOW_FACTOR_ONE;
 
 	cgrp = scx_bpf_task_cgroup(p);
 	if (!cgrp)
@@ -219,7 +246,7 @@ static __noinline void flow_refresh_cgrp(struct task_struct *p, struct flow_task
 	if (!n || !w || !b || !s)
 		return;
 	factor = n * s * FLOW_FACTOR_ONE / (w * b);
-	t->cgrp_factor = flow_min(flow_max(factor, FLOW_FACTOR_MIN), FLOW_FACTOR_MAX);
+	t->cgrp.factor = flow_min(flow_max(factor, FLOW_FACTOR_MIN), FLOW_FACTOR_MAX);
 }
 
 /*
@@ -233,16 +260,16 @@ static __noinline void flow_refresh_cgrp(struct task_struct *p, struct flow_task
 static __always_inline u64 flow_charge_cgrp(const struct task_struct *p,
 					    const struct flow_task_ctx *t, u64 ran)
 {
-	return (ran * FLOW_WEIGHT_DFLT / flow_task_weight(p) * t->cgrp_factor) >>
-	       FLOW_FACTOR_SHIFT;
+	return (flow_by_weight(p, ran) * t->cgrp.factor) >> FLOW_FACTOR_SHIFT;
 }
 
 /*
  * Charge the CPU time that @p used since it was last charged. The kernel
  * accounts it exactly in sum_exec_runtime, so --helicoprion charges it
  * when the task wakes up or is queued again instead of every time it
- * stops running. While cgroups compete, the charge follows the cgroup of
- * the task, see flow_refresh_cgrp().
+ * stops running, as the work done on the CPU it last ran on. While
+ * cgroups compete, the charge follows the cgroup of the task, see
+ * flow_refresh_cgrp(), which counts the busy tasks by their CPU time.
  */
 static __always_inline void flow_charge_exec(struct task_struct *p, struct flow_task_ctx *t)
 {
@@ -250,8 +277,9 @@ static __always_inline void flow_charge_exec(struct task_struct *p, struct flow_
 	u64 used = sum - t->sum_exec_ns;
 
 	t->sum_exec_ns = sum;
-	t->busy_ns += used;
+	t->cgrp.busy_ns += used;
 	flow_refresh_cgrp(p, t);
+	used = flow_work_of(p, used);
 
 	if (!flow_cgrp_active()) {
 		flow_charge_run(p, t, used);
@@ -269,18 +297,14 @@ static __always_inline void flow_charge_exec(struct task_struct *p, struct flow_
 static __always_inline void flow_end_burst(struct flow_task_ctx *t, u64 now)
 {
 	t->avg_runtime_ns = flow_calc_avg(t->avg_runtime_ns, t->acc_runtime_ns);
-	if (t->last_quiescent_clk && time_after(now, t->last_quiescent_clk))
-		t->wait_freq = flow_calc_avg_freq(t->wait_freq, now - t->last_quiescent_clk);
-	t->last_quiescent_clk = now;
+	flow_note_event(&t->last_quiescent_clk, &t->wait_freq, now);
 }
 
 /* The task of @wt woke up the task of @t at @now. */
 static __always_inline void flow_note_wakeup(struct flow_task_ctx *t, struct flow_task_ctx *wt,
 					     u64 now)
 {
-	if (wt->last_wake_clk && time_after(now, wt->last_wake_clk))
-		wt->wake_freq = flow_calc_avg_freq(wt->wake_freq, now - wt->last_wake_clk);
-	wt->last_wake_clk = now;
+	flow_note_event(&wt->last_wake_clk, &wt->wake_freq, now);
 
 	t->lat_cri_waker = wt->lat_cri;
 	wt->lat_cri_wakee = t->lat_cri;
@@ -292,7 +316,10 @@ static u32 flow_calc_lat_cri(const struct task_struct *p, const struct flow_task
 	u64 wait = t->wait_freq, wake = t->wake_freq, runtime_ft, inherit;
 	u32 lat_cri;
 
-	/* A task that ran for T without sleeping sleeps at most 1/T times a second. */
+	/*
+	 * A task that ran for T without sleeping sleeps at most 1/T times a
+	 * second.
+	 */
 	if (t->acc_runtime_ns)
 		wait = flow_min(wait, FLOW_NSEC_PER_SEC / t->acc_runtime_ns);
 	wait = flow_min(wait, FLOW_FREQ_MAX) + 1;
@@ -302,7 +329,9 @@ static u32 flow_calc_lat_cri(const struct task_struct *p, const struct flow_task
 	if (burst < FLOW_RUNTIME_MAX_NS)
 		runtime_ft += (FLOW_RUNTIME_MAX_NS - burst) / FLOW_SLICE_MIN_NS;
 
-	/* The two logarithms add up to less than 64, so the square fits easily. */
+	/*
+	 * The two logarithms add up to less than 64, so the square fits easily.
+	 */
 	lat_cri = flow_log2_u64(wait * wake) + flow_log2_u64(runtime_ft * flow_task_weight(p));
 	lat_cri = lat_cri * lat_cri ?: 1;
 
@@ -310,16 +339,19 @@ static u32 flow_calc_lat_cri(const struct task_struct *p, const struct flow_task
 	inherit = flow_max(t->lat_cri_waker, t->lat_cri_wakee) >> 3;
 	lat_cri += flow_min(inherit, lat_cri >> 2);
 
-	if (t->flags & FLOW_FLAG_SYNC_WAKEUP)
+	if (flow_has_flag(t, FLOW_FLAG_SYNC_WAKEUP))
 		lat_cri += 2;
-	if (t->flags & (FLOW_FLAG_HARDIRQ_WAKEUP | FLOW_FLAG_SOFTIRQ_WAKEUP))
+	if (flow_has_flag(t, FLOW_FLAG_HARDIRQ_WAKEUP | FLOW_FLAG_SOFTIRQ_WAKEUP))
 		lat_cri += 2;
 	if (flow_is_pinned(p))
 		lat_cri += 1;
 	return lat_cri;
 }
 
-/* Deadline of a task at virtual time @vtime that has run for @acc since waking up. */
+/*
+ * Deadline of a task at virtual time @vtime that has run for @acc since
+ * waking up.
+ */
 static __always_inline u64 flow_deadline(const struct flow_task_ctx *t, u64 vtime, u64 acc)
 {
 	u64 runtime = FLOW_SLICE_MAX_NS + flow_min(acc, FLOW_BURST_MAX_NS);
@@ -336,7 +368,7 @@ static __always_inline u64 flow_deadline(const struct flow_task_ctx *t, u64 vtim
  */
 static __always_inline void flow_clamp_vtime(struct flow_task_ctx *t)
 {
-	u64 vtime_now = READ_ONCE(flow_clock.vtime_now);
+	u64 vtime_now = flow_vtime_now();
 	u64 lead = flow_cgrp_active() ? FLOW_VTIME_LEAD_NS : FLOW_VTIME_LAG_NS;
 
 	if (time_before(t->vtime, vtime_now - FLOW_VTIME_LAG_NS))
@@ -381,18 +413,18 @@ static __always_inline u64 flow_handoff_deadline(const struct task_struct *p,
  * The base slice spreads the targeted latency over the waiting tasks. A
  * task whose bursts outlast it but still end within the boost limit gets
  * its whole burst instead, while the system has spare CPUs and no pinned
- * task waits for @cpu. A task that never stops is not boosted.
+ * task waits for @cpu. A task that never stops is not boosted. The burst
+ * is weighed in the time that @cpu takes for it.
  */
 static u64 flow_calc_slice(const struct flow_task_ctx *t, s32 cpu)
 {
-	u64 base = READ_ONCE(flow_sys_stat.slice_ns);
-	u64 burst = flow_burst(t);
+	u64 base = flow_slice_ns();
+	u64 burst = flow_time_on(cpu, flow_burst(t));
 
 	if (!flow_cpu_valid(cpu))
 		return base;
 	if (burst >= base && burst < FLOW_SLICE_BOOST_MAX_NS &&
-	    READ_ONCE(flow_sys_stat.nr_queued) <= flow_nr_usable &&
-	    !READ_ONCE(flow_cpu_states[cpu].nr_pinned))
+	    flow_nr_queued() <= flow_nr_usable && !flow_nr_pinned(cpu))
 		return flow_min(burst + FLOW_SLICE_MIN_NS, FLOW_SLICE_BOOST_MAX_NS);
 	return base;
 }
