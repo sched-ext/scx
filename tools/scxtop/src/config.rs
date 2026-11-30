@@ -5,7 +5,6 @@
 
 use crate::AppTheme;
 use crate::KeyMap;
-use crate::STATS_SOCKET_PATH;
 use crate::TRACE_FILE_PREFIX;
 use crate::cli::TuiArgs;
 use crate::keymap::parse_action;
@@ -206,11 +205,8 @@ impl Config {
     }
 
     /// Stats unix socket path.
-    pub fn stats_socket_path(&self) -> &str {
-        match &self.stats_socket_path {
-            Some(stats_socket_path) => stats_socket_path,
-            None => STATS_SOCKET_PATH,
-        }
+    pub fn stats_socket_path(&self) -> Option<&str> {
+        self.stats_socket_path.as_deref()
     }
 
     /// Trace file prefix for perfetto traces.
@@ -486,7 +482,7 @@ mod tests {
         assert!(merged_or.debug());
         assert!(merged_or.exclude_bpf());
         assert_eq!(merged_or.perf_events, vec!["event_a".to_string()]);
-        assert_eq!(merged_or.stats_socket_path(), "/path/a");
+        assert_eq!(merged_or.stats_socket_path(), Some("/path/a"));
         assert_eq!(merged_or.trace_file_prefix(), "prefix_a");
         assert_eq!(merged_or.trace_ticks, Some(5));
         assert_eq!(merged_or.trace_duration_ms, Some(500));
@@ -502,7 +498,7 @@ mod tests {
         assert!(merged.debug());
         assert!(merged.exclude_bpf());
         assert_eq!(merged.perf_events, vec!["event_a".to_string()]);
-        assert_eq!(merged.stats_socket_path(), "/path/a");
+        assert_eq!(merged.stats_socket_path(), Some("/path/a"));
         assert_eq!(merged.trace_file_prefix(), "prefix_a");
         assert_eq!(merged.trace_ticks, Some(5));
         assert_eq!(merged.trace_duration_ms, Some(500));
@@ -561,9 +557,9 @@ mod tests {
         assert!(config.exclude_bpf());
 
         // Stats Socket Path
-        assert_eq!(config.stats_socket_path(), STATS_SOCKET_PATH);
+        assert_eq!(config.stats_socket_path(), None);
         config.stats_socket_path = Some("/tmp/custom_socket".to_string());
-        assert_eq!(config.stats_socket_path(), "/tmp/custom_socket");
+        assert_eq!(config.stats_socket_path(), Some("/tmp/custom_socket"));
 
         // Trace File Prefix
         assert_eq!(config.trace_file_prefix(), TRACE_FILE_PREFIX);
@@ -622,7 +618,7 @@ mod tests {
         assert_eq!(config.frame_rate_ms(), 250);
         assert!(!config.debug());
         assert!(!config.exclude_bpf());
-        assert_eq!(config.stats_socket_path(), STATS_SOCKET_PATH);
+        assert_eq!(config.stats_socket_path(), None);
         assert_eq!(config.trace_file_prefix(), TRACE_FILE_PREFIX);
         assert_eq!(config.trace_duration_ns(), 1250 * 1_000_000);
         assert_eq!(config.worker_threads(), 4);
@@ -852,7 +848,7 @@ mod tests {
             loaded_config.perf_events,
             vec!["my_event_1".to_string(), "my_event_2".to_string()]
         );
-        assert_eq!(loaded_config.stats_socket_path(), "/test/socket");
+        assert_eq!(loaded_config.stats_socket_path(), Some("/test/socket"));
         assert_eq!(loaded_config.trace_file_prefix(), "test_trace");
         assert_eq!(loaded_config.trace_duration_ms, Some(1000));
         assert_eq!(loaded_config.trace_warmup_ms, Some(200));

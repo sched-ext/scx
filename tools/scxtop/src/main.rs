@@ -1724,7 +1724,7 @@ fn run_mcp(mcp_args: &scxtop::cli::McpArgs) -> Result<()> {
                     .setup_profiling_resources()
                     .with_bpf_perf_attacher(bpf_attacher_arc)
                     .with_shared_stats(shared_stats.clone())
-                    .with_stats_client(None)
+                    .with_stats_client(mcp_args.stats_socket_path.clone())
                     .with_event_control(event_control.clone())
                     .with_analyzer_control(analyzer_control.clone())
                     .with_trace_cache(trace_cache)
@@ -1884,7 +1884,7 @@ fn run_mcp(mcp_args: &scxtop::cli::McpArgs) -> Result<()> {
             .with_topology(topo_arc)
             .setup_scheduler_resource()
             .setup_profiling_resources()
-            .with_stats_client(None)
+            .with_stats_client(mcp_args.stats_socket_path.clone())
             .with_trace_cache(trace_cache)
             .setup_stats_resources();
         server.run_blocking()

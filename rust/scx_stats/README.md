@@ -16,6 +16,9 @@ scheduler and the client at a writable directory:
 # Start the scheduler. The socket is created at
 # /data/local/tmp/scx/root/stats.
 SCX_STATS_BASE_PATH=/data/local/tmp/scx scx_SCHEDNAME
+
+# Point a client at the same base directory.
+SCX_STATS_BASE_PATH=/data/local/tmp/scx scxtop
 ```
 
 Statistics are defined as structs. A statistics struct can contain the
