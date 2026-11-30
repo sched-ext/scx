@@ -4,11 +4,11 @@
  *
  * Pinned tasks wait in the DSQ of their CPU and everything else waits in
  * the DSQ of the LLC of its CPU, both ordered by virtual deadline. With
- * --performance, a task that may run in both LLCs of a pair that shares a
- * double helix queue waits in the strand of its LLC instead, see
- * helix.bpf.h, and the last runnable task of a CPU goes back to the local
- * DSQ of that CPU. Every path through ops.enqueue() queues the task
- * exactly once.
+ * --performance, the last runnable task of a CPU goes back to the local
+ * DSQ of that CPU. When the CPUs differ in capacity, the last runnable task
+ * of one of the fastest CPUs may move to an idle slower one if it computes
+ * for long, see flow_hog_move(). Every path through ops.enqueue() queues
+ * the task exactly once.
  *
  * After the insert, flow looks for an idle CPU to wake up. If there is
  * none and the task is urgent enough, it asks the running task with the
@@ -35,7 +35,6 @@
 #include "maps.bpf.h"
 #include "fair.bpf.h"
 #include "select.bpf.h"
-#include "helix.bpf.h"
 
 struct flow_victim {
 	s32	cpu;
@@ -51,7 +50,7 @@ static __always_inline void flow_clear_pinned(struct flow_task_ctx *t)
 		return;
 	t->pinned_cpu = -1;
 	if (flow_cpu_valid(cpu))
-		__sync_fetch_and_sub(&flow_cpu_states[cpu].nr_pinned, 1);
+		flow_unpin_from(cpu);
 }
 
 /*
@@ -65,7 +64,7 @@ static __always_inline void flow_mark_pinned(struct flow_task_ctx *t, s32 cpu)
 		return;
 	flow_clear_pinned(t);
 	t->pinned_cpu = cpu;
-	__sync_fetch_and_add(&flow_cpu_states[cpu].nr_pinned, 1);
+	flow_pin_to(cpu);
 }
 
 /*
@@ -106,7 +105,7 @@ static bool flow_probe_victim(s32 cpu, u32 lat_cri, u64 est_stop, struct flow_vi
 
 	if (!flow_cpu_valid(cpu))
 		return false;
-	cs = &flow_cpu_states[cpu];
+	cs = flow_cpu_state(cpu);
 	stop = READ_ONCE(cs->est_stopping_clk);
 	victim_lat_cri = READ_ONCE(cs->lat_cri);
 	if (!stop || victim_lat_cri >= lat_cri || !time_after(stop, est_stop))
@@ -125,7 +124,7 @@ static bool flow_probe_victim(s32 cpu, u32 lat_cri, u64 est_stop, struct flow_vi
 static __always_inline bool flow_claim_victim(const struct flow_victim *v)
 {
 	return flow_cpu_valid(v->cpu) &&
-	       __sync_bool_compare_and_swap(&flow_cpu_states[v->cpu].est_stopping_clk,
+	       __sync_bool_compare_and_swap(&flow_cpu_state(v->cpu)->est_stopping_clk,
 					    v->est_stop, 0);
 }
 
@@ -162,12 +161,21 @@ static __always_inline bool flow_is_urgent(const struct flow_task_ctx *t)
 }
 
 /*
+ * With --performance, a @pinned task only looks at its own CPU for a victim
+ * or a hog: the CPU mask of a task that disabled migration still spans other
+ * CPUs, which it could not use.
+ */
+static __always_inline bool flow_probes_cpu_only(bool pinned)
+{
+	return flow_performance && pinned;
+}
+
+/*
  * Look for a victim for @p among the CPUs of the LLC that @p can use. @cpu
  * is checked first, then a few random CPUs, and the better of the first
  * two candidates goes to @v. Random probes keep enqueues on different CPUs
- * from all going after the same victim. With --performance, a @pinned task
- * only looks at @cpu: the CPU mask of a task that disabled migration still
- * spans other CPUs, which it could not use.
+ * from all going after the same victim. A @pinned task may only look at
+ * @cpu, see flow_probes_cpu_only().
  */
 static bool flow_pick_victim(struct task_struct *p, struct flow_task_ctx *t, s32 cpu, u32 llc,
 			     bool pinned, struct flow_victim *v)
@@ -178,12 +186,12 @@ static bool flow_pick_victim(struct task_struct *p, struct flow_task_ctx *t, s32
 	u32 nr = 0, i;
 
 	now = flow_now();
-	est_stop = flow_est_stop(t, t->acc_runtime_ns, READ_ONCE(flow_sys_stat.slice_ns), now);
+	est_stop = flow_est_stop(t, t->acc_runtime_ns, flow_slice_ns(), now);
 	if (flow_probe_victim(cpu, t->lat_cri, est_stop, &cand[0]))
 		nr = 1;
 
-	llc_mask = MEMBER_VPTR(flow_llc_cpumask, [llc]);
-	if (llc_mask && !(flow_performance && pinned)) {
+	llc_mask = flow_llc_mask(llc);
+	if (llc_mask && !flow_probes_cpu_only(pinned)) {
 		bpf_for(i, 0, FLOW_VICTIM_PROBES) {
 			s32 probe;
 
@@ -226,8 +234,21 @@ static void flow_try_preempt(struct task_struct *p, struct flow_task_ctx *t, s32
 static bool flow_is_hog(const struct flow_task_ctx *t, s32 cpu, u64 now)
 {
 	return flow_cpu_valid(cpu) &&
-	       now - READ_ONCE(flow_cpu_states[cpu].burst_start_clk) >= FLOW_SLICE_BOOST_MAX_NS &&
-	       READ_ONCE(flow_cpu_states[cpu].lat_cri) < t->lat_cri;
+	       now - READ_ONCE(flow_cpu_state(cpu)->burst_start_clk) >= FLOW_SLICE_BOOST_MAX_NS &&
+	       READ_ONCE(flow_cpu_state(cpu)->lat_cri) < t->lat_cri;
+}
+
+/* Interrupt the task running on @cpu, so that it gives up its CPU at once. */
+static __always_inline void flow_kick_preempt(s32 cpu)
+{
+	scx_bpf_kick_cpu(cpu, SCX_KICK_PREEMPT);
+	flow_stat_inc(FLOW_STAT_KICK_PREEMPT);
+}
+
+/* Bursts shorter than this count as short in flow_preempt_hog(). */
+static __always_inline u64 flow_short_burst_ns(void)
+{
+	return flow_performance ? FLOW_SLICE_MAX_NS : FLOW_SLICE_MIN_NS;
 }
 
 /*
@@ -238,8 +259,9 @@ static bool flow_is_hog(const struct flow_task_ctx *t, s32 cpu, u64 now)
  * Bursts count as short below a minimum slice, and with --performance
  * below a maximum slice, which covers the threads of a game that compute
  * for a few milliseconds per frame. As in flow_pick_victim(), a @pinned
- * task only looks at @cpu with --performance. Returns whether a CPU was
- * interrupted, so that no other one is asked to give up its CPU as well.
+ * task may only look at @cpu, see flow_probes_cpu_only(). Returns whether a
+ * CPU was interrupted, so that no other one is asked to give up its CPU as
+ * well.
  */
 static bool flow_preempt_hog(struct task_struct *p, const struct flow_task_ctx *t, s32 cpu,
 			     u32 llc, bool pinned, u64 enq_flags)
@@ -248,27 +270,24 @@ static bool flow_preempt_hog(struct task_struct *p, const struct flow_task_ctx *
 	u64 now;
 	u32 i;
 
-	if (!(enq_flags & SCX_ENQ_WAKEUP) ||
-	    t->avg_runtime_ns >= (flow_performance ? FLOW_SLICE_MAX_NS : FLOW_SLICE_MIN_NS))
+	if (!(enq_flags & SCX_ENQ_WAKEUP) || t->avg_runtime_ns >= flow_short_burst_ns())
 		return false;
 
 	now = flow_now();
 	if (flow_is_hog(t, cpu, now)) {
-		scx_bpf_kick_cpu(cpu, SCX_KICK_PREEMPT);
-		flow_stat_inc(FLOW_STAT_KICK_PREEMPT);
+		flow_kick_preempt(cpu);
 		return true;
 	}
 
-	llc_mask = MEMBER_VPTR(flow_llc_cpumask, [llc]);
-	if (!llc_mask || (flow_performance && pinned))
+	llc_mask = flow_llc_mask(llc);
+	if (!llc_mask || flow_probes_cpu_only(pinned))
 		return false;
 	bpf_for(i, 0, FLOW_VICTIM_PROBES) {
 		s32 probe = bpf_cpumask_any_and_distribute(cast_mask(llc_mask), p->cpus_ptr);
 
 		if (probe == cpu || !flow_is_hog(t, probe, now))
 			continue;
-		scx_bpf_kick_cpu(probe, SCX_KICK_PREEMPT);
-		flow_stat_inc(FLOW_STAT_KICK_PREEMPT);
+		flow_kick_preempt(probe);
 		return true;
 	}
 	return false;
@@ -305,18 +324,38 @@ void BPF_STRUCT_OPS(flow_runnable, struct task_struct *p, u64 enq_flags)
 	t = flow_task_ctx(p);
 	if (!t)
 		return;
-	noted = t->flags & FLOW_FLAG_NOTED;
-	t->flags &= ~FLOW_FLAG_NOTED;
+	noted = flow_take_flag(t, FLOW_FLAG_NOTED);
 	if (!(enq_flags & SCX_ENQ_WAKEUP))
 		return;
 	t->acc_runtime_ns = 0;
 	if (noted || !flow_waker_is_current(p))
 		return;
 
-	waker = bpf_get_current_task_btf();
-	wt = flow_task_ctx(waker);
+	wt = flow_waker_ctx(&waker);
 	if (wt)
 		flow_note_wakeup(t, wt, flow_now());
+}
+
+/*
+ * With flow_hybrid: @p, due at @deadline with @slice, is the last runnable
+ * task of @cpu and a hog that gives up one of the fastest CPUs, see
+ * flow_hog_leaves(). It goes straight to an idle CPU among the slowest, or
+ * failing that anywhere but among the fastest. Returns false if there was
+ * none to claim after all.
+ */
+static __noinline bool flow_hog_move(struct task_struct *p, const struct flow_task_ctx *t,
+				     s32 cpu, u64 deadline, u64 slice)
+{
+	s32 target;
+
+	if (!flow_hog_leaves(t->acc_runtime_ns, cpu))
+		return false;
+	target = flow_pick_in_caps(p, cpu, 0, false);
+	if (target < 0)
+		return false;
+	scx_bpf_task_set_dsq_vtime(p, deadline);
+	scx_bpf_dsq_insert(p, SCX_DSQ_LOCAL_ON | target, slice, 0);
+	return true;
 }
 
 /*
@@ -331,12 +370,11 @@ static void flow_requeue_yielded(struct task_struct *p, struct flow_task_ctx *t,
 {
 	u64 deadline;
 
-	t->flags &= ~FLOW_FLAG_YIELDED;
+	flow_clear_flag(t, FLOW_FLAG_YIELDED);
 	t->avg_runtime_ns = flow_calc_avg(t->avg_runtime_ns, t->acc_runtime_ns);
 	deadline = flow_handoff_deadline(p, t, flow_now());
-	if (READ_ONCE(flow_cpu_states[cpu].nr_pinned) ||
-	    scx_bpf_dsq_nr_queued(FLOW_CPU_DSQ_BASE + cpu) > 0) {
-		scx_bpf_dsq_insert_vtime(p, FLOW_CPU_DSQ_BASE + cpu, FLOW_SYNC_SLICE_NS, deadline,
+	if (flow_nr_pinned(cpu) || scx_bpf_dsq_nr_queued(flow_cpu_dsq(cpu)) > 0) {
+		scx_bpf_dsq_insert_vtime(p, flow_cpu_dsq(cpu), FLOW_SYNC_SLICE_NS, deadline,
 					 enq_flags);
 		return;
 	}
@@ -360,9 +398,7 @@ void BPF_STRUCT_OPS(flow_enqueue, struct task_struct *p, u64 enq_flags)
 		cpu = bpf_cpumask_first(p->cpus_ptr);
 
 	if (!t || !flow_cpu_valid(cpu)) {
-		WRITE_ONCE(flow_fallback_used, true);
-		scx_bpf_dsq_insert(p, FLOW_FALLBACK_DSQ, FLOW_SLICE_MIN_NS, enq_flags);
-		flow_stat_inc(FLOW_STAT_FALLBACK);
+		flow_enqueue_fallback(p, enq_flags);
 		return;
 	}
 
@@ -372,22 +408,22 @@ void BPF_STRUCT_OPS(flow_enqueue, struct task_struct *p, u64 enq_flags)
 	 * flow_wake_task(). The first time a task is queued, or when the kernel
 	 * queues it again from ops.cpu_release(), it was not preempted.
 	 */
-	fresh = t->flags & FLOW_FLAG_NEW;
-	t->flags &= ~FLOW_FLAG_NEW;
+	fresh = flow_take_flag(t, FLOW_FLAG_NEW);
 	if (flow_helicoprion) {
 		if (!(enq_flags & SCX_ENQ_WAKEUP)) {
 			flow_charge_exec(p, t);
 			if (!fresh && !(enq_flags & SCX_ENQ_REENQ))
 				flow_stat_inc(FLOW_STAT_PREEMPTED);
-			if ((t->flags & FLOW_FLAG_YIELDED) && !(enq_flags & SCX_ENQ_REENQ)) {
+			if (flow_has_flag(t, FLOW_FLAG_YIELDED) && !(enq_flags & SCX_ENQ_REENQ)) {
 				flow_requeue_yielded(p, t, cpu, enq_flags);
 				return;
 			}
-			t->flags &= ~FLOW_FLAG_YIELDED;
+			flow_clear_flag(t, FLOW_FLAG_YIELDED);
 		} else if (!__COMPAT_is_enq_cpu_selected(enq_flags)) {
-			struct task_struct *waker = bpf_get_current_task_btf();
+			struct task_struct *waker;
+			struct flow_task_ctx *wt = flow_waker_ctx(&waker);
 
-			flow_wake_task(p, t, waker, flow_task_ctx(waker), flow_now());
+			flow_wake_task(p, t, waker, wt, flow_now());
 		}
 	}
 
@@ -401,8 +437,12 @@ void BPF_STRUCT_OPS(flow_enqueue, struct task_struct *p, u64 enq_flags)
 	 * that did not keep it, and that CPU goes idle unless the task is put
 	 * on its local DSQ. With --performance, a task that may still run on
 	 * the CPU is put there, rather than wait for a dispatch that nothing
-	 * triggers.
+	 * triggers. When the CPUs differ in capacity, a hog may move to a
+	 * slower CPU instead, in every mode, see flow_hog_move().
 	 */
+	if (flow_hybrid && (enq_flags & SCX_ENQ_LAST) && !pinned &&
+	    flow_hog_move(p, t, cpu, deadline, slice))
+		return;
 	if (flow_performance && (enq_flags & SCX_ENQ_LAST) &&
 	    cpu == bpf_get_smp_processor_id()) {
 		scx_bpf_task_set_dsq_vtime(p, deadline);
@@ -412,13 +452,12 @@ void BPF_STRUCT_OPS(flow_enqueue, struct task_struct *p, u64 enq_flags)
 
 	if (pinned) {
 		flow_mark_pinned(t, cpu);
-		dsq_id = FLOW_CPU_DSQ_BASE + cpu;
+		dsq_id = flow_cpu_dsq(cpu);
 	} else {
 		flow_clear_pinned(t);
-		dsq_id = FLOW_LLC_DSQ_BASE + llc;
+		dsq_id = flow_llc_dsq(llc);
 	}
-	if (pinned || !flow_helix_queue(p, llc, deadline, slice))
-		scx_bpf_dsq_insert_vtime(p, dsq_id, slice, deadline, enq_flags);
+	scx_bpf_dsq_insert_vtime(p, dsq_id, slice, deadline, enq_flags);
 
 	/*
 	 * The last runnable task of a CPU whose slice ran out is left for that
@@ -429,8 +468,7 @@ void BPF_STRUCT_OPS(flow_enqueue, struct task_struct *p, u64 enq_flags)
 		return;
 	if (flow_kick_idle(p, t, cpu, pinned, enq_flags))
 		return;
-	if ((flow_helicoprion || flow_performance) &&
-	    flow_preempt_hog(p, t, cpu, llc, pinned, enq_flags))
+	if (flow_hog_preempt_enabled() && flow_preempt_hog(p, t, cpu, llc, pinned, enq_flags))
 		return;
 	flow_try_preempt(p, t, cpu, llc, pinned);
 }
@@ -442,7 +480,10 @@ void BPF_STRUCT_OPS(flow_quiescent, struct task_struct *p, u64 deq_flags)
 	if (!t)
 		return;
 
-	/* A pinned task can leave its DSQ without running, e.g. on an affinity change. */
+	/*
+	 * A pinned task can leave its DSQ without running, e.g. on an affinity
+	 * change.
+	 */
 	flow_clear_pinned(t);
 
 	/* The burst ends here, so it can be folded in as a whole. */
@@ -467,7 +508,7 @@ void BPF_STRUCT_OPS(flow_disable, struct task_struct *p)
 	flow_clear_pinned(t);
 	t->sync_score = 0;
 	t->last_waker = 0;
-	t->flags &= ~FLOW_FLAG_NOTED;
+	flow_clear_flag(t, FLOW_FLAG_NOTED);
 }
 
 /*
@@ -479,10 +520,9 @@ void BPF_STRUCT_OPS(flow_disable, struct task_struct *p)
 void BPF_STRUCT_OPS(flow_cpu_release, s32 cpu, struct scx_cpu_release_args *args)
 {
 	if (flow_cpu_valid(cpu)) {
-		struct flow_cpu_state *cs = &flow_cpu_states[cpu];
+		struct flow_cpu_state *cs = flow_cpu_state(cpu);
 
-		WRITE_ONCE(cs->lat_cri, 0);
-		WRITE_ONCE(cs->est_stopping_clk, 0);
+		flow_cs_clear_victim(cs);
 		WRITE_ONCE(cs->burst_start_clk, flow_now());
 	}
 	scx_bpf_reenqueue_local();
