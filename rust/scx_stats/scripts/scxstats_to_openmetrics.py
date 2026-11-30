@@ -1,5 +1,6 @@
 #!/usr/bin/python3
 import argparse
+import os
 import sys
 import json
 import socket
@@ -158,7 +159,9 @@ def main():
     parser.add_argument('-i', '--intv', metavar='SECS', type=float, default='2.0',
                         help='Polling interval (default: %(default)s)')
     parser.add_argument('-v', '--verbose', action='count')
-    parser.add_argument('-p', '--path', metavar='PATH', default='/var/run/scx/root/stats',
+    base_path = os.environ.get('SCX_STATS_BASE_PATH') or '/var/run/scx'
+    default_path = os.path.join(base_path, 'root', 'stats')
+    parser.add_argument('-p', '--path', metavar='PATH', default=default_path,
                         help='UNIX domain socket path to connect to (default: %(default)s)')
 
     args = parser.parse_args()
