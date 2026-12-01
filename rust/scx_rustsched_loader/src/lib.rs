@@ -75,6 +75,41 @@ pub struct OpStats {
     pub misses: u64,
 }
 
+/// The running kernel's release string, what uname -r prints.
+fn kernel_release() -> String {
+    let mut uts: libc::utsname = unsafe { std::mem::zeroed() };
+    if unsafe { libc::uname(&mut uts) } != 0 {
+        return "unknown".to_string();
+    }
+    unsafe { std::ffi::CStr::from_ptr(uts.release.as_ptr()) }
+        .to_string_lossy()
+        .into_owned()
+}
+
+/// Does kernel BTF have the cid form of sched_ext? sched_ext_ops_cid and
+/// scx_bpf_cid_topo() stand for it: the other cid kfuncs are not looked
+/// up. Linux 7.2 is the first release that has it.
+fn has_cid_form(btf: &Btf<'_>) -> bool {
+    btf.type_by_name::<Struct<'_>>("sched_ext_ops_cid")
+        .is_some()
+        && btf.type_by_name::<Func<'_>>("scx_bpf_cid_topo").is_some()
+}
+
+/// Refuse a kernel without the cid form of sched_ext, the only one the
+/// Rust BPF schedulers are written in, and say which kernel has it:
+/// what is read off kernel BTF from here on would only report the first
+/// type it does not find.
+fn require_cid_form(name: &str) -> Result<()> {
+    let btf = Btf::from_vmlinux().context("read running kernel BTF")?;
+    ensure!(
+        has_cid_form(&btf),
+        "{name} requires Linux 7.2 or newer with the sched_ext cid interface \
+         (sched_ext_ops_cid): the running kernel {} does not have it",
+        kernel_release()
+    );
+    Ok(())
+}
+
 /// The struct_ops map of the BPF object whose cgroup callbacks have the
 /// names the running kernel gives them: cpuctl_*, or cgroup_* on a kernel
 /// from before the cid form renamed them. None for a kernel built without
@@ -1492,13 +1527,7 @@ impl Attached<'_> {
 
     /// The running kernel's release string, what uname -r prints.
     pub fn kernel_release(&self) -> String {
-        let mut uts: libc::utsname = unsafe { std::mem::zeroed() };
-        if unsafe { libc::uname(&mut uts) } != 0 {
-            return "unknown".to_string();
-        }
-        unsafe { std::ffi::CStr::from_ptr(uts.release.as_ptr()) }
-            .to_string_lossy()
-            .into_owned()
+        kernel_release()
     }
 
     /// The tick period in nanoseconds, TICK_NSEC.
@@ -1601,6 +1630,7 @@ pub fn run<S: Scheduler>(
     matches: &clap::ArgMatches,
     scheduler: &S,
 ) -> Result<()> {
+    require_cid_form(name)?;
     let bytes = if sized_topology()? { sized } else { legacy };
     let mut open = open(name, bytes, &options.libbpf, options.verbose)?;
     let dump_len = match options.exit_dump_len {
