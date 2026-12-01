@@ -56,7 +56,9 @@ Building needs Rust with `rust-src`, a `bpf-linker` built against the
 same LLVM as the Rust compiler, `llvm-objcopy` and `llvm-nm`. Without
 them the build warns and the binary refuses to start, so a workspace
 build never needs them. Running needs a kernel with
-`sched_ext_ops_cid` and BPF arenas. The loader takes `--verify` to load the
+`sched_ext_ops_cid` and BPF arenas: Linux 7.2 or newer, or an older
+kernel with the sched_ext cid interface backported. On a kernel without it
+the loader says so and stops. The loader takes `--verify` to load the
 object and stop, which is the check to run after every change: a scheduler
 that compiles can still be refused by the verifier.
 

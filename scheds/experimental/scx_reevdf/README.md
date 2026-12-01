@@ -160,8 +160,9 @@ rust/scx_rustsched_build describes the build and its environment variables.
 ## Run
 
 A kernel with cid-form `sched_ext_ops_cid` support, BPF arenas and kernel
-BTF is required. Run initial experiments in a VM. From the top of the scx
-tree:
+BTF is required: Linux 7.2 or newer, or an older kernel with the sched_ext
+cid interface backported. Run initial experiments in a VM. From the top of
+the scx tree:
 
 ```sh
 sudo target/release/scx_reevdf --verify

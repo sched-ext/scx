@@ -70,7 +70,8 @@ describe each rule where it is implemented.
 Building needs Rust with `rust-src`, a `bpf-linker` built against the same
 LLVM as the Rust compiler, `llvm-objcopy` and `llvm-nm`. Without them the
 build warns and the binary refuses to start. Running needs a kernel with
-`sched_ext_ops_cid` and BPF arenas.
+`sched_ext_ops_cid` and BPF arenas: Linux 7.2 or newer, or an older
+kernel with the sched_ext cid interface backported.
 
 ```sh
 cargo build --release -p scx_rburst
