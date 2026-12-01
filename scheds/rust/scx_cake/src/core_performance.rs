@@ -2,15 +2,38 @@
 //! CPU placement inputs sampled before attaching the scheduler.
 
 use std::cmp::Reverse;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
-use scx_utils::{CoreType, Cpu, Topology};
+use scx_utils::{Cpu, Topology};
 
 const PREFERENCE_SOURCES: [&str; 2] = [
     "cpufreq/amd_pstate_prefcore_ranking",
     "acpi_cppc/highest_perf",
 ];
+
+const CORE_CLASS_SOURCES: [(&str, CoreClass); 3] = [
+    ("cpu_core", CoreClass::Performance),
+    ("cpu_atom", CoreClass::Efficiency),
+    ("cpu_lowpower", CoreClass::LowPower),
+];
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum CoreClass {
+    LowPower,
+    Efficiency,
+    Performance,
+}
+
+impl CoreClass {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Performance => "P",
+            Self::Efficiency => "E",
+            Self::LowPower => "LP-E",
+        }
+    }
+}
 
 #[derive(Debug)]
 pub struct CoreIdentity {
@@ -23,6 +46,7 @@ pub struct CoreIdentity {
 #[derive(Debug)]
 pub struct CorePerformance {
     pub identity: CoreIdentity,
+    pub core_class: Option<CoreClass>,
     pub capacity: Option<u32>,
     pub effective_capacity: Option<u32>,
     pub preference: Option<u32>,
@@ -39,20 +63,20 @@ pub struct CorePerformance {
 }
 
 impl CorePerformance {
-    fn rank(&self) -> (Option<u32>, Option<u32>) {
-        (self.effective_capacity, self.preference)
+    fn rank(&self) -> (Option<CoreClass>, Option<u32>, Option<u32>) {
+        (self.core_class, self.effective_capacity, self.preference)
     }
 }
 
 #[derive(Debug)]
 pub struct CorePerformanceLayout {
     pub cores: Vec<CorePerformance>,
+    pub class_source: Option<String>,
     pub preference_source: Option<&'static str>,
     pub capacity_complete: bool,
     disabled_by: Option<&'static str>,
     ceiling_status: CeilingStatus,
-    // None preserves the existing topology classification on hosts with no override.
-    little_cores: Option<BTreeSet<usize>>,
+    little_cores: BTreeSet<usize>,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -84,9 +108,83 @@ fn positive_number(value: Option<String>) -> Option<u32> {
     value?.parse::<u32>().ok().filter(|n| *n != 0)
 }
 
+fn parse_cpulist(text: &str) -> Option<BTreeSet<usize>> {
+    let trimmed = text.trim();
+    let mut set = BTreeSet::new();
+    if trimmed.is_empty() {
+        return Some(set);
+    }
+    for part in trimmed.split(',') {
+        if part.is_empty() {
+            return None;
+        }
+        if let Some((lo, hi)) = part.split_once('-') {
+            let lo = lo.parse::<usize>().ok()?;
+            let hi = hi.parse::<usize>().ok()?;
+            if lo > hi {
+                return None;
+            }
+            set.extend(lo..=hi);
+        } else {
+            set.insert(part.parse::<usize>().ok()?);
+        }
+    }
+    Some(set)
+}
+
+fn resolve_core_classes(
+    identities: &[CoreIdentity],
+    mut read_device: impl FnMut(&str) -> Option<String>,
+) -> (Option<String>, Vec<Option<CoreClass>>) {
+    let none = || (None, vec![None; identities.len()]);
+    if identities.is_empty() {
+        return none();
+    }
+    let mut cpu_to_class = BTreeMap::new();
+    let mut any_device = false;
+    for &(device, class) in &CORE_CLASS_SOURCES {
+        let Some(text) = read_device(device) else {
+            continue;
+        };
+        any_device = true;
+        let Some(cpus) = parse_cpulist(&text) else {
+            return none();
+        };
+        for cpu in cpus {
+            if cpu_to_class.insert(cpu, class).is_some() {
+                return none();
+            }
+        }
+    }
+    if !any_device {
+        return none();
+    }
+    let mut classes = Vec::with_capacity(identities.len());
+    let mut active = BTreeSet::new();
+    for core in identities {
+        let Some(Some(class)) = uniform(core.cpus.iter().map(|cpu| cpu_to_class.get(cpu).copied()))
+        else {
+            return none();
+        };
+        active.insert(class);
+        classes.push(Some(class));
+    }
+    if active.len() < 2 {
+        return none();
+    }
+    let source = CORE_CLASS_SOURCES
+        .iter()
+        .filter(|(_, class)| active.contains(class))
+        .map(|(name, _)| *name)
+        .collect::<Vec<_>>()
+        .join("/");
+    (Some(source), classes)
+}
+
 impl CorePerformanceLayout {
     pub fn discover(topo: &Topology) -> Self {
         let base = Path::new("/sys/devices/system/cpu");
+        let devices = Path::new("/sys/devices");
         let identities = topo
             .all_cores
             .values()
@@ -113,10 +211,11 @@ impl CorePerformanceLayout {
         } else {
             None
         };
-        Self::snapshot(
+        Self::snapshot_with_classes(
             identities,
             amd_prefcore.as_deref(),
             itmt.as_deref(),
+            |device| std::fs::read_to_string(devices.join(device).join("cpus")).ok(),
             |cpu, suffix| {
                 let value = read_text(&base.join(format!("cpu{cpu}")).join(suffix));
                 if suffix == "cpufreq/boost" {
@@ -128,12 +227,24 @@ impl CorePerformanceLayout {
         )
     }
 
+    #[cfg(test)]
     fn snapshot(
         identities: Vec<CoreIdentity>,
         amd_prefcore: Option<&str>,
         itmt: Option<&str>,
+        read: impl FnMut(usize, &str) -> Option<String>,
+    ) -> Self {
+        Self::snapshot_with_classes(identities, amd_prefcore, itmt, |_| None, read)
+    }
+
+    fn snapshot_with_classes(
+        identities: Vec<CoreIdentity>,
+        amd_prefcore: Option<&str>,
+        itmt: Option<&str>,
+        read_device: impl FnMut(&str) -> Option<String>,
         mut read: impl FnMut(usize, &str) -> Option<String>,
     ) -> Self {
+        let (class_source, core_classes) = resolve_core_classes(&identities, read_device);
         let disabled_by = if disabled(amd_prefcore) {
             Some("amd_pstate/prefcore")
         } else if disabled(itmt) {
@@ -167,8 +278,9 @@ impl CorePerformanceLayout {
         }
         let mut cores: Vec<_> = identities
             .into_iter()
+            .zip(core_classes)
             .zip(preferences)
-            .map(|(identity, preference)| {
+            .map(|((identity, core_class), preference)| {
                 let mut field = |suffix: &str| core_value(&identity, suffix);
                 let capacity = positive_number(field("cpu_capacity").flatten());
                 let mut split_limits = Vec::new();
@@ -206,6 +318,7 @@ impl CorePerformanceLayout {
                         )
                     });
                 CorePerformance {
+                    core_class,
                     capacity,
                     effective_capacity: None,
                     preference,
@@ -235,7 +348,9 @@ impl CorePerformanceLayout {
             .all(|c| c.ceiling.is_some_and(|(lim, r)| lim == r))
         {
             CeilingStatus::Unrestricted
-        } else if !capacity_complete && cores.iter().any(|c| c.ceiling.map(|(_, r)| r) != reference)
+        } else if !capacity_complete
+            && (class_source.is_some()
+                || cores.iter().any(|c| c.ceiling.map(|(_, r)| r) != reference))
         {
             CeilingStatus::Incomparable
         } else {
@@ -257,22 +372,28 @@ impl CorePerformanceLayout {
                 c.capacity.filter(|_| capacity_complete)
             };
         }
-        let max = cores
-            .iter()
-            .filter_map(|c| c.effective_capacity)
-            .max()
-            .unwrap_or(0);
-        let min = cores
-            .iter()
-            .filter_map(|c| c.effective_capacity)
-            .min()
-            .unwrap_or(0);
-        let heterogeneous = min > 0 && u64::from(max) * 10 >= u64::from(min) * 13;
-        let little_cores = if disabled_by.is_some() || use_limits || heterogeneous {
-            // Use the same 1.3x threshold as scx_utils, but never infer a
-            // performance class from CPPC values the administrator disabled.
-            let mut little = BTreeSet::new();
-            if heterogeneous {
+        // Derive big/little solely from kernel-declared hardware core classes
+        // or kernel architectural cpu_capacity, never a hardcoded clock ratio.
+        let mut little_cores = BTreeSet::new();
+        if let Some(best_class) = cores.iter().filter_map(|c| c.core_class).max() {
+            little_cores.extend(
+                cores
+                    .iter()
+                    .filter(|c| c.core_class.is_some_and(|class| class < best_class))
+                    .map(|c| c.identity.id),
+            );
+        } else if capacity_complete {
+            let max = cores
+                .iter()
+                .filter_map(|c| c.effective_capacity)
+                .max()
+                .unwrap_or(0);
+            let min = cores
+                .iter()
+                .filter_map(|c| c.effective_capacity)
+                .min()
+                .unwrap_or(0);
+            if min > 0 && min < max {
                 let count: u64 = cores.iter().map(|c| c.identity.cpus.len() as u64).sum();
                 let total: u64 = cores
                     .iter()
@@ -280,20 +401,18 @@ impl CorePerformanceLayout {
                         u64::from(c.effective_capacity.unwrap()) * c.identity.cpus.len() as u64
                     })
                     .sum();
-                little.extend(
+                little_cores.extend(
                     cores
                         .iter()
                         .filter(|c| u64::from(c.effective_capacity.unwrap()) * count < total)
                         .map(|c| c.identity.id),
                 );
             }
-            Some(little)
-        } else {
-            None
-        };
+        }
         cores.sort_by_key(|c| (Reverse(c.rank()), c.identity.id));
         Self {
             cores,
+            class_source,
             preference_source,
             capacity_complete,
             disabled_by,
@@ -307,10 +426,7 @@ impl CorePerformanceLayout {
     }
 
     pub fn big_cpu(&self, cpu: &Cpu) -> bool {
-        match &self.little_cores {
-            Some(little) => !little.contains(&cpu.core_id),
-            None => cpu.core_type != CoreType::Little,
-        }
+        !self.little_cores.contains(&cpu.core_id)
     }
 
     /// Complete narrow-host tiers. Wide hosts retain the kernel picker.
@@ -350,6 +466,11 @@ impl CorePerformanceLayout {
             order.push_str(&format!("{:?}", c.identity.cpus));
             previous = Some(key);
         }
+        let classes = self
+            .class_source
+            .as_deref()
+            .map(|source| format!("core classes {source}; "))
+            .unwrap_or_default();
         let preference = self
             .disabled_by
             .map(|source| format!("disabled by {source}"))
@@ -369,7 +490,7 @@ impl CorePerformanceLayout {
             }
         };
         format!(
-            "platform core order {order}; capacity {}, preference {preference}; {ceilings}; advisory startup snapshot",
+            "platform core order {order}; {classes}capacity {}, preference {preference}; {ceilings}; advisory startup snapshot",
             if self.capacity_complete {
                 "available"
             } else {
@@ -383,6 +504,9 @@ impl CorePerformanceLayout {
             .iter()
             .map(|c| {
                 let mut fields = Vec::new();
+                if let Some(class) = c.core_class {
+                    fields.push(format!("class {}", class.label()));
+                }
                 for (name, value) in [
                     ("capacity", c.capacity),
                     ("effective capacity", c.effective_capacity),
@@ -590,7 +714,7 @@ mod tests {
                 });
             assert!(layout.preferences_disabled());
             assert!(layout.preference_source.is_none());
-            assert_eq!(layout.little_cores, Some(BTreeSet::new()));
+            assert!(layout.little_cores.is_empty());
             assert!(layout.summary().contains(" = "));
         }
     }
@@ -610,7 +734,7 @@ mod tests {
         });
         assert_eq!(layout.cores[0].effective_capacity, Some(768));
         assert_eq!(layout.cores[1].effective_capacity, Some(384));
-        assert_eq!(layout.little_cores, Some(BTreeSet::from([9])));
+        assert_eq!(layout.little_cores, BTreeSet::from([9]));
         assert!(layout.details()[1].contains("capacity ceiling 2000000/4000000 kHz"));
         assert!(
             layout
@@ -634,6 +758,7 @@ mod tests {
         });
         assert_eq!(layout.cores[0].identity.id, 9);
         assert_eq!(layout.cores[1].effective_capacity, Some(819));
+        assert!(layout.little_cores.is_empty());
     }
 
     #[test]
@@ -702,5 +827,201 @@ mod tests {
         assert!(layout.summary().contains(" = "));
         assert!(layout.details()[0].contains("governor performance"));
         assert!(layout.details()[0].contains("EPP power"));
+    }
+
+    fn i5_13600kf_cores() -> Vec<CoreIdentity> {
+        let mut ids: Vec<CoreIdentity> = (0..6)
+            .map(|core| CoreIdentity {
+                id: core,
+                package: 0,
+                llc: 0,
+                cpus: vec![2 * core, 2 * core + 1],
+            })
+            .collect();
+        ids.extend((0..8).map(|e| CoreIdentity {
+            id: 6 + e,
+            package: 0,
+            llc: 0,
+            cpus: vec![12 + e],
+        }));
+        ids
+    }
+
+    #[test]
+    fn intel_hybrid_sub_130pct_clock_ratio_detects_p_and_e_tiers_from_kernel() {
+        // i5-13600KF at 5.2 GHz P / 4.1 GHz E (1.268x < 1.3x), without CPPC.
+        let layout = CorePerformanceLayout::snapshot_with_classes(
+            i5_13600kf_cores(),
+            None,
+            None,
+            |dev| match dev {
+                "cpu_core" => Some("0-11\n".into()),
+                "cpu_atom" => Some("12-19\n".into()),
+                _ => None,
+            },
+            |cpu, key| match key {
+                "cpufreq/cpuinfo_max_freq" | "cpufreq/scaling_max_freq" => {
+                    Some(if cpu < 12 { "5200000" } else { "4100000" }.into())
+                }
+                _ => None,
+            },
+        );
+        assert_eq!(layout.class_source.as_deref(), Some("cpu_core/cpu_atom"));
+        assert_eq!(layout.little_cores, (6..14).collect());
+        assert_eq!(layout.rank_words(), vec![0x0000_0fff, 0x000f_f000]);
+        assert!(layout.summary().contains("core classes cpu_core/cpu_atom;"));
+        assert!(layout.details()[0].contains("class P"));
+        assert!(layout.details()[6].contains("class E"));
+    }
+
+    #[test]
+    fn intel_hybrid_itmt_disabled_suppresses_cppc_but_keeps_hardware_p_e_classes() {
+        let layout = CorePerformanceLayout::snapshot_with_classes(
+            i5_13600kf_cores(),
+            None,
+            Some("0"),
+            |dev| match dev {
+                "cpu_core" => Some("0-11".into()),
+                "cpu_atom" => Some("12-19".into()),
+                _ => None,
+            },
+            |cpu, key| match key {
+                "acpi_cppc/highest_perf" => Some(
+                    if cpu < 4 {
+                        "65"
+                    } else if cpu < 12 {
+                        "60"
+                    } else {
+                        "48"
+                    }
+                    .into(),
+                ),
+                _ => None,
+            },
+        );
+        assert!(layout.preferences_disabled());
+        assert!(layout.preference_source.is_none());
+        assert_eq!(layout.little_cores, (6..14).collect());
+        // Within-P CPPC tiers are suppressed, while P > E silicon order remains.
+        assert_eq!(layout.rank_words(), vec![0x0000_0fff, 0x000f_f000]);
+    }
+
+    #[test]
+    fn intel_hybrid_cppc_breaks_ties_within_p_cores_and_supports_lowpower_island() {
+        // Non-SMT Arrow/Meteor Lake style: 2 P-cores, 2 E-cores, 2 LP-E cores (1.13x P/E).
+        let ids: Vec<CoreIdentity> = (0..6)
+            .map(|c| CoreIdentity {
+                id: c,
+                package: 0,
+                llc: if c < 4 { 0 } else { 1 },
+                cpus: vec![c],
+            })
+            .collect();
+        let layout = CorePerformanceLayout::snapshot_with_classes(
+            ids,
+            None,
+            None,
+            |dev| match dev {
+                "cpu_core" => Some("0-1".into()),
+                "cpu_atom" => Some("2,3".into()),
+                "cpu_lowpower" => Some("4-5".into()),
+                _ => None,
+            },
+            |cpu, key| match key {
+                "acpi_cppc/highest_perf" => Some(
+                    match cpu {
+                        0 => "52",
+                        1 => "50",
+                        2 | 3 => "46",
+                        _ => "25",
+                    }
+                    .into(),
+                ),
+                _ => None,
+            },
+        );
+        assert_eq!(
+            layout.class_source.as_deref(),
+            Some("cpu_core/cpu_atom/cpu_lowpower")
+        );
+        assert_eq!(layout.little_cores, BTreeSet::from([2, 3, 4, 5]));
+        assert_eq!(
+            layout.rank_words(),
+            vec![0b000001, 0b000010, 0b001100, 0b110000]
+        );
+        assert!(layout.details()[4].contains("class LP-E"));
+    }
+
+    #[test]
+    fn hybrid_masks_reject_overlap_partial_coverage_sibling_conflict_and_single_class() {
+        let two_smt = || {
+            vec![
+                CoreIdentity {
+                    id: 0,
+                    package: 0,
+                    llc: 0,
+                    cpus: vec![0, 1],
+                },
+                CoreIdentity {
+                    id: 1,
+                    package: 0,
+                    llc: 0,
+                    cpus: vec![2, 3],
+                },
+            ]
+        };
+        for (core_mask, atom_mask) in [
+            ("0-2", "2-3"), // overlap on CPU 2
+            ("0-1", "2"),   // missing CPU 3
+            ("0,2", "1,3"), // SMT siblings disagree
+            ("0-3", ""),    // single active class (E-cores offline)
+            ("bad", "2-3"), // malformed cpulist
+            ("3-1", "0"),   // inverted range
+        ] {
+            let layout = CorePerformanceLayout::snapshot_with_classes(
+                two_smt(),
+                None,
+                None,
+                |dev| match dev {
+                    "cpu_core" => Some(core_mask.into()),
+                    "cpu_atom" => Some(atom_mask.into()),
+                    _ => None,
+                },
+                |_, _| None,
+            );
+            assert!(layout.class_source.is_none(), "{core_mask} / {atom_mask}");
+            assert!(layout.little_cores.is_empty(), "{core_mask} / {atom_mask}");
+        }
+    }
+
+    #[test]
+    fn kernel_cpu_capacity_detects_heterogeneity_below_130pct_without_ratio_cutoff() {
+        let ids = vec![
+            CoreIdentity {
+                id: 0,
+                package: 0,
+                llc: 0,
+                cpus: vec![0],
+            },
+            CoreIdentity {
+                id: 1,
+                package: 0,
+                llc: 0,
+                cpus: vec![1],
+            },
+            CoreIdentity {
+                id: 2,
+                package: 0,
+                llc: 0,
+                cpus: vec![2],
+            },
+        ];
+        // 1024 / 850 = 1.205x (< 1.3x) on ARM/RISC-V cpu_capacity.
+        let layout = read(ids, |cpu, key| match key {
+            "cpu_capacity" => Some(if cpu == 0 { 1024 } else { 850 }),
+            _ => None,
+        });
+        assert_eq!(layout.little_cores, BTreeSet::from([1, 2]));
+        assert_eq!(layout.rank_words(), vec![0b001, 0b110]);
     }
 }
