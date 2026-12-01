@@ -1147,3 +1147,20 @@ static void direct_dispatch_local(struct task_struct *p, task_ctx_t *tctx, s32 c
 	cid_edq_mark_dispatched(tctx);
 	scx_bpf_dsq_insert(p, SCX_DSQ_LOCAL, task_request(p), SCX_ENQ_IMMED);
 }
+
+/*
+ * Sync-stacking variant of direct_dispatch_local(). No SCX_ENQ_IMMED:
+ * it would bounce @p back through ops.enqueue() unless the rq is open,
+ * and it never is with the waker, an SCX task, current. @cid has
+ * nothing queued, so @p is not put ahead of a deadline-ordered task.
+ */
+static void direct_dispatch_sync_local(struct task_struct *p, task_ctx_t *tctx,
+				       s32 cid, u64 now)
+{
+	if (READ_ONCE(task_pack(tctx, cid)->vsum_w))
+		place_task(cid, p, tctx, now, true);
+	else
+		tctx->place_pending = true;
+	cid_edq_mark_dispatched(tctx);
+	scx_bpf_dsq_insert(p, SCX_DSQ_LOCAL, task_request(p), 0);
+}

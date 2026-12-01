@@ -38,7 +38,7 @@
  *                                  affinity is worth keeping
  *            waker idle?        -> prev_cid if it is idle too, else here
  *            sync and the waker is about to sleep with nothing queued?
- *                               -> here
+ *                               -> here, behind the waker
  *            WA_WEIGHT          -> the effective-load comparison: which of
  *                                  the two cids is left better balanced by
  *                                  taking the wakee, on averaged and live loads
@@ -928,11 +928,14 @@ static __always_inline s32 wake_affine_weight_cid(const struct task_struct *p,
 }
 
 static s32 wake_affine_cid(const struct task_struct *p, task_ctx_t *tctx,
-			   s32 prev_cid, s32 this_cid, u64 wake_flags, u64 now)
+			   s32 prev_cid, s32 this_cid, u64 wake_flags, u64 now,
+			   bool *sync_here)
 {
 	const struct task_struct *waker;
 	task_ctx_t *wctx;
 	bool sync;
+
+	*sync_here = false;
 
 	if (!(wake_flags & SCX_WAKE_TTWU) || !cid_valid(this_cid))
 		return prev_cid;
@@ -962,8 +965,10 @@ static s32 wake_affine_cid(const struct task_struct *p, task_ctx_t *tctx,
 	 * task in either of its queues is the equivalent of nr_running == 1.
 	 */
 	if (sync && !scx_bpf_dsq_nr_queued(SCX_DSQ_LOCAL) &&
-	    !cid_queued_test(this_cid))
+	    !cid_queued_test(this_cid)) {
+		*sync_here = true;
 		return this_cid;
+	}
 
 	/*
 	 * wake_affine_idle()'s last word, an idle previous cid, and then the
@@ -1717,7 +1722,7 @@ static s32 nearest_allowed_cid(const struct task_struct *p, s32 cid)
 
 s32 BPF_STRUCT_OPS(eevdf_select_cid, struct task_struct *p, s32 prev_cid, u64 wake_flags)
 {
-	bool direct = false;
+	bool direct = false, sync_here = false;
 	s32 cid, target, this_cid = scx_bpf_this_cid();
 	task_ctx_t *tctx;
 	u64 now;
@@ -1800,7 +1805,14 @@ s32 BPF_STRUCT_OPS(eevdf_select_cid, struct task_struct *p, s32 prev_cid, u64 wa
 	 * affine target is not itself a selection; if it is busy, an idle
 	 * previous cid or an idle sibling still wins.
 	 */
-	target = wake_affine_cid(p, tctx, prev_cid, this_cid, wake_flags, now);
+	target = wake_affine_cid(p, tctx, prev_cid, this_cid, wake_flags, now,
+				 &sync_here);
+
+	if (sync_here && asym_fits_cid(tctx, target, now)) {
+		direct_dispatch_sync_local(p, tctx, target, now);
+		return target;
+	}
+
 	if (wake_flags & SCX_WAKE_TTWU) {
 		cid = select_idle_sibling_cid(p, tctx, prev_cid, target, &direct,
 					      now);
