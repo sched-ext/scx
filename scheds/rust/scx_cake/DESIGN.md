@@ -175,7 +175,7 @@ flowchart TD
 | Claim tries | max(4, online CPUs in the widest LLC / 4) |
 | Preferred LLC | On a one-package, multi-LLC host within the idle word, prefer an LLC when all its cores outrank every core outside it. If ranks overlap on a two-LLC X3D system, use the driver's startup mode and measured unified L3 sizes. Cache mode prefers the larger L3 and frequency mode the smaller one. Ambiguous inputs give no die preference. A fixed home uses an eligible unowned core on the preferred LLC when available. |
 | Deep idle | one-word hosts avoid a CPU in an idle state slower to exit than the handoff floor |
-| Core ranking | At startup, scale architectural CPU capacity by comparable policy and firmware ceilings, then apply enabled preferred-core hints. An explicit preferred-core opt-out suppresses the CPPC fallback. Governor, EPP and frequency floors are reported for inspection. |
+| Core ranking | At startup, read kernel hybrid core classes (`/sys/devices/cpu_core`, `cpu_atom`, `cpu_lowpower`) and architectural CPU capacity (`cpu_capacity`), scale comparable capacities by policy and firmware ceilings, then apply enabled preferred-core hints. An explicit preferred-core opt-out suppresses CPPC hints while retaining hardware core classes. Governor, EPP and frequency floors are reported for inspection. |
 | Optional kernel features | detected at start, with fallbacks ([README table](./README.md#kernel-features)) |
 
 Restart Cake after changing placement settings. `--print-topology` uses the same
