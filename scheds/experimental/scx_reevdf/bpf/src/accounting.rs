@@ -162,6 +162,16 @@ pub fn protect_limit(vtime: u64, reference: u64, slice: u64, weight: u64) -> u64
     advance(from, slice, weight)
 }
 
+/// The end of a running task's protection, `protect`, as the task goes from
+/// `vtime` at weight `old` to `target` at `weight`, rescale_entity(). fair.c
+/// rescales both around the reference, so the distance between them scales
+/// by the same factor.
+#[inline(always)]
+pub fn protect_reweighted(protect: u64, vtime: u64, old: u64, target: u64, weight: u64) -> u64 {
+    let left = protect.wrapping_sub(vtime) as i64;
+    target.wrapping_add(vdiv(left * old as i64, weight) as u64)
+}
+
 /// The vruntime that leaves a task of `weight` with `lag` once it joins.
 ///
 /// Joining moves the reference toward the task, so the lag is inflated by

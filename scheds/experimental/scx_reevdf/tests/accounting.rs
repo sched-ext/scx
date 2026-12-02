@@ -14,8 +14,9 @@ use accounting::{
     NICE_0_WEIGHT, Request, UTIL_HALF_LIFE_NS, advance, avg_idle_update, cgroup_load_weight,
     charge, delay_debt, fork_group_wins, group_shares, ineligible_vtime, join_delta, lag,
     lag_limit, leave_delta, newidle_cost_update, newidle_sample, newidle_stats_fold, place,
-    prop_weight, protect_limit, reference_at, reference_before_join, round_weight, runnable_update,
-    task_load, time_before, util_est_update, wake_affine_weight, wake_wide,
+    prop_weight, protect_limit, protect_reweighted, reference_at, reference_before_join,
+    round_weight, runnable_update, task_load, time_before, util_est_update, wake_affine_weight,
+    wake_wide,
 };
 
 #[test]
@@ -38,6 +39,15 @@ fn debt_comes_off_the_protection() {
     assert_eq!(protect_limit(1000, 1200, 500, 1024), 1500);
     assert_eq!(protect_limit(1400, 1200, 500, 1024), 1700);
     assert_eq!(protect_limit(1000, 1200, 500, 2048), 1250);
+}
+
+#[test]
+fn protection_follows_a_reweight() {
+    // Around a reference of 3000, halving the weight doubles distances.
+    assert_eq!(protect_reweighted(3400, 2800, 2048, 2600, 1024), 3800);
+    assert_eq!(protect_reweighted(3800, 2600, 1024, 2800, 2048), 3400);
+    // One that is over stays over.
+    assert_eq!(protect_reweighted(3100, 3200, 1024, 3100, 2048), 3050);
 }
 
 #[test]

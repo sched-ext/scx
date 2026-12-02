@@ -25,7 +25,7 @@ use scx_rustsched::var::Var;
 use crate::{
     accounting::{
         advance, charge as fold, delay_debt, ineligible_vtime, join_delta, lag, lag_limit,
-        leave_delta, place as placed, protect_limit, reference_at as projected,
+        leave_delta, place as placed, protect_limit, protect_reweighted, reference_at as projected,
         reference_before_join as projected_for, time_before, vdiv,
     },
     cgroup, cid_table,
@@ -172,7 +172,8 @@ pub fn reference(cid: Cid) -> u64 {
 /// none) past its vruntime when that is shorter, set_protect_slice(): the
 /// smallest competitor, not the task's own deadline, says how long it may
 /// run before it is asked again. With PREEMPT_SHORT a shorter competitor
-/// also ends the protection where the task stops being owed service.
+/// also ends the protection where the task stops being owed service. One that
+/// was not picked keeps what is left of its protection.
 #[inline(always)]
 pub fn publish(
     cid: Cid,
@@ -216,6 +217,8 @@ pub fn publish(
             }
         }
         pack(cid).curr_protect().set(protect);
+    } else {
+        clip_protect(cid, deadline);
     }
 }
 
@@ -773,6 +776,26 @@ pub fn reweight(state: &Context, weight: u64, now: u64) {
     state.set_request(request);
     state.vtime().set(target);
     join(state, cid, weight);
+}
+
+/// reweight() for the task running on its pack's CID, which takes what is
+/// left of its protection over to `weight` too.
+#[inline(always)]
+pub fn reweight_curr(state: &Context, weight: u64, now: u64) {
+    let member = state.member().get();
+    if member == 0 || weight == 0 {
+        return;
+    }
+    let cid = member_cid(member);
+    let vtime = state.vtime().get();
+    reweight(state, weight, now);
+    pack(cid).curr_protect().set(protect_reweighted(
+        pack(cid).curr_protect().get(),
+        vtime,
+        member_weight(member),
+        state.vtime().get(),
+        weight,
+    ));
 }
 
 /// Fold the service charged to the task since it last joined or was

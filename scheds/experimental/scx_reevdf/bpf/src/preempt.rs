@@ -144,9 +144,17 @@ fn clip_protect(cid: Cid, now: u64, request: u64, queued_min_slice: u64) {
 
 /// Settle up with the task running on `cid` as if it had just been picked
 /// again: charge the service it has taken, reissue a consumed request and
-/// publish it with fresh protection, keep_charge().
+/// publish it, keep_charge(). One that was `picked` is protected afresh. The
+/// tick only brings the accounting up to date, as update_curr() does: what is
+/// left of the protection stands, and what wakeups took off it stays off.
 #[inline(always)]
-pub(crate) fn keep_charge(task: &Task, state: &taskctx::Context, cid: Cid, now: u64) {
+pub(crate) fn keep_charge(
+    task: &Task,
+    state: &taskctx::Context,
+    cid: Cid,
+    now: u64,
+    picked: bool,
+) {
     // keep_charge() runs from ops that hold `cid`'s runqueue lock.
     clock::owned(cid, now);
     charge(task, state, cid);
@@ -160,7 +168,7 @@ pub(crate) fn keep_charge(task: &Task, state: &taskctx::Context, cid: Cid, now: 
         effective_weight(task, state),
         request,
         now,
-        true,
+        picked,
         cid.min_slice(),
     );
 }
@@ -191,7 +199,7 @@ pub(crate) fn head(cid: Cid, reference: u64) -> dsq::Head {
 /// update_curr() and update_deadline() would.
 #[inline(always)]
 pub(crate) fn keep_running(task: &Task, state: &taskctx::Context, cid: Cid, now: u64) -> bool {
-    keep_charge(task, state, cid, now);
+    keep_charge(task, state, cid, now, true);
     let reference = pack::reference(cid);
     // An over-served task gives the CPU up, eligible or not the rest.
     if features::eligibility() && time_before(reference, state.vtime().get()) {

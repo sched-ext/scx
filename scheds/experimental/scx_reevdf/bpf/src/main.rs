@@ -360,7 +360,6 @@ fn tick(task: &Task) {
     // A run that has used up its protection is asked again when there is
     // something to ask for, entity_tick() running update_curr(). The
     // dispatch that follows the ended slice is the pick, keep_running().
-    // Ask before anything below publishes the task with fresh protection.
     clock::owned(cid, now);
     if cid.has_queued() && pack::protect_over(cid, now) {
         task.set_slice(0);
@@ -374,9 +373,9 @@ fn tick(task: &Task) {
         if let Some(state) = taskctx::lookup(task)
             && let Some(weight) = cgroup::tick(&state, task_weight(task), now)
         {
-            keep_charge(task, &state, cid, now);
-            pack::reweight(&state, weight, now);
-            keep_charge(task, &state, cid, now);
+            keep_charge(task, &state, cid, now, false);
+            pack::reweight_curr(&state, weight, now);
+            keep_charge(task, &state, cid, now, false);
         }
         // Bring the bandwidth of its groups up to date and end its slice
         // if they have run out, entity_tick() asking
@@ -386,7 +385,7 @@ fn tick(task: &Task) {
             && let Some(state) = taskctx::lookup(task)
             && state.group().get().is_some()
         {
-            keep_charge(task, &state, cid, now);
+            keep_charge(task, &state, cid, now, false);
             if bandwidth::throttled(&state, cid, now, true).is_some() {
                 task.set_slice(0);
             }
@@ -898,12 +897,12 @@ fn yield_task(from: &Task, to: Option<&Task>) -> bool {
         return false;
     };
     let now = time::now();
-    keep_charge(from, &state, cid, now);
+    keep_charge(from, &state, cid, now, true);
     if !time_before(pack::reference(cid), state.vtime().get()) {
         // The jump is service to the pack and a consumed request.
         state.vtime().set(state.deadline().get());
         pack::charge(&state);
-        keep_charge(from, &state, cid, now);
+        keep_charge(from, &state, cid, now, true);
     }
     if local || !keep_running(from, &state, cid, now) {
         from.set_slice(0);
