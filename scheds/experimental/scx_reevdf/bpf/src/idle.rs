@@ -155,10 +155,12 @@ fn take(task: &Task, cid: Cid) -> OptCid {
 
 /// wake_affine_idle(): an idle waking CID, `this`, means the wakeup came
 /// from interrupt context. Returns `prev` if it is idle too, `this` if
-/// not, and -1 if `this` is not idle and the choice is still open.
+/// not, and -1 if `this` is not idle and the choice is still open. It is also
+/// open without a shared cache, or the interrupts of one node would gather
+/// every task they wake on it.
 #[inline(always)]
 fn wake_affine_idle(this: Cid, prev: Cid) -> OptCid {
-    if !this.is_idle() {
+    if !this.is_idle() || !this.same_idle_llc(prev) {
         return OptCid::NONE;
     }
     if prev.is_idle() {
@@ -300,7 +302,7 @@ fn wake_affine(task: &Task, state: &Context, prev: Cid, wake_flags: WakeFlags, n
         && waker.is_some_and(|waker| !task::exiting(waker));
     // A running CID with nothing queued is nr_running == 1: the waker
     // is about to sleep and hand it over.
-    if sync && dsq::nr_queued(Dsq::Local) == 0 && !this.has_queued() {
+    if sync && !this.is_idle() && dsq::nr_queued(Dsq::Local) == 0 && !this.has_queued() {
         return this;
     }
     if crate::NO_WA_WEIGHT.get() || prev.is_idle() {
