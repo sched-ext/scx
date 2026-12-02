@@ -24,9 +24,9 @@ use scx_rustsched::var::Var;
 
 use crate::{
     accounting::{
-        advance, charge as fold, delay_debt, join_delta, lag, lag_limit, leave_delta,
-        place as placed, reference_at as projected, reference_before_join as projected_for,
-        time_before, vdiv,
+        advance, charge as fold, delay_debt, ineligible_vtime, join_delta, lag, lag_limit,
+        leave_delta, place as placed, protect_limit, reference_at as projected,
+        reference_before_join as projected_for, time_before, vdiv,
     },
     cgroup, cid_table,
     taskctx::Context,
@@ -171,7 +171,8 @@ pub fn reference(cid: Cid) -> u64 {
 /// bounded by one `queued_min_slice` (the shortest queued request, 0 for
 /// none) past its vruntime when that is shorter, set_protect_slice(): the
 /// smallest competitor, not the task's own deadline, says how long it may
-/// run before it is asked again.
+/// run before it is asked again. With PREEMPT_SHORT a shorter competitor
+/// also ends the protection where the task stops being owed service.
 #[inline(always)]
 pub fn publish(
     cid: Cid,
@@ -206,6 +207,12 @@ pub fn publish(
                 .wrapping_add(queued_min_slice * crate::accounting::NICE_0_WEIGHT / weight.max(1));
             if time_before(limit, protect) {
                 protect = limit;
+            }
+            if crate::features::preempt_short() {
+                let limit = ineligible(cid, state);
+                if time_before(limit, protect) {
+                    protect = limit;
+                }
             }
         }
         pack(cid).curr_protect().set(protect);
@@ -396,19 +403,77 @@ pub fn curr_request(cid: Cid) -> u64 {
     pack(cid).curr_request().get()
 }
 
-/// Clip the running task's protection to one `request` past where it has
-/// reached. Protection never moves forward, update_protect_slice().
+/// The vruntime at which the task of `state`, running on `cid`, stops being
+/// owed service. One that has already left the pack is not in the stored
+/// reference either.
 #[inline(always)]
-pub fn shorten_protect(cid: Cid, now: u64, request: u64) {
+fn ineligible(cid: Cid, state: &Context) -> u64 {
+    let member = state.member().get();
+    let weight = if member >> 32 == u64::from(cid.index()) + 1 {
+        member_weight(member)
+    } else {
+        0
+    };
+    ineligible_vtime(
+        pack(cid).reference().get(),
+        pack(cid).weight().get(),
+        state.joined().get(),
+        weight,
+    )
+}
+
+/// Protection never moves forward.
+#[inline(always)]
+fn clip_protect(cid: Cid, limit: u64) {
+    if time_before(limit, pack(cid).curr_protect().get()) {
+        pack(cid).curr_protect().set(limit);
+    }
+}
+
+/// Clip the running task's protection for a competitor asking for `slice`,
+/// which is no longer than its own request, update_protect_slice().
+#[inline(always)]
+pub fn update_protect(cid: Cid, now: u64, slice: u64) {
     let weight = pack(cid).curr_weight().get();
     if weight == 0 {
         return;
     }
-    let limit =
-        curr_vtime_at(cid, now).wrapping_add(request * crate::accounting::NICE_0_WEIGHT / weight);
-    if time_before(limit, pack(cid).curr_protect().get()) {
-        pack(cid).curr_protect().set(limit);
+    clip_protect(
+        cid,
+        protect_limit(
+            curr_vtime_at(cid, now),
+            reference_at(cid, now),
+            slice,
+            weight,
+        ),
+    );
+    if crate::features::preempt_short()
+        && slice != pack(cid).curr_request().get()
+        && let Some(curr) = pack(cid).curr_task().get()
+    {
+        clip_protect(cid, ineligible(cid, &curr));
     }
+}
+
+/// Take away what is left of the running task's protection,
+/// cancel_protect_slice().
+#[inline(always)]
+pub fn cancel_protect(cid: Cid, now: u64) {
+    if pack(cid).curr_weight().get() != 0 {
+        clip_protect(cid, curr_vtime_at(cid, now));
+    }
+}
+
+/// Has the running task used up its protection at `now`? update_curr() asks
+/// for a reschedule then, at every tick. The protection never reaches past
+/// the deadline, so this covers a consumed request too. Without
+/// RUN_TO_PARITY there is none to run out of, and the request alone ends
+/// the run.
+#[inline(always)]
+pub fn protect_over(cid: Cid, now: u64) -> bool {
+    crate::features::run_to_parity()
+        && running(cid)
+        && !time_before(curr_vtime_at(cid, now), pack(cid).curr_protect().get())
 }
 
 /// The running task's vruntime at `now`, curr_vruntime_at().

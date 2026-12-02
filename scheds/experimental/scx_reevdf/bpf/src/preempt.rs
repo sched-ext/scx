@@ -59,15 +59,18 @@ pub(crate) fn should_preempt(
     // policies for work that gives up latency, not for work served less.
     let policy = task_policy(task);
     if pack::curr_idle(cid) && policy != SCHED_IDLE {
-        pack::shorten_protect(cid, now, 0);
+        pack::cancel_protect(cid, now);
         return true;
-    }
-    if policy == SCHED_IDLE || policy == SCHED_BATCH {
-        hrtick::start(cid, now);
-        return false;
     }
     let request = task_request(task);
     let curr_request = pack::curr_request(cid);
+    if policy == SCHED_IDLE || policy == SCHED_BATCH {
+        // It has still joined the pack, so it clips the protection like
+        // any other wakee that loses.
+        clip_protect(cid, now, request, cid.min_slice());
+        hrtick::start(cid, now);
+        return false;
+    }
     let reference = pack::reference_at(cid, now);
     // The eligible head and the shortest queued request together, under
     // one trylock: the latter clips the protection even when the
@@ -104,21 +107,27 @@ pub(crate) fn should_preempt(
             None => true,
         }
     };
-    // A wakee that loses still clips the running task's protection to
-    // the shortest competing request past where it has reached, so that
-    // it is asked again no later than that one would be,
-    // update_protect_slice().
-    if !preempt && features::run_to_parity() {
-        let mut slice = request.min(curr_request);
-        if queued_min_slice != 0 {
-            slice = slice.min(queued_min_slice);
-        }
-        pack::shorten_protect(cid, now, slice);
-    }
     if !preempt {
+        clip_protect(cid, now, request, queued_min_slice);
         hrtick::start(cid, now);
     }
     preempt
+}
+
+/// A wakee asking for `request` that loses still clips the running task's
+/// protection to the shortest competing request, `queued_min_slice` being
+/// the shortest one queued or 0, so that the task is asked again no later
+/// than that one would be, update_protect_slice().
+#[inline(always)]
+fn clip_protect(cid: Cid, now: u64, request: u64, queued_min_slice: u64) {
+    if !features::run_to_parity() {
+        return;
+    }
+    let mut slice = request.min(pack::curr_request(cid));
+    if queued_min_slice != 0 {
+        slice = slice.min(queued_min_slice);
+    }
+    pack::update_protect(cid, now, slice);
 }
 
 /// Settle up with the task running on `cid` as if it had just been picked

@@ -357,6 +357,14 @@ fn tick(task: &Task) {
     }
     pressure::update(cid, now);
     newidle::decay(cid, now);
+    // A run that has used up its protection is asked again when there is
+    // something to ask for, entity_tick() running update_curr(). The
+    // dispatch that follows the ended slice is the pick, keep_running().
+    // Ask before anything below publishes the task with fresh protection.
+    clock::owned(cid, now);
+    if cid.has_queued() && pack::protect_over(cid, now) {
+        task.set_slice(0);
+    }
     // The share a task's groups give it moves with the tasks that come
     // and go in them: take the running task over to it, as
     // task_tick_fair() does through update_cfs_group() and
@@ -571,7 +579,7 @@ fn enqueue(task: &Task, enq_flags: EnqFlags) {
         // PREEMPT_SHORT overrides the running task's protection, and
         // takes it away: cancel_protect_slice().
         if features::preempt_short() && task_request(task) < pack::curr_request(cid) {
-            pack::shorten_protect(cid, now, 0);
+            pack::cancel_protect(cid, now);
         }
         // The reschedule is a lazy one, as fair.c asks for,
         //
