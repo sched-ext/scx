@@ -146,7 +146,7 @@ void update_effective_capacity(struct cpu_ctx *cpuc)
 		u32 scaling_max = BPF_CORE_READ(policy, max);
 
 		if (cpu_max > 0 && scaling_max > 0)
-			capacity_policy = (capacity_policy * scaling_max) / cpu_max;
+			capacity_policy = ((u64)capacity_policy * scaling_max) / cpu_max;
 	}
 
 	if (unlikely(&hw_pressure &&
