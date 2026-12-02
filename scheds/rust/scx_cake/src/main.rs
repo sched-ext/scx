@@ -97,8 +97,8 @@ struct Opts {
     #[clap(long = "toggle", value_name = "NAME=0|1")]
     toggle: Vec<String>,
 
-    /// Test only: override the handoff floor (32 to 750000 ns, default 1464). It moves
-    /// the slice floor, serial handoff, sub-handoff and deep-idle cutoffs.
+    /// Test only: override the calibrated handoff horizon (32 to 750000 ns). It moves
+    /// serial handoff, sub-handoff, and the derived deep-idle cutoff.
     #[clap(long = "handoff-ns", value_name = "NS", value_parser = clap::value_parser!(u64).range(
         u64::from(bpf_intf::consts_CAKE_POOL_TAG_MASK + 1)..=u64::from(bpf_intf::consts_CAKE_GRANT_CAP_NS / 2)
     ))]
@@ -419,14 +419,116 @@ fn log_startup_detail(
     }
 }
 
-/// Set the tick predictor horizon from the measured wake hop.
-fn tune_tick_predictor(rodata: &mut bpf_skel::types::rodata, verbose: bool) {
-    // The hop p99 sets the tick predictor horizon. It never sets cake_handoff_max_ns:
-    // a clean ping-pong does not measure a contended handoff.
-    match probe_handoff_hop_ns() {
+/// Calibrated handoff, slice-floor, and deep-idle thresholds derived from startup probes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct HandoffTimings {
+    handoff_max_ns: u64,
+    slice_floor_ns: u64,
+    deep_idle_ns: u64,
+}
+
+const HANDOFF_DEFAULT_NS: u64 = 1_464;
+const HANDOFF_MIN_NS: u64 = 512;
+const HANDOFF_MAX_NS: u64 = 12_000;
+const SLICE_FLOOR_MIN_NS: u64 = 512;
+const SLICE_FLOOR_MAX_NS: u64 = 4_096;
+const DEEP_IDLE_MIN_NS: u64 = 4_000;
+
+/// Derive decoupled BPF timing constants from same-CPU and cross-CPU wake probes.
+/// Waiting behind a waker beats migrating iff remaining runtime < (cross - same).
+fn derive_handoff_timings(
+    same: Option<HandoffProbe>,
+    cross: Option<HandoffProbe>,
+    handoff_override: Option<u64>,
+) -> HandoffTimings {
+    let handoff_max_ns = if let Some(ns) = handoff_override {
+        ns
+    } else if let (Some(s), Some(x)) = (same, cross) {
+        if x.median > s.median {
+            (x.median - s.median).clamp(HANDOFF_MIN_NS, HANDOFF_MAX_NS)
+        } else {
+            (x.median / 2).clamp(HANDOFF_MIN_NS, HANDOFF_MAX_NS)
+        }
+    } else if let Some(x) = cross {
+        (x.median / 2).clamp(HANDOFF_MIN_NS, HANDOFF_MAX_NS)
+    } else {
+        HANDOFF_DEFAULT_NS
+    };
+
+    let tag_align = bpf_intf::consts_CAKE_POOL_TAG_MASK as u64 + 1;
+    let raw_floor = same
+        .map_or(handoff_max_ns, |s| s.median)
+        .clamp(SLICE_FLOOR_MIN_NS, SLICE_FLOOR_MAX_NS);
+    let slice_floor_ns = (raw_floor + tag_align - 1) & !(tag_align - 1);
+    let deep_idle_ns = handoff_max_ns.saturating_mul(2).max(DEEP_IDLE_MIN_NS);
+
+    HandoffTimings {
+        handoff_max_ns,
+        slice_floor_ns,
+        deep_idle_ns,
+    }
+}
+
+/// Pick two online CPUs in the same LLC on distinct physical cores (preferring big cores)
+/// to measure same-CPU vs cross-CPU wake/migration overhead.
+fn select_probe_cpus(host: &HostShape) -> Option<(usize, usize)> {
+    let online: Vec<&CpuShape> = host
+        .cpus
+        .iter()
+        .filter(|cpu| host.online.contains(&cpu.id))
+        .collect();
+    if online.len() < 2 {
+        return None;
+    }
+    let big: Vec<&CpuShape> = online.iter().copied().filter(|cpu| cpu.big).collect();
+    let pool = if big.len() >= 2 { &big } else { &online };
+
+    // Preferred: same LLC, distinct physical core.
+    for (i, a) in pool.iter().enumerate() {
+        if let Some(b) = pool[i + 1..]
+            .iter()
+            .find(|b| b.llc == a.llc && b.core != a.core)
+        {
+            return Some((a.id, b.id));
+        }
+    }
+    // Fallback: same LLC (e.g. single-core SMT).
+    for (i, a) in online.iter().enumerate() {
+        if let Some(b) = online[i + 1..].iter().find(|b| b.llc == a.llc) {
+            return Some((a.id, b.id));
+        }
+    }
+    Some((online[0].id, online[1].id))
+}
+
+/// Calibrate the decoupled handoff, slice-floor, deep-idle, and tick-predictor horizons.
+fn tune_handoff_and_tick(
+    rodata: &mut bpf_skel::types::rodata,
+    host: &HostShape,
+    handoff_override: Option<u64>,
+    verbose: bool,
+) {
+    let (same, cross) = match select_probe_cpus(host) {
+        Some((c0, c1)) => {
+            let s = probe_ping_pong_ns(Some(c0), Some(c0), 100, 1_000);
+            let x = probe_ping_pong_ns(Some(c0), Some(c1), 200, 2_000)
+                .or_else(|| probe_ping_pong_ns(None, None, 200, 2_000));
+            (s, x)
+        }
+        None => (None, probe_ping_pong_ns(None, None, 200, 2_000)),
+    };
+
+    let timings = derive_handoff_timings(same, cross, handoff_override);
+    rodata.cake_handoff_max_ns = timings.handoff_max_ns;
+    rodata.cake_slice_floor_ns = timings.slice_floor_ns;
+    rodata.cake_deep_idle_ns = timings.deep_idle_ns;
+    if let Some(ns) = handoff_override {
+        warn!("   sweep   handoff_max {ns} ns (policy override)");
+    }
+
+    match cross {
         Some(probe) => {
             let (med, p99) = (probe.median, probe.p99);
-            let hm = rodata.cake_handoff_max_ns;
             // A hop past a quarter tick would call every CPU tick-soon: off.
             let hop_max = rodata.cake_tick_ns / 4;
             rodata.cake_wake_hop_ns = if rodata.cake_tick_ns == 0 {
@@ -438,11 +540,15 @@ fn tune_tick_predictor(rodata: &mut bpf_skel::types::rodata, verbose: bool) {
                 0
             };
             if verbose {
-                info!("Handoff      Hop median {med} ns / p99 {p99} ns; handoff limit {hm} ns");
+                let same_med = same.map_or(0, |s| s.median);
+                info!(
+                    "Handoff      same {same_med} ns / cross {med} ns (p99 {p99} ns); handoff {} ns, floor {} ns, deep-idle {} ns",
+                    timings.handoff_max_ns, timings.slice_floor_ns, timings.deep_idle_ns
+                );
             }
         }
         None => {
-            warn!("   probe   handoff probe failed; tick predictor off");
+            warn!("   probe   handoff probe failed; tick predictor off, defaults retained");
         }
     }
 }
@@ -555,10 +661,6 @@ impl<'a> Scheduler<'a> {
         rodata.cake_signals_enabled = signals.enabled;
         rodata.cake_signals_policy = signals.policy;
         rodata.cake_signals_observe = signals.observe;
-        if let Some(ns) = opts.handoff_ns {
-            rodata.cake_handoff_max_ns = ns;
-            warn!("   sweep   handoff_max {ns} ns (policy override)");
-        }
         let (idle_driver, idle_states) = cpuidle_states();
         match &idle_driver {
             Some(d) if opts.verbose => info!(
@@ -609,7 +711,7 @@ impl<'a> Scheduler<'a> {
             x3d_mode.as_deref(),
             probe_on,
         );
-        tune_tick_predictor(rodata, opts.verbose);
+        tune_handoff_and_tick(rodata, &host, opts.handoff_ns, opts.verbose);
 
         configure_acquire_census(&mut skel, probe_on);
         if signals.enabled {
@@ -787,6 +889,7 @@ fn sink_words<const N: usize>(set: &[bool]) -> [u64; N] {
 }
 
 /// One host's wake+block+switch hop, as a distribution rather than a mean.
+#[derive(Clone, Copy, Debug)]
 struct HandoffProbe {
     /// Typical hop, logged under -v.
     median: u64,
@@ -1235,26 +1338,55 @@ fn online_cpu_set(topo: &Topology) -> std::collections::BTreeSet<usize> {
     if set.is_empty() { all } else { set }
 }
 
-/// Measure one wake + block + switch hop on THIS host: two threads ping-pong
-/// through a condvar, the blocking handoff `cake_handoff_max_ns` is a proxy
-/// for. Runs before attach, so it measures the stock kernel path; ~2200 round
-/// trips. Returns ns per one-way hop, or None, and callers keep the defaults.
-fn probe_handoff_hop_ns() -> Option<HandoffProbe> {
-    const WARMUP: u32 = 200;
-    const ITERS: u32 = 2_000;
-    let total = WARMUP + ITERS;
+/// Pin the calling thread to a single logical CPU; returns false if cpuset or kernel rejects it.
+fn pin_current_thread(cpu: usize) -> bool {
+    if cpu >= libc::CPU_SETSIZE as usize {
+        return false;
+    }
+    // SAFETY: cpu_set_t is plain-old-data, zeroed before CPU_SET on a checked CPU index.
+    unsafe {
+        let mut set: libc::cpu_set_t = std::mem::zeroed();
+        libc::CPU_ZERO(&mut set);
+        libc::CPU_SET(cpu, &mut set);
+        libc::sched_setaffinity(0, size_of::<libc::cpu_set_t>(), &set) == 0
+    }
+}
 
+/// Measure one wake + block + switch hop on THIS host: two probe threads ping-pong
+/// through a condvar, optionally pinned to `cpu_a` and `cpu_b` so we can separate
+/// same-CPU switch cost from cross-CPU migration overhead without altering the loader
+/// thread's affinity. Runs before attach; returns ns per one-way hop, or None.
+fn probe_ping_pong_ns(
+    cpu_a: Option<usize>,
+    cpu_b: Option<usize>,
+    warmup: u32,
+    iters: u32,
+) -> Option<HandoffProbe> {
+    let total = warmup + iters;
     let pair = Arc::new((std::sync::Mutex::new(0u32), std::sync::Condvar::new()));
     let peer = Arc::clone(&pair);
 
     let responder = std::thread::Builder::new()
-        .name("cake-probe".into())
+        .name("cake-probe-b".into())
         .spawn(move || {
+            if let Some(cpu) = cpu_b
+                && !pin_current_thread(cpu)
+            {
+                let (lock, cv) = &*peer;
+                if let Ok(mut turn) = lock.lock() {
+                    *turn = u32::MAX;
+                    cv.notify_one();
+                }
+                return None;
+            }
             let (lock, cv) = &*peer;
             let mut turn = lock.lock().ok()?;
             for _ in 0..total {
-                while turn.is_multiple_of(2) {
+                while *turn != u32::MAX && turn.is_multiple_of(2) {
                     turn = cv.wait(turn).ok()?;
+                }
+                if *turn == u32::MAX {
+                    return None;
                 }
                 *turn = turn.wrapping_add(1);
                 cv.notify_one();
@@ -1263,26 +1395,49 @@ fn probe_handoff_hop_ns() -> Option<HandoffProbe> {
         })
         .ok()?;
 
-    let mut hops: Vec<u64> = Vec::with_capacity(ITERS as usize);
-    {
-        let (lock, cv) = &*pair;
-        let mut turn = lock.lock().ok()?;
-        for i in 0..total {
-            let t0 = std::time::Instant::now();
-            *turn = turn.wrapping_add(1);
-            cv.notify_one();
-            while *turn % 2 == 1 {
-                turn = cv.wait(turn).ok()?;
+    let driver_pair = Arc::clone(&pair);
+    let driver = std::thread::Builder::new()
+        .name("cake-probe-a".into())
+        .spawn(move || {
+            if let Some(cpu) = cpu_a
+                && !pin_current_thread(cpu)
+            {
+                let (lock, cv) = &*driver_pair;
+                if let Ok(mut turn) = lock.lock() {
+                    *turn = u32::MAX;
+                    cv.notify_one();
+                }
+                return None;
             }
-            if i >= WARMUP {
-                // Two hops per round trip: our wake of the peer, its wake of us.
-                hops.push(t0.elapsed().as_nanos() as u64 / 2);
+            let mut hops: Vec<u64> = Vec::with_capacity(iters as usize);
+            let (lock, cv) = &*driver_pair;
+            let mut turn = lock.lock().ok()?;
+            for i in 0..total {
+                if *turn == u32::MAX {
+                    return None;
+                }
+                let t0 = std::time::Instant::now();
+                *turn = turn.wrapping_add(1);
+                cv.notify_one();
+                while *turn != u32::MAX && *turn % 2 == 1 {
+                    turn = cv.wait(turn).ok()?;
+                }
+                if *turn == u32::MAX {
+                    return None;
+                }
+                if i >= warmup {
+                    // Two hops per round trip: our wake of the peer, its wake of us.
+                    hops.push(t0.elapsed().as_nanos() as u64 / 2);
+                }
             }
-        }
-    }
-    responder.join().ok()?;
+            Some(hops)
+        })
+        .ok()?;
 
-    if hops.len() < ITERS as usize / 2 {
+    let mut hops = driver.join().ok()??;
+    responder.join().ok()??;
+
+    if hops.len() < iters as usize / 2 {
         return None;
     }
     hops.sort_unstable();
@@ -2822,5 +2977,107 @@ mod tests {
         assert!(super::release_version("7.0.12") < (7, 1));
         assert!(super::release_version("6.19-rc1") < (7, 1));
         assert_eq!(super::release_version(""), (0, 0));
+    }
+
+    #[test]
+    fn handoff_timings_scale_with_migration_overhead() {
+        let fast = super::derive_handoff_timings(
+            Some(super::HandoffProbe {
+                median: 1_500,
+                p99: 3_000,
+            }),
+            Some(super::HandoffProbe {
+                median: 3_200,
+                p99: 6_500,
+            }),
+            None,
+        );
+        assert_eq!(fast.handoff_max_ns, 1_700);
+        assert_eq!(fast.slice_floor_ns, 1_504); // 1500 aligned up to 32
+        assert_eq!(fast.deep_idle_ns, 4_000);
+
+        let slow = super::derive_handoff_timings(
+            Some(super::HandoffProbe {
+                median: 2_800,
+                p99: 6_000,
+            }),
+            Some(super::HandoffProbe {
+                median: 8_300,
+                p99: 15_000,
+            }),
+            None,
+        );
+        assert_eq!(slow.handoff_max_ns, 5_500);
+        assert_eq!(slow.slice_floor_ns, 2_816);
+        assert_eq!(slow.deep_idle_ns, 11_000);
+
+        // Inverted/noisy probe falls back to half cross-CPU hop, clamped.
+        let inverted = super::derive_handoff_timings(
+            Some(super::HandoffProbe {
+                median: 3_000,
+                p99: 5_000,
+            }),
+            Some(super::HandoffProbe {
+                median: 2_600,
+                p99: 5_000,
+            }),
+            None,
+        );
+        assert_eq!(inverted.handoff_max_ns, 1_300);
+
+        // Policy override sets handoff_max_ns without breaking slice floor alignment.
+        let overridden = super::derive_handoff_timings(None, None, Some(2_500));
+        assert_eq!(overridden.handoff_max_ns, 2_500);
+        assert_eq!(overridden.slice_floor_ns % 32, 0);
+        assert_eq!(overridden.deep_idle_ns, 5_000);
+
+        // Total probe failure falls back safely to defaults.
+        let fallback = super::derive_handoff_timings(None, None, None);
+        assert_eq!(fallback.handoff_max_ns, super::HANDOFF_DEFAULT_NS);
+        assert_eq!(fallback.slice_floor_ns, 1_472);
+        assert_eq!(fallback.deep_idle_ns, 4_000);
+    }
+
+    #[test]
+    fn select_probe_cpus_prefers_same_llc_distinct_big_cores() {
+        let host = super::HostShape {
+            cpus: vec![
+                super::CpuShape {
+                    id: 0,
+                    core: 0,
+                    llc: 0,
+                    cache_size: 32,
+                    big: true,
+                },
+                super::CpuShape {
+                    id: 1,
+                    core: 0,
+                    llc: 0,
+                    cache_size: 32,
+                    big: true,
+                },
+                super::CpuShape {
+                    id: 2,
+                    core: 1,
+                    llc: 0,
+                    cache_size: 32,
+                    big: true,
+                },
+                super::CpuShape {
+                    id: 3,
+                    core: 2,
+                    llc: 0,
+                    cache_size: 32,
+                    big: false,
+                },
+            ],
+            nr_cpu_ids: 4,
+            span: 4,
+            online: [0, 1, 2, 3].into_iter().collect(),
+            idle_states: vec![],
+            tick_ns: 1_000_000,
+            rank_words: vec![],
+        };
+        assert_eq!(super::select_probe_cpus(&host), Some((0, 2)));
     }
 }
