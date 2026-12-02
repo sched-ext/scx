@@ -134,6 +134,27 @@ $ sudo dnf install scx-scheds
 ```
 
 Alternatively, we also provide a `-git` package that is synced daily to match the upstream repository.
+#### Alternative COPR (sirlucjan/scx-scheds-cargo)
+
+The [sirlucjan/scx-scheds-cargo](https://copr.fedorainfracloud.org/coprs/sirlucjan/scx-scheds-cargo/)
+COPR is an alternative source of the same packages for Fedora 44 and newer,
+including rawhide. It provides `scx-scheds`, built from the latest stable
+release, and `scx-scheds-git`, built from upstream `main`.
+
+Both COPRs ship packages with the same names, so enable **only one** of them.
+
+```sh
+$ sudo dnf copr enable sirlucjan/scx-scheds-cargo
+$ sudo dnf install scx-scheds
+```
+
+To install the development build instead:
+
+```sh
+$ sudo dnf install scx-scheds-git
+```
+
+Note that `main` is a development branch, not a stable release.
 #### Setting up Dev Environment
 
 No additional steps needed here other than what is mentioned in the main README.md.
