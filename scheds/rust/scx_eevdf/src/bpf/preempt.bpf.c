@@ -28,6 +28,7 @@
  *                                                  only looks at the
  *                                                  eligible part of the tree
  *   PREEMPT_SHORT: the wakee asks for less      -> preempt
+ *   the wakee has just been forked              -> queue it
  *   curr is owed service and still protected    -> queue it (RUN_TO_PARITY)
  *   curr is owed service and its deadline is
  *   not later than the wakee's                  -> queue it
@@ -342,7 +343,7 @@ static int hrtick_fire(void *map, int *key, struct hrtick *ht)
  * on nearly every time.
  */
 static bool queued_cid_should_preempt(s32 cid, const struct task_struct *p,
-				      const task_ctx_t *tctx, u64 dl,
+				      const task_ctx_t *tctx, u64 dl, bool fork,
 				      u64 now, bool *cancel_protect)
 {
 	struct cid_ctx __arena *cctx;
@@ -416,6 +417,16 @@ static bool queued_cid_should_preempt(s32 cid, const struct task_struct *p,
 		*cancel_protect = true;
 		goto preempt;
 	}
+
+	/*
+	 * A new task does not preempt otherwise: the parent is likely to exec
+	 * or to wait for it soon, and the two share little before that,
+	 *
+	 *	if (wake_flags & WF_FORK)
+	 *		goto update;
+	 */
+	if (fork)
+		goto update;
 
 	/*
 	 * Is the running task still owed service? Once it has run for a

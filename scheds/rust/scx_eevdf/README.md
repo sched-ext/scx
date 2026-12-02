@@ -228,6 +228,8 @@ be turned off on the command line to compare the two rules against each other.
    interrupted for any task that is not one, and a `SCHED_IDLE` or
    `SCHED_BATCH` task never interrupts anything. A task with an idle cgroup
    anywhere above it, `cpu.idle`, counts as `SCHED_IDLE` on both sides.
+   A task that has just been forked preempts only a `SCHED_IDLE` one or one with
+   a longer request, `WF_FORK`.
 
  - **Short-request preemption.** `PREEMPT_SHORT` lets an eligible wakee whose
    request is shorter than the current task's override RUN_TO_PARITY. The
