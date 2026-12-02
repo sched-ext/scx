@@ -932,7 +932,7 @@ static s32 wake_affine_cid(const struct task_struct *p, task_ctx_t *tctx,
 {
 	const struct task_struct *waker;
 	task_ctx_t *wctx;
-	bool sync;
+	bool sync, this_idle;
 
 	if (!(wake_flags & SCX_WAKE_TTWU) || !cid_valid(this_cid))
 		return prev_cid;
@@ -949,9 +949,11 @@ static s32 wake_affine_cid(const struct task_struct *p, task_ctx_t *tctx,
 	/*
 	 * If this cid is idle the wakeup came from interrupt context. Keep an
 	 * idle previous cid when both are available, exactly as
-	 * wake_affine_idle() does.
+	 * wake_affine_idle() does. Like there, only within a shared cache, or the
+	 * interrupts of one node would gather every task they wake on it.
 	 */
-	if (cid_idle_test(this_cid))
+	this_idle = cid_idle_test(this_cid);
+	if (this_idle && same_idle_llc(this_cid, prev_cid))
 		return cid_idle_test(prev_cid) ? prev_cid : this_cid;
 
 	sync = !no_wake_sync && (wake_flags & SCX_WAKE_SYNC) && waker &&
@@ -961,7 +963,7 @@ static s32 wake_affine_cid(const struct task_struct *p, task_ctx_t *tctx,
 	 * There is no rq->nr_running available to BPF. A running cid with no
 	 * task in either of its queues is the equivalent of nr_running == 1.
 	 */
-	if (sync && !scx_bpf_dsq_nr_queued(SCX_DSQ_LOCAL) &&
+	if (sync && !this_idle && !scx_bpf_dsq_nr_queued(SCX_DSQ_LOCAL) &&
 	    !cid_queued_test(this_cid))
 		return this_cid;
 
