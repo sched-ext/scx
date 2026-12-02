@@ -471,13 +471,21 @@ struct cake_run_slot {
 
 enum {
 	CAKE_HINT_WOKE		= 1ULL << 0,
+	CAKE_HINT_PLACED	= 1ULL << 1,
 	CAKE_HINT_CONF_SHIFT	= 8,
 	CAKE_HINT_CONF_MAX	= 3,
+	CAKE_HINT_TS_SHIFT	= 16,
+	CAKE_HINT_TS_GRAIN	= 4,	/* 16 ns grain; 48 bits wraps every ~52 days */
+	CAKE_HINT_TS_MASK	= (1ULL << 48) - 1,
 	CAKE_NEIGHBOUR_PROBE_DEPTH = 3,
 };
 
-/* A quantum this short "woke someone and got out of the way": a hardware cost, not the slice. */
+/* Migration break-even horizon: waiting behind a yielding waker beats migrating under this. */
 const volatile u64 cake_handoff_max_ns		= 1464;
+/* Minimum tag-aligned quantum: local switch floor, decoupled from handoff tuning. */
+const volatile u64 cake_slice_floor_ns		= 1472;
+/* Deep C-state exit threshold: only states slower than this count as deep-idle. */
+const volatile u64 cake_deep_idle_ns		= 4000;
 
 /* Mean burst: runtime per voluntary switch, exact to the nanosecond. */
 static __always_inline u64 cake_burst_ns(const struct task_struct *p)
@@ -1182,7 +1190,7 @@ int BPF_PROG(cake_cpu_idle, u32 state, u32 cpu_id)
 			__atomic_fetch_and(&cake_deep_idle_word, ~(1ULL << c), __ATOMIC_RELAXED);
 		}
 	} else if (state < CAKE_IDLE_STATES &&
-		   cake_idle_state_ns[state] > cake_handoff_max_ns) {
+		   cake_idle_state_ns[state] > cake_deep_idle_ns) {
 		cake_idle_deep[c] = 1;
 		__atomic_fetch_or(&cake_deep_idle_word, 1ULL << c, __ATOMIC_RELAXED);
 	}
@@ -1702,7 +1710,8 @@ static __noinline void cake_home_sample(struct task_struct *p __arg_trusted, u32
 		cake_home_census++;
 	h = cake_home_cpu(p);
 	if (h >= 0) {
-		if (ran * HOME_OFF_DIV < el || cake_home_crowded || !cake_allowed(p, h))
+		if (ran * HOME_OFF_DIV < el || cake_home_crowded || !cake_allowed(p, h) ||
+		    (cpu_irq_hot_cores[0] & (1ULL << ((u32)h & 63))))
 			cake_home_leave(p);
 		else
 			cake_home_seen[(u32)h & (CPU_WORD_BITS - 1)] = now;
@@ -1716,21 +1725,24 @@ static __noinline void cake_home_sample(struct task_struct *p __arg_trusted, u32
 		u64 allowed = free;
 
 		/* Keep secondary threads available when affinity excludes the primary. */
-		free &= ~cake_smt_expand(cake_home_cores) & ~cpu_irq_hot_words[0];
+		free &= ~cake_smt_expand(cake_home_cores) & ~cpu_irq_hot_cores[0];
 		if (!free && !(allowed & (1ULL << c)))
 			return;
 		if (free & pref)
 			free &= pref;
 	} else {
-		free &= ~cake_home_cores & ~cake_smt_right;
+		free &= ~cake_home_cores & ~cake_smt_right & ~cpu_irq_hot_cores[0];
 	}
 	best = cake_rank_tier(free);
-	if (best && !(best & (pref ? 1ULL << c : cake_home_core_bit(c))))
-		c = cake_ctz64(best);
+	if (best && !(best & (1ULL << c))) {
+		u64 own = best & cake_home_core_bit(c);
+
+		c = cake_ctz64(own ? own : best);
+	}
 	/* The verifier needs the bound on the value it indexes with. */
 	barrier_var(c);
 	c &= CPU_WORD_BITS - 1;
-	if (cake_cpu_irq_bad((s32)c))
+	if (cake_cpu_irq_bad((s32)c) || (cpu_irq_hot_cores[0] & (1ULL << c)))
 		return;
 	bit = cake_home_core_bit(c);
 	if (cake_home_cores & bit) {
@@ -1884,11 +1896,11 @@ static __noinline bool cake_system_serial_tried(u32 wc)
 }
 
 /* Is the occupant within one handoff of its mean burst end? nrq counts only waiters. */
-static __noinline bool cake_handoff_yields(s32 tcpu)
+static __noinline bool cake_handoff_yields(s32 tcpu, u64 *now_out)
 {
 	struct task_struct *curr = cake_cpu_curr(tcpu);
 	struct cake_run_slot *rs = &cake.run[(u32)tcpu & (MAX_CPUS - 1)];
-	u64 ran, burst, lim, n;
+	u64 now, ran, burst, lim, n;
 
 	/* Non-SCX state cannot prove the occupant will yield; nor can a slot it does not own. */
 	if (!curr || !(curr->scx.flags & CAKE_TASK_QUEUED) || !curr->scx.dsq_vtime)
@@ -1898,7 +1910,9 @@ static __noinline bool cake_handoff_yields(s32 tcpu)
 		return false;
 	barrier();	/* owner before stamp */
 
-	ran = time_delta(cake_now_rq(CAKE_SITE_KT_HANDOFF), rs->stamp);
+	now = cake_now_rq(CAKE_SITE_KT_HANDOFF);
+	*now_out = now;
+	ran = time_delta(now, rs->stamp);
 	n = curr->nvcsw | 1;
 	lim = ran + cake_handoff_max_ns;
 
@@ -1909,13 +1923,43 @@ static __noinline bool cake_handoff_yields(s32 tcpu)
 	return burst <= ran || burst - ran < cake_handoff_max_ns;
 }
 
+/* Cold serial-handoff check; own frame keeps cake_select_cpu free of its spills. */
+static __noinline bool cake_serial_try(struct task_struct *p __arg_trusted,
+				       u32 wc, s32 prev_cpu)
+{
+	u64 now = 0;
+
+	/* Never co-locate a stage task behind a busy waker: keeps frame stages parallel. */
+	if (cake_stage(p) ||
+	    cake_cpu_irq_bad((s32)wc) ||
+	    !cake_allowed(p, (s32)wc) ||
+	    !cake_system_serial_tried(wc) ||
+	    !cake_cpu_dsq_idle(wc) ||
+	    cake_local_nr((s32)wc) ||
+	    !cake_handoff_yields((s32)wc, &now))
+		return false;
+
+	{
+		struct cake_run_slot *wr = &cake.run[wc & (MAX_CPUS - 1)];
+		u64 ts = (now >> CAKE_HINT_TS_GRAIN) & CAKE_HINT_TS_MASK;
+
+		wr->hint = (wr->hint & 0xFFFFULL) | CAKE_HINT_PLACED |
+			   (ts << CAKE_HINT_TS_SHIFT);
+	}
+	if (unlikely(cake_tog_probe)) {
+		cake_stat_inc_cold(CAKE_STAT_SERIAL);
+		cake_probe_x(CAKE_SITE_SERIAL_X, prev_cpu, (s32)wc);
+	}
+	return true;
+}
+
 /* Keep the quotient for admission. The grant rounds away the doubled burst's low-bit correction. */
 static __always_inline u64 cake_slice_from_service(u64 runtime, u64 age, u64 n,
 						   u64 *q_out)
 {
 	u64 cycle_budget = age >> PERIOD_SLICE_CAP_SHIFT;
 	u64 work = cycle_budget >> 1;
-	u64 q, want;
+	u64 q, want, floor;
 	u64 cap = (u64)SLICE_NS >> PERIOD_SLICE_CAP_SHIFT;
 
 	if (runtime < work)
@@ -1931,8 +1975,11 @@ static __always_inline u64 cake_slice_from_service(u64 runtime, u64 age, u64 n,
 		cap >>= 1;
 	if (want > cap)
 		want = cap;
-	if (want < cake_handoff_max_ns)
-		want = cake_handoff_max_ns;
+	floor = cake_slice_floor_ns;
+	if (floor < (CAKE_POOL_TAG_MASK + 1))
+		floor = CAKE_POOL_TAG_MASK + 1;
+	if (want < floor)
+		want = floor;
 	/* The low bits are the pool tag's (cake_pool_tag): zero on every grant. */
 	return want & ~(u64)CAKE_POOL_TAG_MASK;
 }
@@ -2043,27 +2090,17 @@ s32 BPF_STRUCT_OPS(cake_select_cpu, struct task_struct *p, s32 prev_cpu,
 	cake_stat_inc(CAKE_STAT_SELECT);
 
 	/* Serial handoff, no preempt. SYNC collapses pipes; an ISR wake looks like a handoff. */
-	{
+	if (!device_wake) {
 		u32 wc = bpf_get_smp_processor_id() & (MAX_CPUS - 1);
 		struct cake_run_slot *wr = &cake.run[wc];
-		bool serial = ((wr->hint >> CAKE_HINT_CONF_SHIFT) &
-			       CAKE_HINT_CONF_MAX) >= CAKE_HINT_CONF_MAX;
+		u64 h = wr->hint;
 
-		if (!device_wake && !(wr->hint & CAKE_HINT_WOKE))
-			wr->hint |= CAKE_HINT_WOKE;
+		if (!(h & CAKE_HINT_WOKE))
+			wr->hint = h | CAKE_HINT_WOKE;
 
-		/* No core-contended veto: it exiled mutex pairs from co-location. */
-		if (!device_wake && serial && !(wake_flags & CAKE_WAKE_SYNC) &&
-		    !cake_cpu_irq_bad((s32)wc) &&
-		    cake_allowed(p, (s32)wc) &&
-		    cake_system_serial_tried(wc) &&
-		    cake_cpu_dsq_idle(wc) &&
-		    !cake_local_nr((s32)wc) &&
-		    cake_handoff_yields((s32)wc)) {
-			if (unlikely(cake_tog_probe)) {
-				cake_stat_inc_cold(CAKE_STAT_SERIAL);
-				cake_probe_x(CAKE_SITE_SERIAL_X, prev_cpu, (s32)wc);
-			}
+		if (((h >> CAKE_HINT_CONF_SHIFT) & CAKE_HINT_CONF_MAX) >= CAKE_HINT_CONF_MAX &&
+		    !(wake_flags & CAKE_WAKE_SYNC) &&
+		    cake_serial_try(p, wc, prev_cpu)) {
 			c = (s32)wc;
 			flags = 0;
 			goto place;
@@ -3265,6 +3302,22 @@ static __always_inline u64 cake_running_clock(u32 cpu)
 	return clock ? clock : scx_bpf_now();
 }
 
+/* Verify a serial handoff bet off the hot path: drop confidence if wake-to-run > 2x limit. */
+static __noinline void cake_handoff_verify(u32 cpu, u64 now)
+{
+	struct cake_run_slot *run = &cake.run[cpu & (MAX_CPUS - 1)];
+	u64 h = run->hint;
+	u64 placed = h >> CAKE_HINT_TS_SHIFT;
+	u64 cur = (now >> CAKE_HINT_TS_GRAIN) & CAKE_HINT_TS_MASK;
+	u64 diff = (cur - placed) & CAKE_HINT_TS_MASK;
+	u64 wait_ns = diff > (CAKE_HINT_TS_MASK >> 1) ? 0 : diff << CAKE_HINT_TS_GRAIN;
+
+	if (wait_ns > (cake_handoff_max_ns << 1))
+		run->hint = 0;
+	else
+		run->hint = h & ~(CAKE_HINT_PLACED | (CAKE_HINT_TS_MASK << CAKE_HINT_TS_SHIFT));
+}
+
 /* ops.running: stamp the per-CPU run start; advance the frontier within its wall-rate band. */
 void BPF_STRUCT_OPS(cake_running, struct task_struct *p)
 {
@@ -3281,6 +3334,8 @@ void BPF_STRUCT_OPS(cake_running, struct task_struct *p)
 	run->sum = p->se.sum_exec_runtime;
 	run->retake = 0;
 	run->grant = p->scx.slice;
+	if (unlikely(run->hint & CAKE_HINT_PLACED))
+		cake_handoff_verify(cpu, now);
 	/* Stamp before owner (see cake_run_slot). */
 	barrier();
 	run->pid = (u64)(u32)p->pid;
@@ -3316,7 +3371,7 @@ void BPF_STRUCT_OPS(cake_stopping, struct task_struct *p, bool runnable)
 		   cake.run[cpu & (MAX_CPUS - 1)].sum;
 	u32 idx = cake_recip_index(p);
 	struct cake_run_slot *rs = &cake.run[cpu & (MAX_CPUS - 1)];
-	u64 hint = 0, charged, ceil;
+	u64 charged, ceil;
 
 	/* Vacant until the next running stamps it; the vtime charge stays after this zero. */
 	rs->pid = 0;
@@ -3352,22 +3407,27 @@ void BPF_STRUCT_OPS(cake_stopping, struct task_struct *p, bool runnable)
 		}
 	}
 
-	/* Consecutive wake-then-block quanta, saturating: latching on one trips on a producer. */
-	hint = (rs->hint >> CAKE_HINT_CONF_SHIFT) & CAKE_HINT_CONF_MAX;
-	if (!runnable) {
-		if ((rs->hint & CAKE_HINT_WOKE)) {
-			if (used < cake_handoff_max_ns) {
-				if (hint < CAKE_HINT_CONF_MAX)
-					hint++;
-			} else {
-				hint = 0;
-			}
+	/* Consecutive wake-then-block quanta, saturating; preserve PLACED for cake_running check. */
+	if (rs->hint) {
+		u64 h = rs->hint;
+
+		if (h & CAKE_HINT_PLACED) {
+			/* Preempted while holding a placed wakee: failed bet, clear immediately. */
+			rs->hint = runnable ? 0 : (h & ~CAKE_HINT_WOKE);
 		} else {
-			hint = 0;
+			u64 hint = (h >> CAKE_HINT_CONF_SHIFT) & CAKE_HINT_CONF_MAX;
+
+			if (!runnable) {
+				if ((h & CAKE_HINT_WOKE) && used < cake_handoff_max_ns) {
+					if (hint < CAKE_HINT_CONF_MAX)
+						hint++;
+				} else {
+					hint = 0;
+				}
+			}
+			rs->hint = hint << CAKE_HINT_CONF_SHIFT;
 		}
 	}
-	hint <<= CAKE_HINT_CONF_SHIFT;
-	rs->hint = hint;
 
 	charged = cake_scale_vtime_add(p->scx.dsq_vtime, used, idx);
 	ceil = rs->frontier + cake_vtime_cap(recip_weight[idx & RECIP_INDEX_MASK]);
