@@ -226,7 +226,8 @@ be turned off on the command line to compare the two rules against each other.
    settled first, as
    `wakeup_preempt_fair()` settles them: a running `SCHED_IDLE` task is
    interrupted for any task that is not one, and a `SCHED_IDLE` or
-   `SCHED_BATCH` task never interrupts anything.
+   `SCHED_BATCH` task never interrupts anything. A task with an idle cgroup
+   anywhere above it, `cpu.idle`, counts as `SCHED_IDLE` on both sides.
 
  - **Short-request preemption.** `PREEMPT_SHORT` lets an eligible wakee whose
    request is shorter than the current task's override RUN_TO_PARITY. The

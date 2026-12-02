@@ -786,6 +786,29 @@ static void charge_run(struct task_struct *p, task_ctx_t *tctx, s32 cid, u64 now
 }
 
 /*
+ * Is @p SCHED_IDLE work, by its policy or by an idle cgroup anywhere above
+ * it? se_is_idle().
+ */
+static bool task_is_sched_idle(const struct task_struct *p,
+			       const task_ctx_t *tctx)
+{
+	return p->policy == SCHED_IDLE ||
+	       (tctx->grp && task_in_idle_cgroup(tctx));
+}
+
+/* Record whether the task running on the cid of @cctx is SCHED_IDLE work. */
+static void cid_set_sched_idle(struct cid_ctx __arena *cctx, bool idle)
+{
+	if (idle == !!cctx->curr_sched_idle)
+		return;
+	cctx->curr_sched_idle = idle;
+	if (idle)
+		__sync_fetch_and_add(&nr_sched_idle_curr, 1);
+	else
+		__sync_fetch_and_sub(&nr_sched_idle_curr, 1);
+}
+
+/*
  * Settle up with the task that is keeping @cid across the end of its
  * slice, see keep_running().
  *
@@ -820,7 +843,8 @@ static void keep_charge(struct task_struct *p, s32 cid, u64 now)
 	set_protect_slice(pk, &tctx->se, weight);
 	pk->curr_se = &tctx->se;
 	pk->curr_w = weight;
-	cctx->curr_idle = p->policy == SCHED_IDLE;
+	/* A cpu.idle written during the run takes effect here. */
+	cid_set_sched_idle(cctx, task_is_sched_idle(p, tctx));
 }
 
 /*

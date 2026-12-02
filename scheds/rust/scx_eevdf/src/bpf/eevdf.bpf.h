@@ -375,8 +375,7 @@ struct cid_ctx {
 	u32 pressure_avail; /* delivered capacity, 1024 = no pressure */
 	u32 pressure_demand; /* sched_ext has runnable work on this cid */
 	u32 pressure_valid; /* a current demand window has been sampled */
-	u32 curr_idle;		/* it is a SCHED_IDLE task */
-	u32 curr_sched_idle;	/* that, or it is in an idle cgroup, see cid_sched_idle_target() */
+	u32 curr_sched_idle;	/* it is a SCHED_IDLE task or in an idle cgroup, see task_is_sched_idle() */
 	u32 steal_cursor;
 	/* Persistent scans of this cid as a source. */
 	struct scx_edq_cursor detach_cursor;
