@@ -561,11 +561,12 @@ static void task_bw_unparked(task_ctx_t *tctx)
 /*
  * Return true if the task of @tctx is in an idle cgroup or under one,
  * cfs_rq_is_idle() on the way up enqueue_hierarchy(). A group has the same
- * ancestors on every cid, so the chain of the first one stands for all.
+ * ancestors on every cid, so any chain stands for all: take the one the task
+ * is queued in, which its placement has just walked, or else the first.
  */
 static bool task_in_idle_cgroup(const task_ctx_t *tctx)
 {
-	grp_q_t *gq = tctx->grp;
+	grp_q_t *gq = tctx->gq ? tctx->gq : tctx->grp;
 	int i;
 
 	for (i = 0; gq && i < GRP_MAX_DEPTH; i++) {

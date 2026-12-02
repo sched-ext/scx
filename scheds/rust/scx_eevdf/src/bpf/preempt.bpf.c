@@ -22,10 +22,13 @@
  *                                                  protection with it
  *   the wakee is SCHED_IDLE or SCHED_BATCH      -> queue it: those give up
  *                                                  latency by definition
+ *   (an idle cgroup makes a task SCHED_IDLE here, except that two such
+ *   tasks of a normal policy go on to the tests below)
  *   the wakee is over-served, v > V             -> queue it: pick_eevdf()
  *                                                  only looks at the
  *                                                  eligible part of the tree
  *   PREEMPT_SHORT: the wakee asks for less      -> preempt
+ *   the wakee has just been forked              -> queue it
  *   curr is owed service and still protected    -> queue it (RUN_TO_PARITY)
  *   curr is owed service and its deadline is
  *   not later than the wakee's                  -> queue it
@@ -40,7 +43,8 @@
  *
  * A wakee that loses still clips curr's protection to one shortest
  * competing request past where curr has reached, update_protect_slice(),
- * and arms the hrtick.
+ * and arms the hrtick. The tick ends the run of a curr with company once
+ * that protection is over, protect_slice_over().
  *
  *
  * The hrtick
@@ -319,9 +323,10 @@ static int hrtick_fire(void *map, int *key, struct hrtick *ht)
  *	if (unlikely(!normal_policy(p->policy)))
  *		goto update;
  *
- * A SCHED_IDLE task is interrupted for any task that is not one, before
- * anything is asked about eligibility or deadlines, and a SCHED_IDLE or
- * SCHED_BATCH task never interrupts anything: both are policies for work
+ * where se_is_idle() is also true of a task with an idle cgroup anywhere
+ * above it. A SCHED_IDLE task is interrupted for any task that is not one,
+ * before anything is asked about eligibility or deadlines, and a SCHED_IDLE
+ * or SCHED_BATCH task never interrupts anything: both are policies for work
  * that gives up latency, not for work that is served less. What the
  * weight of 3 already does for a SCHED_IDLE task is to be interrupted
  * almost at once, since it is owed almost nothing, and to be queued
@@ -338,11 +343,11 @@ static int hrtick_fire(void *map, int *key, struct hrtick *ht)
  * on nearly every time.
  */
 static bool queued_cid_should_preempt(s32 cid, const struct task_struct *p,
-				      const task_ctx_t *tctx, u64 dl,
+				      const task_ctx_t *tctx, u64 dl, bool fork,
 				      u64 now, bool *cancel_protect)
 {
 	struct cid_ctx __arena *cctx;
-	bool owed, p_idle, has_head;
+	bool owed, p_idle, curr_idle, has_head;
 	u64 head_dl, min_slice = 0;
 	pack_t *pk;
 
@@ -356,19 +361,25 @@ static bool queued_cid_should_preempt(s32 cid, const struct task_struct *p,
 		goto queued;
 
 	/*
-	 * A SCHED_IDLE task running is interrupted for anything else, and a
-	 * SCHED_IDLE or SCHED_BATCH task queued interrupts nothing. The three
-	 * tests above collapse to these two: once the first has taken the
-	 * idle curr with a non-idle wakee, what the second and third turn
-	 * away between them is any wakee that is not of a normal policy.
+	 * SCHED_IDLE work running is interrupted for anything else, and
+	 * SCHED_IDLE work or a SCHED_BATCH task queued interrupts nothing.
+	 * Two tasks of a normal policy in idle cgroups are equals, and go on
+	 * to the pick.
+	 *
+	 * A wakee turned away here has still joined the pack, so it clips the
+	 * protection like any other that loses.
 	 */
-	p_idle = p->policy == SCHED_IDLE;
-	if (cctx->curr_idle && !p_idle) {
+	p_idle = task_is_sched_idle(p, tctx);
+	curr_idle = cctx->curr_sched_idle;
+	if (curr_idle && !p_idle) {
 		*cancel_protect = true;
 		goto preempt;
 	}
-	if (p_idle || p->policy == SCHED_BATCH)
-		goto queued;
+	if (p_idle != curr_idle || p->policy == SCHED_IDLE ||
+	    p->policy == SCHED_BATCH) {
+		scx_edq_min_slice(&pk->edq, &min_slice);
+		goto update;
+	}
 
 	/*
 	 * Take the eligible head and the queue's shortest request under the
@@ -406,6 +417,16 @@ static bool queued_cid_should_preempt(s32 cid, const struct task_struct *p,
 		*cancel_protect = true;
 		goto preempt;
 	}
+
+	/*
+	 * A new task does not preempt otherwise: the parent is likely to exec
+	 * or to wait for it soon, and the two share little before that,
+	 *
+	 *	if (wake_flags & WF_FORK)
+	 *		goto update;
+	 */
+	if (fork)
+		goto update;
 
 	/*
 	 * Is the running task still owed service? Once it has run for a
@@ -576,7 +597,7 @@ bool BPF_STRUCT_OPS(eevdf_yield, struct task_struct *from,
 	 */
 	now = scx_bpf_now();
 	tnow = cid_clock_task_owned(cid, now);
-	keep_charge(from, cid, tnow);
+	keep_charge(from, cid, tnow, true);
 
 	if (time_after(tctx->se.vruntime,
 		       pack_vref_place(task_pack(tctx, cid), tnow)))
@@ -590,7 +611,7 @@ bool BPF_STRUCT_OPS(eevdf_yield, struct task_struct *from,
 	 * and it is a consumed request as far as the deadline is concerned.
 	 * Both are what this second settle-up is for.
 	 */
-	keep_charge(from, cid, tnow);
+	keep_charge(from, cid, tnow, true);
 
 pick:
 	/*

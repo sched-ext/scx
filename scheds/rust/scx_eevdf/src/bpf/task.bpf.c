@@ -326,17 +326,11 @@ void BPF_STRUCT_OPS(eevdf_running, struct task_struct *p)
 		pk->curr_since = tctx->last_run_at;
 		pk->curr_request = task_request(p);
 		weight = task_weight(p, tctx);
-		set_protect_slice(pk, weight);
+		set_protect_slice(pk, &tctx->se, weight);
 		pk->curr_se = &tctx->se;
 		/* Publish a complete current-task snapshot to remote wakeups. */
 		pk->curr_w = weight;
-		cctx->curr_idle = p->policy == SCHED_IDLE;
-		if ((cctx->curr_idle ||
-		     (tctx->grp && task_in_idle_cgroup(tctx))) &&
-		    !cctx->curr_sched_idle) {
-			cctx->curr_sched_idle = 1;
-			__sync_fetch_and_add(&nr_sched_idle_curr, 1);
-		}
+		cid_set_sched_idle(cctx, task_is_sched_idle(p, tctx));
 
 		/*
 		 * A pick with company is given an hrtick, set_next_task_fair():
@@ -439,10 +433,7 @@ void BPF_STRUCT_OPS(eevdf_stopping, struct task_struct *p, bool runnable)
 		struct cid_ctx __arena *cctx = cid_ctx(cid);
 
 		task_pack(tctx, cid)->curr_w = 0;
-		if (cctx->curr_sched_idle) {
-			cctx->curr_sched_idle = 0;
-			__sync_fetch_and_sub(&nr_sched_idle_curr, 1);
-		}
+		cid_set_sched_idle(cctx, false);
 	}
 }
 

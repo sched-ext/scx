@@ -1342,10 +1342,9 @@ void BPF_STRUCT_OPS(eevdf_cpuctl_set_weight, struct cgroup *cgrp, u32 weight)
  * let be written while the cgroup is idle. The shares follow the next time
  * the tick recomputes them, see grp_update_shares().
  *
- * A task under an idle cgroup also counts as SCHED_IDLE work on its cid for
- * placement, see cid_sched_idle_target(). It does not change how the task
- * preempts or is preempted: with a single runqueue, wakeup_preempt_fair()
- * compares the tasks' own policies.
+ * A task under an idle cgroup also counts as SCHED_IDLE work, for placement,
+ * see cid_sched_idle_target(), and for wakeup preemption, as se_is_idle() has
+ * it. A task already running is seen that way from its next pick.
  */
 void BPF_STRUCT_OPS(eevdf_cpuctl_set_idle, struct cgroup *cgrp, bool idle)
 {

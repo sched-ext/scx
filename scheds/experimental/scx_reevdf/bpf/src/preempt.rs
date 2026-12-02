@@ -13,14 +13,14 @@
 //! Counterpart in scx_eevdf: preempt.bpf.c.
 
 use crate::{
-    SCHED_BATCH, SCHED_IDLE, accounting::time_before, charge, clock, effective_weight, features,
-    hrtick, pack, prepare_request, task_policy, task_request, taskctx,
+    SCHED_BATCH, SCHED_IDLE, accounting::time_before, cgroup, charge, clock, effective_weight,
+    features, hrtick, pack, prepare_request, task_policy, task_request, taskctx,
 };
 use scx_rustsched::dsq::{self, Edq};
 use scx_rustsched::sched::Cid;
 use scx_rustsched::task::Task;
 
-/// Does a task queued on `cid` with `deadline` preempt the task running
+/// Does a task queued on `cid`, `fork` for a new one, preempt the task running
 /// there? wakeup_preempt_fair() reschedules when the pick would now be the
 /// wakee, which with equal requests takes all of:
 ///
@@ -33,6 +33,8 @@ use scx_rustsched::task::Task;
 /// - an earlier deadline than the first eligible queued task, or the
 ///   preemption only trades the running task for the head a slice early.
 ///
+/// A new task asking for no less than the running one never does, WF_FORK.
+///
 /// Everything is in `cid`'s virtual time, with the running task's uncharged
 /// service projected onto both sides.
 #[inline(never)]
@@ -40,7 +42,7 @@ pub(crate) fn should_preempt(
     cid: Cid,
     task: &Task,
     state: &taskctx::Context,
-    deadline: u64,
+    fork: bool,
     now: u64,
 ) -> bool {
     if !pack::running(cid) {
@@ -53,21 +55,29 @@ pub(crate) fn should_preempt(
         hrtick::start(cid, now);
         return false;
     }
-    // The policies first, wakeup_preempt_fair(): a SCHED_IDLE task
-    // running is interrupted for anything else, protection and all, and
-    // a SCHED_IDLE or SCHED_BATCH wakee interrupts nothing. Those are
-    // policies for work that gives up latency, not for work served less.
+    // The policies first, wakeup_preempt_fair(): SCHED_IDLE work running,
+    // by policy or by an idle cgroup, is interrupted for anything else,
+    // protection and all, and SCHED_IDLE work or a SCHED_BATCH wakee
+    // interrupts nothing. Those are for work that gives up latency, not
+    // for work served less. Two tasks of a normal policy in idle cgroups
+    // are equals, and go on to the pick.
     let policy = task_policy(task);
-    if pack::curr_idle(cid) && policy != SCHED_IDLE {
-        pack::shorten_protect(cid, now, 0);
+    let idle = cgroup::sched_idle(task, state);
+    let curr_idle = pack::curr_sched_idle(cid);
+    if curr_idle && !idle {
+        pack::cancel_protect(cid, now);
         return true;
     }
-    if policy == SCHED_IDLE || policy == SCHED_BATCH {
+    let deadline = state.deadline().get();
+    let request = task_request(task);
+    let curr_request = pack::curr_request(cid);
+    if idle != curr_idle || policy == SCHED_IDLE || policy == SCHED_BATCH {
+        // It has still joined the pack, so it clips the protection like
+        // any other wakee that loses.
+        clip_protect(cid, now, request, cid.min_slice());
         hrtick::start(cid, now);
         return false;
     }
-    let request = task_request(task);
-    let curr_request = pack::curr_request(cid);
     let reference = pack::reference_at(cid, now);
     // The eligible head and the shortest queued request together, under
     // one trylock: the latter clips the protection even when the
@@ -87,6 +97,11 @@ pub(crate) fn should_preempt(
         if features::preempt_short() && request < curr_request {
             break 'decide true;
         }
+        // The parent of a new task is likely to exec or to wait for it
+        // soon, and the two share little before that.
+        if fork {
+            break 'decide false;
+        }
         let owed = eligibility && pack::curr_owed(cid, now);
         let (curr_deadline, protect) = pack::curr_deadline(cid);
         if owed && features::run_to_parity() && time_before(pack::curr_vtime_at(cid, now), protect)
@@ -104,32 +119,48 @@ pub(crate) fn should_preempt(
             None => true,
         }
     };
-    // A wakee that loses still clips the running task's protection to
-    // the shortest competing request past where it has reached, so that
-    // it is asked again no later than that one would be,
-    // update_protect_slice().
-    if !preempt && features::run_to_parity() {
-        let mut slice = request.min(curr_request);
-        if queued_min_slice != 0 {
-            slice = slice.min(queued_min_slice);
-        }
-        pack::shorten_protect(cid, now, slice);
-    }
     if !preempt {
+        clip_protect(cid, now, request, queued_min_slice);
         hrtick::start(cid, now);
     }
     preempt
 }
 
+/// A wakee asking for `request` that loses still clips the running task's
+/// protection to the shortest competing request, `queued_min_slice` being
+/// the shortest one queued or 0, so that the task is asked again no later
+/// than that one would be, update_protect_slice().
+#[inline(always)]
+fn clip_protect(cid: Cid, now: u64, request: u64, queued_min_slice: u64) {
+    if !features::run_to_parity() {
+        return;
+    }
+    let mut slice = request.min(pack::curr_request(cid));
+    if queued_min_slice != 0 {
+        slice = slice.min(queued_min_slice);
+    }
+    pack::update_protect(cid, now, slice);
+}
+
 /// Settle up with the task running on `cid` as if it had just been picked
 /// again: charge the service it has taken, reissue a consumed request and
-/// publish it with fresh protection, keep_charge().
+/// publish it, keep_charge(). One that was `picked` is protected afresh. The
+/// tick only brings the accounting up to date, as update_curr() does: what is
+/// left of the protection stands, and what wakeups took off it stays off.
 #[inline(always)]
-pub(crate) fn keep_charge(task: &Task, state: &taskctx::Context, cid: Cid, now: u64) {
+pub(crate) fn keep_charge(
+    task: &Task,
+    state: &taskctx::Context,
+    cid: Cid,
+    now: u64,
+    picked: bool,
+) {
     // keep_charge() runs from ops that hold `cid`'s runqueue lock.
     clock::owned(cid, now);
     charge(task, state, cid);
     prepare_request(task, state);
+    // A cpu.idle written during the run takes effect here.
+    pack::set_sched_idle(cid, cgroup::sched_idle(task, state));
     let request = task_request(task);
     pack::publish(
         cid,
@@ -137,7 +168,7 @@ pub(crate) fn keep_charge(task: &Task, state: &taskctx::Context, cid: Cid, now: 
         effective_weight(task, state),
         request,
         now,
-        true,
+        picked,
         cid.min_slice(),
     );
 }
@@ -168,7 +199,7 @@ pub(crate) fn head(cid: Cid, reference: u64) -> dsq::Head {
 /// update_curr() and update_deadline() would.
 #[inline(always)]
 pub(crate) fn keep_running(task: &Task, state: &taskctx::Context, cid: Cid, now: u64) -> bool {
-    keep_charge(task, state, cid, now);
+    keep_charge(task, state, cid, now, true);
     let reference = pack::reference(cid);
     // An over-served task gives the CPU up, eligible or not the rest.
     if features::eligibility() && time_before(reference, state.vtime().get()) {

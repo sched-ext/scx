@@ -357,6 +357,13 @@ fn tick(task: &Task) {
     }
     pressure::update(cid, now);
     newidle::decay(cid, now);
+    // A run that has used up its protection is asked again when there is
+    // something to ask for, entity_tick() running update_curr(). The
+    // dispatch that follows the ended slice is the pick, keep_running().
+    clock::owned(cid, now);
+    if cid.has_queued() && pack::protect_over(cid, now) {
+        task.set_slice(0);
+    }
     // The share a task's groups give it moves with the tasks that come
     // and go in them: take the running task over to it, as
     // task_tick_fair() does through update_cfs_group() and
@@ -366,9 +373,9 @@ fn tick(task: &Task) {
         if let Some(state) = taskctx::lookup(task)
             && let Some(weight) = cgroup::tick(&state, task_weight(task), now)
         {
-            keep_charge(task, &state, cid, now);
-            pack::reweight(&state, weight, now);
-            keep_charge(task, &state, cid, now);
+            keep_charge(task, &state, cid, now, false);
+            pack::reweight_curr(&state, weight, now);
+            keep_charge(task, &state, cid, now, false);
         }
         // Bring the bandwidth of its groups up to date and end its slice
         // if they have run out, entity_tick() asking
@@ -378,7 +385,7 @@ fn tick(task: &Task) {
             && let Some(state) = taskctx::lookup(task)
             && state.group().get().is_some()
         {
-            keep_charge(task, &state, cid, now);
+            keep_charge(task, &state, cid, now, false);
             if bandwidth::throttled(&state, cid, now, true).is_some() {
                 task.set_slice(0);
             }
@@ -548,6 +555,8 @@ fn enqueue(task: &Task, enq_flags: EnqFlags) {
     {
         state.end_request();
     }
+    // The first deadline clears the mark of a new task.
+    let fork = state.initial().get();
     prepare_request(task, &state);
     let deadline = state.deadline().get();
     // A donor goes on with the request it was in, as it does in fair.c,
@@ -565,13 +574,13 @@ fn enqueue(task: &Task, enq_flags: EnqFlags) {
     // empty: it is FIFO, and a second winner would jump the first
     // without comparing deadlines. A later wakee keeps its order here.
     if !displaced
-        && should_preempt(cid, task, &state, deadline, now)
+        && should_preempt(cid, task, &state, fork, now)
         && dsq::nr_queued(Dsq::LocalOn(cid)) == 0
     {
         // PREEMPT_SHORT overrides the running task's protection, and
         // takes it away: cancel_protect_slice().
         if features::preempt_short() && task_request(task) < pack::curr_request(cid) {
-            pack::shorten_protect(cid, now, 0);
+            pack::cancel_protect(cid, now);
         }
         // The reschedule is a lazy one, as fair.c asks for,
         //
@@ -804,12 +813,7 @@ fn running(task: &Task) {
             pack::reweight(&state, weight, now);
         }
         let weight = effective_weight(task, &state);
-        let idle = task_policy(task) == SCHED_IDLE;
-        pack::set_class(
-            cid,
-            idle,
-            idle || (state.group().get().is_some() && cgroup::in_idle_group(&state)),
-        );
+        pack::set_sched_idle(cid, cgroup::sched_idle(task, &state));
         prepare_request(task, &state);
         pressure::resumed(cid, tnow);
         pressure::demand(cid, true, now);
@@ -893,12 +897,12 @@ fn yield_task(from: &Task, to: Option<&Task>) -> bool {
         return false;
     };
     let now = time::now();
-    keep_charge(from, &state, cid, now);
+    keep_charge(from, &state, cid, now, true);
     if !time_before(pack::reference(cid), state.vtime().get()) {
         // The jump is service to the pack and a consumed request.
         state.vtime().set(state.deadline().get());
         pack::charge(&state);
-        keep_charge(from, &state, cid, now);
+        keep_charge(from, &state, cid, now, true);
     }
     if local || !keep_running(from, &state, cid, now) {
         from.set_slice(0);

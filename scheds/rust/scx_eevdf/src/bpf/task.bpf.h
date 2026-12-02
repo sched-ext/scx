@@ -453,12 +453,36 @@ static bool curr_owed_service(pack_t *pk, u64 now)
 }
 
 /*
- * Give the entity just picked the protection set_protect_slice() gives
- * fair.c's current entity. The EDQ augmentation supplies the shortest
- * queued request, so protection is bounded by the smallest competitor
- * instead of always extending to the current entity's deadline.
+ * The first vruntime at which @se, the entity running in @pk, is no longer
+ * owed service, ineligible_vruntime(). That is one past the average of the
+ * other members,
+ *
+ *	V' = V + w_i*(V - v_i) / (W - w_i)
+ *
+ * which the running entity does not move, so the stored reference serves
+ * with nothing projected onto it. An entity that has already left the pack
+ * is not in the stored reference either.
  */
-static void set_protect_slice(pack_t *pk, u64 weight)
+static u64 ineligible_vruntime(pack_t *pk, const sched_ent_t *se)
+{
+	u64 vref = pk->vref, w = pk->vsum_w;
+
+	if (se && se->vpack == pk && w > se->vjoin_w)
+		vref += vdiv((s64)se->vjoin_w * (s64)(vref - se->vjoin_v),
+			     w - se->vjoin_w);
+
+	return vref + 1;
+}
+
+/*
+ * Give @se, the entity just picked, the protection set_protect_slice()
+ * gives fair.c's current entity. The EDQ augmentation supplies the shortest
+ * queued request, so protection is bounded by the smallest competitor
+ * instead of always extending to the current entity's deadline. With
+ * PREEMPT_SHORT a shorter competitor also ends it where @se stops being
+ * owed service, so that the shorter request is reached sooner.
+ */
+static void set_protect_slice(pack_t *pk, const sched_ent_t *se, u64 weight)
 {
 	u64 slice = pk->curr_request, min_slice;
 	u64 vprot = pk->curr_dl;
@@ -476,6 +500,11 @@ static void set_protect_slice(pack_t *pk, u64 weight)
 
 		if (time_before(limit, vprot))
 			vprot = limit;
+		if (!no_preempt_short) {
+			limit = ineligible_vruntime(pk, se);
+			if (time_before(limit, vprot))
+				vprot = limit;
+		}
 	}
 	pk->curr_vprot = vprot;
 }
@@ -757,6 +786,29 @@ static void charge_run(struct task_struct *p, task_ctx_t *tctx, s32 cid, u64 now
 }
 
 /*
+ * Is @p SCHED_IDLE work, by its policy or by an idle cgroup anywhere above
+ * it? se_is_idle().
+ */
+static bool task_is_sched_idle(const struct task_struct *p,
+			       const task_ctx_t *tctx)
+{
+	return p->policy == SCHED_IDLE ||
+	       (tctx->grp && task_in_idle_cgroup(tctx));
+}
+
+/* Record whether the task running on the cid of @cctx is SCHED_IDLE work. */
+static void cid_set_sched_idle(struct cid_ctx __arena *cctx, bool idle)
+{
+	if (idle == !!cctx->curr_sched_idle)
+		return;
+	cctx->curr_sched_idle = idle;
+	if (idle)
+		__sync_fetch_and_add(&nr_sched_idle_curr, 1);
+	else
+		__sync_fetch_and_sub(&nr_sched_idle_curr, 1);
+}
+
+/*
  * Settle up with the task that is keeping @cid across the end of its
  * slice, see keep_running().
  *
@@ -769,8 +821,12 @@ static void charge_run(struct task_struct *p, task_ctx_t *tctx, s32 cid, u64 now
  * tested against that cid meanwhile is placed against a clock that
  * stopped. @curr_since is what is not touched: it marks the moment the
  * CPU last actually changed hands.
+ *
+ * @picked says that this is a pick, which protects the task afresh. The tick
+ * only brings the accounting up to date, as update_curr() does: what is left
+ * of the protection stands, and what wakeups took off it stays off.
  */
-static void keep_charge(struct task_struct *p, s32 cid, u64 now)
+static void keep_charge(struct task_struct *p, s32 cid, u64 now, bool picked)
 {
 	struct cid_ctx __arena *cctx = cid_ctx(cid);
 	task_ctx_t *tctx = try_lookup_task_ctx(p);
@@ -788,10 +844,46 @@ static void keep_charge(struct task_struct *p, s32 cid, u64 now)
 	pk->curr_run_at = now;
 	pk->curr_request = task_request(p);
 	weight = task_weight(p, tctx);
-	set_protect_slice(pk, weight);
+	if (picked)
+		set_protect_slice(pk, &tctx->se, weight);
+	else
+		shorten_protect_slice(pk, pk->curr_dl);
 	pk->curr_se = &tctx->se;
 	pk->curr_w = weight;
-	cctx->curr_idle = p->policy == SCHED_IDLE;
+	/* A cpu.idle written during the run takes effect here. */
+	cid_set_sched_idle(cctx, task_is_sched_idle(p, tctx));
+}
+
+/*
+ * Take the task running on @cid over to the share its group hierarchy gives
+ * it now, charging what it ran at the old weight first. @now is on the rq
+ * clock and @tnow on the task clock of @cid.
+ *
+ * What is left of its protection is a distance in its virtual time like the
+ * lag and the deadline, and is rescaled with them,
+ *
+ *	vprot' = V + (vprot - V) * w / w'
+ *
+ * which rescale_entity() does around V. The vruntime is rescaled around V as
+ * well, so the distance from the vruntime gives the same answer.
+ */
+static void curr_h_refresh(struct task_struct *p, task_ctx_t *tctx, s32 cid,
+			   u64 now, u64 tnow)
+{
+	pack_t *pk = task_pack(tctx, cid);
+	u64 old;
+	s64 left;
+
+	keep_charge(p, cid, tnow, false);
+
+	old = tctx->se.vjoin_w;
+	left = (s64)(pk->curr_vprot - tctx->se.vruntime);
+	task_h_refresh(tctx, now);
+	if (tctx->se.vjoin_w)
+		pk->curr_vprot = tctx->se.vruntime +
+			vdiv(left * (s64)old, tctx->se.vjoin_w);
+
+	keep_charge(p, cid, tnow, false);
 }
 
 /*
