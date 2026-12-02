@@ -25,6 +25,11 @@ The project defines several Cargo build profiles in the top-level `Cargo.toml`:
   optimizations; for a build that stays on the build machine, pass
   `RUSTFLAGS="-C target-cpu=native"`.
 
+- **release-dist**
+  For distribution packages: fat LTO, one codegen unit, line tables for
+  backtraces, nothing stripped, `panic = "unwind"`. Let the distribution's
+  tooling strip the binary and split the debug info into a debug package.
+
 You can select a profile using the `--profile` option, for example:
 
 ```bash
@@ -241,6 +246,6 @@ cargo clean
 - **Make available system-wide**: copy binary to `/usr/local/bin` or add `~/.cargo/bin` to `PATH`
 - **Run tests**: `cargo test`
 - **Cross-compile**: `cargo build --target=<target>`
-- **Profiles available**: `release`, `release-tiny`, `release-fast`
+- **Profiles available**: `release`, `release-tiny`, `release-fast`, `release-dist`
 
 This approach allows you to build and test either the whole project at once or focus on a single scheduler or tool.
