@@ -12,13 +12,18 @@ This document explains how to build the entire project as well as individual sch
 The project defines several Cargo build profiles in the top-level `Cargo.toml`:
 
 - **release**
-  Thin LTO enabled (default for production).
+  Thin LTO across the dependency graph (default for production).
 
 - **release-tiny**
-  Stripped, thin LTO, optimized for small binary size.
+  Optimized for small binary size: `opt-level = "z"`, no LTO, one codegen
+  unit. Uses `panic = "abort"`, so `Drop` does not run after a panic. All
+  symbols are stripped, which makes backtraces much less useful.
 
 - **release-fast**
-  Optimized for compilation speed and native CPU optimizations, no LTO.
+  Optimized code (`opt-level = 3`) with faster compilation: 32 codegen units
+  and local ThinLTO only. Uses `panic = "abort"`. It sets no CPU-specific
+  optimizations; for a build that stays on the build machine, pass
+  `RUSTFLAGS="-C target-cpu=native"`.
 
 You can select a profile using the `--profile` option, for example:
 
