@@ -214,8 +214,12 @@ Slice (ns), with one division:
 n     = voluntary switches | 1
 want  = min(2 * floor(runtime / n), floor(age / (2 * n)))
 cap   = 750000 if want >= 3000000 else 1500000
-slice = max(1464, min(want, cap))
+slice = max(slice_floor, min(want, cap))
 ```
+
+`slice_floor` is calibrated at startup from the host's same-CPU switch probe (512–4096 ns,
+tag-aligned), decoupled from the cross-CPU migration break-even (`handoff_max`) and deep-idle
+exit threshold.
 
 A task that wants a whole 3 ms slice never blocks inside it: it is a compute task, and
 its grant is capped at half of what the others get.
