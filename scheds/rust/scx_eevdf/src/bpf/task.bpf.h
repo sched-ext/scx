@@ -453,12 +453,36 @@ static bool curr_owed_service(pack_t *pk, u64 now)
 }
 
 /*
- * Give the entity just picked the protection set_protect_slice() gives
- * fair.c's current entity. The EDQ augmentation supplies the shortest
- * queued request, so protection is bounded by the smallest competitor
- * instead of always extending to the current entity's deadline.
+ * The first vruntime at which @se, the entity running in @pk, is no longer
+ * owed service, ineligible_vruntime(). That is one past the average of the
+ * other members,
+ *
+ *	V' = V + w_i*(V - v_i) / (W - w_i)
+ *
+ * which the running entity does not move, so the stored reference serves
+ * with nothing projected onto it. An entity that has already left the pack
+ * is not in the stored reference either.
  */
-static void set_protect_slice(pack_t *pk, u64 weight)
+static u64 ineligible_vruntime(pack_t *pk, const sched_ent_t *se)
+{
+	u64 vref = pk->vref, w = pk->vsum_w;
+
+	if (se && se->vpack == pk && w > se->vjoin_w)
+		vref += vdiv((s64)se->vjoin_w * (s64)(vref - se->vjoin_v),
+			     w - se->vjoin_w);
+
+	return vref + 1;
+}
+
+/*
+ * Give @se, the entity just picked, the protection set_protect_slice()
+ * gives fair.c's current entity. The EDQ augmentation supplies the shortest
+ * queued request, so protection is bounded by the smallest competitor
+ * instead of always extending to the current entity's deadline. With
+ * PREEMPT_SHORT a shorter competitor also ends it where @se stops being
+ * owed service, so that the shorter request is reached sooner.
+ */
+static void set_protect_slice(pack_t *pk, const sched_ent_t *se, u64 weight)
 {
 	u64 slice = pk->curr_request, min_slice;
 	u64 vprot = pk->curr_dl;
@@ -476,6 +500,11 @@ static void set_protect_slice(pack_t *pk, u64 weight)
 
 		if (time_before(limit, vprot))
 			vprot = limit;
+		if (!no_preempt_short) {
+			limit = ineligible_vruntime(pk, se);
+			if (time_before(limit, vprot))
+				vprot = limit;
+		}
 	}
 	pk->curr_vprot = vprot;
 }
@@ -788,7 +817,7 @@ static void keep_charge(struct task_struct *p, s32 cid, u64 now)
 	pk->curr_run_at = now;
 	pk->curr_request = task_request(p);
 	weight = task_weight(p, tctx);
-	set_protect_slice(pk, weight);
+	set_protect_slice(pk, &tctx->se, weight);
 	pk->curr_se = &tctx->se;
 	pk->curr_w = weight;
 	cctx->curr_idle = p->policy == SCHED_IDLE;

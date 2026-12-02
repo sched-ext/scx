@@ -1508,6 +1508,16 @@ void BPF_STRUCT_OPS(eevdf_tick, struct task_struct *p)
 	topo = cid_topo(cid);
 
 	/*
+	 * A run that has used up its protection is asked again when there is
+	 * something to ask for, entity_tick() running update_curr(). The
+	 * dispatch that follows the ended slice is the pick, keep_running().
+	 * Ask before anything below publishes the task with fresh protection.
+	 */
+	if (cid_queued_test(cid) &&
+	    protect_slice_over(cid_pack(cid), cid_clock_task_owned(cid, now)))
+		scx_bpf_task_set_slice(p, 0);
+
+	/*
 	 * The share a task's groups give it moves with the tasks that come and
 	 * go in them: take the running task over to it, as task_tick_fair()
 	 * does through update_cfs_group() and reweight_eevdf(), charging what it

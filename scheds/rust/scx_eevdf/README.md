@@ -204,8 +204,13 @@ be turned off on the command line to compare the two rules against each other.
    qualify and the running one is left alone while it is still both eligible
    and inside its protected virtual-time interval. The interval starts at one
    minimum request among the current and queued tasks; every wakeup that does
-   not preempt clips it again to include the wakee's request,
-   `update_protect_slice()`. Once current becomes ineligible, `pick_eevdf()`
+   not preempt, a `SCHED_BATCH` or `SCHED_IDLE` one included, clips it again to
+   include the wakee's request, `update_protect_slice()`, counting from the
+   reference if the running task is over-served. With a request shorter than
+   the running task's in the queue, it also ends where that task stops being
+   owed service, `ineligible_vruntime()`. A tick that finds the interval over
+   and something queued ends the run and asks for the pick again, as
+   `update_curr()` does. Once current becomes ineligible, `pick_eevdf()`
    drops it before looking at protection. And the wakee has to be what the CPU
    would run next:
    `wakeup_preempt_fair()` preempts only when the woken task is the pick,

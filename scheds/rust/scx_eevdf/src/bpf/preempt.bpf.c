@@ -40,7 +40,8 @@
  *
  * A wakee that loses still clips curr's protection to one shortest
  * competing request past where curr has reached, update_protect_slice(),
- * and arms the hrtick.
+ * and arms the hrtick. The tick ends the run of a curr with company once
+ * that protection is over, protect_slice_over().
  *
  *
  * The hrtick
@@ -361,14 +362,19 @@ static bool queued_cid_should_preempt(s32 cid, const struct task_struct *p,
 	 * tests above collapse to these two: once the first has taken the
 	 * idle curr with a non-idle wakee, what the second and third turn
 	 * away between them is any wakee that is not of a normal policy.
+	 *
+	 * A wakee turned away here has still joined the pack, so it clips the
+	 * protection like any other that loses.
 	 */
 	p_idle = p->policy == SCHED_IDLE;
 	if (cctx->curr_idle && !p_idle) {
 		*cancel_protect = true;
 		goto preempt;
 	}
-	if (p_idle || p->policy == SCHED_BATCH)
-		goto queued;
+	if (p_idle || p->policy == SCHED_BATCH) {
+		scx_edq_min_slice(&pk->edq, &min_slice);
+		goto update;
+	}
 
 	/*
 	 * Take the eligible head and the queue's shortest request under the

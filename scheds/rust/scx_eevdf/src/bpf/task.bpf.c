@@ -326,7 +326,7 @@ void BPF_STRUCT_OPS(eevdf_running, struct task_struct *p)
 		pk->curr_since = tctx->last_run_at;
 		pk->curr_request = task_request(p);
 		weight = task_weight(p, tctx);
-		set_protect_slice(pk, weight);
+		set_protect_slice(pk, &tctx->se, weight);
 		pk->curr_se = &tctx->se;
 		/* Publish a complete current-task snapshot to remote wakeups. */
 		pk->curr_w = weight;
