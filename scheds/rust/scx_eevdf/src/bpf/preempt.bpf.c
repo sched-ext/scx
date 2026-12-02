@@ -597,7 +597,7 @@ bool BPF_STRUCT_OPS(eevdf_yield, struct task_struct *from,
 	 */
 	now = scx_bpf_now();
 	tnow = cid_clock_task_owned(cid, now);
-	keep_charge(from, cid, tnow);
+	keep_charge(from, cid, tnow, true);
 
 	if (time_after(tctx->se.vruntime,
 		       pack_vref_place(task_pack(tctx, cid), tnow)))
@@ -611,7 +611,7 @@ bool BPF_STRUCT_OPS(eevdf_yield, struct task_struct *from,
 	 * and it is a consumed request as far as the deadline is concerned.
 	 * Both are what this second settle-up is for.
 	 */
-	keep_charge(from, cid, tnow);
+	keep_charge(from, cid, tnow, true);
 
 pick:
 	/*

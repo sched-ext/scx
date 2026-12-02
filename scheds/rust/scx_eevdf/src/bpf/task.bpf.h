@@ -821,8 +821,12 @@ static void cid_set_sched_idle(struct cid_ctx __arena *cctx, bool idle)
  * tested against that cid meanwhile is placed against a clock that
  * stopped. @curr_since is what is not touched: it marks the moment the
  * CPU last actually changed hands.
+ *
+ * @picked says that this is a pick, which protects the task afresh. The tick
+ * only brings the accounting up to date, as update_curr() does: what is left
+ * of the protection stands, and what wakeups took off it stays off.
  */
-static void keep_charge(struct task_struct *p, s32 cid, u64 now)
+static void keep_charge(struct task_struct *p, s32 cid, u64 now, bool picked)
 {
 	struct cid_ctx __arena *cctx = cid_ctx(cid);
 	task_ctx_t *tctx = try_lookup_task_ctx(p);
@@ -840,11 +844,46 @@ static void keep_charge(struct task_struct *p, s32 cid, u64 now)
 	pk->curr_run_at = now;
 	pk->curr_request = task_request(p);
 	weight = task_weight(p, tctx);
-	set_protect_slice(pk, &tctx->se, weight);
+	if (picked)
+		set_protect_slice(pk, &tctx->se, weight);
+	else
+		shorten_protect_slice(pk, pk->curr_dl);
 	pk->curr_se = &tctx->se;
 	pk->curr_w = weight;
 	/* A cpu.idle written during the run takes effect here. */
 	cid_set_sched_idle(cctx, task_is_sched_idle(p, tctx));
+}
+
+/*
+ * Take the task running on @cid over to the share its group hierarchy gives
+ * it now, charging what it ran at the old weight first. @now is on the rq
+ * clock and @tnow on the task clock of @cid.
+ *
+ * What is left of its protection is a distance in its virtual time like the
+ * lag and the deadline, and is rescaled with them,
+ *
+ *	vprot' = V + (vprot - V) * w / w'
+ *
+ * which rescale_entity() does around V. The vruntime is rescaled around V as
+ * well, so the distance from the vruntime gives the same answer.
+ */
+static void curr_h_refresh(struct task_struct *p, task_ctx_t *tctx, s32 cid,
+			   u64 now, u64 tnow)
+{
+	pack_t *pk = task_pack(tctx, cid);
+	u64 old;
+	s64 left;
+
+	keep_charge(p, cid, tnow, false);
+
+	old = tctx->se.vjoin_w;
+	left = (s64)(pk->curr_vprot - tctx->se.vruntime);
+	task_h_refresh(tctx, now);
+	if (tctx->se.vjoin_w)
+		pk->curr_vprot = tctx->se.vruntime +
+			vdiv(left * (s64)old, tctx->se.vjoin_w);
+
+	keep_charge(p, cid, tnow, false);
 }
 
 /*

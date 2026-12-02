@@ -927,7 +927,7 @@ void BPF_STRUCT_OPS(eevdf_dispatch, s32 cid, struct task_struct *prev)
 			return;
 		/* Nothing to hand over: @prev stays, and no requeue follows. */
 		WRITE_ONCE(cid_ctx(cid)->requeue_pending, 0);
-		keep_charge(prev, cid, tnow);
+		keep_charge(prev, cid, tnow, true);
 		/*
 		 * Unless its cgroup is out of bandwidth: leave the slice ended
 		 * and let the kernel hand it back. SCX_OPS_ENQ_LAST is what
