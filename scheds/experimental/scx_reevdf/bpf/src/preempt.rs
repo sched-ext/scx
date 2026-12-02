@@ -20,7 +20,7 @@ use scx_rustsched::dsq::{self, Edq};
 use scx_rustsched::sched::Cid;
 use scx_rustsched::task::Task;
 
-/// Does a task queued on `cid` with `deadline` preempt the task running
+/// Does a task queued on `cid`, `fork` for a new one, preempt the task running
 /// there? wakeup_preempt_fair() reschedules when the pick would now be the
 /// wakee, which with equal requests takes all of:
 ///
@@ -33,6 +33,8 @@ use scx_rustsched::task::Task;
 /// - an earlier deadline than the first eligible queued task, or the
 ///   preemption only trades the running task for the head a slice early.
 ///
+/// A new task asking for no less than the running one never does, WF_FORK.
+///
 /// Everything is in `cid`'s virtual time, with the running task's uncharged
 /// service projected onto both sides.
 #[inline(never)]
@@ -40,7 +42,7 @@ pub(crate) fn should_preempt(
     cid: Cid,
     task: &Task,
     state: &taskctx::Context,
-    deadline: u64,
+    fork: bool,
     now: u64,
 ) -> bool {
     if !pack::running(cid) {
@@ -66,6 +68,7 @@ pub(crate) fn should_preempt(
         pack::cancel_protect(cid, now);
         return true;
     }
+    let deadline = state.deadline().get();
     let request = task_request(task);
     let curr_request = pack::curr_request(cid);
     if idle != curr_idle || policy == SCHED_IDLE || policy == SCHED_BATCH {
@@ -93,6 +96,11 @@ pub(crate) fn should_preempt(
         // running task overrides its protection.
         if features::preempt_short() && request < curr_request {
             break 'decide true;
+        }
+        // The parent of a new task is likely to exec or to wait for it
+        // soon, and the two share little before that.
+        if fork {
+            break 'decide false;
         }
         let owed = eligibility && pack::curr_owed(cid, now);
         let (curr_deadline, protect) = pack::curr_deadline(cid);

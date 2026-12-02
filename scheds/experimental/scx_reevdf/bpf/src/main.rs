@@ -556,6 +556,8 @@ fn enqueue(task: &Task, enq_flags: EnqFlags) {
     {
         state.end_request();
     }
+    // The first deadline clears the mark of a new task.
+    let fork = state.initial().get();
     prepare_request(task, &state);
     let deadline = state.deadline().get();
     // A donor goes on with the request it was in, as it does in fair.c,
@@ -573,7 +575,7 @@ fn enqueue(task: &Task, enq_flags: EnqFlags) {
     // empty: it is FIFO, and a second winner would jump the first
     // without comparing deadlines. A later wakee keeps its order here.
     if !displaced
-        && should_preempt(cid, task, &state, deadline, now)
+        && should_preempt(cid, task, &state, fork, now)
         && dsq::nr_queued(Dsq::LocalOn(cid)) == 0
     {
         // PREEMPT_SHORT overrides the running task's protection, and
