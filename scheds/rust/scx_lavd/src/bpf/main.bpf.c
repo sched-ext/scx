@@ -224,6 +224,9 @@ const volatile u8	no_fast_lb = 0;
 /* Turn off the force-stealing limits; set via --no-force-steal-limit. */
 const volatile u8	no_force_steal_limit = 0;
 
+/* Opt into local queueing and preemption for per-CPU kernel wakeups. */
+const volatile bool	percpu_kthread_preempt = false;
+
 /* Disable the proactive overflow-set extension on wake-up;
  * set via --no-ovrflw-extend. */
 const volatile u8	no_ovrflw_extend;
@@ -840,6 +843,35 @@ static int cgroup_throttled(struct task_struct *p, task_ctx *taskc, bool put_asi
 	return ret;
 }
 
+static bool enqueue_percpu_kernel(struct task_struct *p, task_ctx *taskc,
+				 struct cpu_ctx *cpuc, u64 enq_flags)
+{
+	if (!percpu_kthread_preempt || !is_kernel_task(p) ||
+	    !is_permanently_pinned(p) ||
+	    !test_task_flag(taskc, LAVD_FLAG_IS_WAKEUP))
+		return false;
+
+	/*
+	 * Per-CPU kernel work cannot use another CPU when its only CPU is
+	 * busy. On wakeup, bypass learned criticality and shared deadlines.
+	 * After consuming a slice, it returns through normal deadline
+	 * ordering so sustained kernel work competes with userspace.
+	 *
+	 * The caller has already checked cpu.max. A local-queue reenqueue
+	 * preserves the wakeup and remaining slice. RT/DL keeps its higher
+	 * class priority.
+	 */
+	if (!no_preemption)
+		enq_flags |= SCX_ENQ_PREEMPT;
+	reset_task_flag(taskc, LAVD_FLAG_WARM_CPU);
+	account_queued_load(taskc, cpuc->cpdom_id);
+	account_queued_load_pcpu(taskc, get_primary_cpu(cpuc->cpu_id));
+	scx_bpf_dsq_insert(p, SCX_DSQ_LOCAL_ON | cpuc->cpu_id,
+			   p->scx.slice, enq_flags);
+	scx_bpf_kick_cpu(cpuc->cpu_id, SCX_KICK_IDLE);
+	return true;
+}
+
 s32 BPF_STRUCT_OPS(lavd_select_cpu, struct task_struct *p, s32 prev_cpu,
 		   u64 wake_flags)
 {
@@ -922,7 +954,11 @@ s32 BPF_STRUCT_OPS(lavd_select_cpu, struct task_struct *p, s32 prev_cpu,
 			if (enable_cpu_bw &&
 			    (cgroup_throttled(p, ictx.taskc, false) == -EAGAIN))
 				goto out;
+			if (percpu_kthread_preempt && is_kernel_task(p) &&
+			    is_permanently_pinned(p))
+				set_task_flag(ictx.taskc, LAVD_FLAG_IS_WAKEUP);
 			scx_bpf_task_set_dsq_vtime(p, calc_when_to_run(p, ictx.taskc));
+			reset_task_flag(ictx.taskc, LAVD_FLAG_SLICE_CALCULATED);
 			scx_bpf_task_set_slice(p, LAVD_SLICE_MAX_NS_DFL);
 			account_queued_load(ictx.taskc, cpuc->cpdom_id);
 			account_queued_load_pcpu(ictx.taskc,
@@ -975,10 +1011,10 @@ void BPF_STRUCT_OPS(lavd_enqueue, struct task_struct *p, u64 enq_flags)
 		}
 
 		/*
-		 * The task has not run since, so its slice, CPU choice, and
-		 * queued-load accounting are still valid -- reuse the cached
-		 * suggested_cpu_id and reinsert into the previously chosen
-		 * cpdom DSQ, never the local DSQ it was just drained from.
+		 * Reuse the cached CPU choice and queued-load accounting.
+		 * Movable work returns to a custom DSQ so another CPU can
+		 * consume it. Per-CPU kernel wakeups have no alternative CPU
+		 * and return to the local queue with their remaining slice.
 		 */
 		cpu = taskc->suggested_cpu_id;
 		/*
@@ -1016,6 +1052,9 @@ void BPF_STRUCT_OPS(lavd_enqueue, struct task_struct *p, u64 enq_flags)
 		 */
 		scx_bpf_task_set_dsq_vtime(p, calc_when_to_run(p, taskc));
 
+		if (enqueue_percpu_kernel(p, taskc, cpuc, enq_flags))
+			return;
+
 		dsq_id = get_target_dsq_id(p, cpuc, taskc);
 		scx_bpf_dsq_insert_vtime(p, dsq_id, p->scx.slice,
 					 p->scx.dsq_vtime, enq_flags);
@@ -1031,6 +1070,7 @@ void BPF_STRUCT_OPS(lavd_enqueue, struct task_struct *p, u64 enq_flags)
 		reset_task_flag(taskc, LAVD_FLAG_IS_WAKEUP);
 
 	scx_bpf_task_set_dsq_vtime(p, calc_when_to_run(p, taskc));
+	reset_task_flag(taskc, LAVD_FLAG_SLICE_CALCULATED);
 	scx_bpf_task_set_slice(p, LAVD_SLICE_MIN_NS_DFL);
 
 	/*
@@ -1122,6 +1162,9 @@ void BPF_STRUCT_OPS(lavd_enqueue, struct task_struct *p, u64 enq_flags)
 					    LAVD_CPUPERF_RISE);
 		}
 	}
+
+	if (enqueue_percpu_kernel(p, taskc, cpuc, enq_flags))
+		return;
 
 	/*
 	 * Enqueue the task to a DSQ. If it is safe to directly dispatch
@@ -1269,6 +1312,9 @@ int enqueue_cb(struct task_struct __arg_trusted *p, task_ctx *taskc)
 	 * writes it: the kernel lets only the scheduler that owns the task
 	 * change its vtime, and moving the task to another cgroup keeps it.
 	 */
+	reset_task_flag(taskc, LAVD_FLAG_SLICE_CALCULATED);
+	if (enqueue_percpu_kernel(p, taskc, cpuc, 0))
+		return 0;
 	dsq_id = get_target_dsq_id(p, cpuc, taskc);
 	scx_bpf_dsq_insert_vtime(p, dsq_id, p->scx.slice, p->scx.dsq_vtime, 0);
 	account_queued_load(taskc, cpuc->cpdom_id);
@@ -1341,6 +1387,7 @@ void consume_prev(struct task_struct *prev, task_ctx *taskc_prev, struct cpu_ctx
 	 * Refill the time slice.
 	 */
 	scx_bpf_task_set_slice(prev, calc_time_slice(taskc_prev, cpuc));
+	set_task_flag(taskc_prev, LAVD_FLAG_SLICE_CALCULATED);
 
 	/*
 	 * Reset prev task's lock and futex boost count
@@ -1824,10 +1871,15 @@ void BPF_STRUCT_OPS(lavd_running, struct task_struct *p)
 	unaccount_queued_load_pcpu(taskc);
 
 	/*
-	 * Calculate the task's time slice here,
-	 * as it depends on the system load.
+	 * Calculate a new slice after enqueue. A higher-priority class can
+	 * preempt and resume this task without a new enqueue, or bounce it
+	 * through SCX_ENQ_REENQ. Keep the kernel's remaining slice in both
+	 * cases, so repeated RT/DL preemption cannot prevent it from expiring.
 	 */
-	scx_bpf_task_set_slice(p, calc_time_slice(taskc, cpuc));
+	if (!test_task_flag(taskc, LAVD_FLAG_SLICE_CALCULATED)) {
+		scx_bpf_task_set_slice(p, calc_time_slice(taskc, cpuc));
+		set_task_flag(taskc, LAVD_FLAG_SLICE_CALCULATED);
+	}
 
 	/*
 	 * Update the current logical clock.
@@ -2429,6 +2481,7 @@ s32 BPF_STRUCT_OPS_SLEEPABLE(lavd_init_task, struct task_struct *p,
 	WRITE_ONCE(taskc->queued_on_cpu_id, -1);
 	taskc->pid = p->pid;
 	taskc->cgrp_id = args->cgroup->kn->id;
+	reset_task_flag(taskc, LAVD_FLAG_SLICE_CALCULATED);
 
 	/* Per-CPU warmth is task+CPU private -- never inherit it. */
 	taskc->cpu_heat = 0;
