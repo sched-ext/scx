@@ -63,6 +63,20 @@ lto = false
 codegen-units = 32
 panic = "abort"
 
+# For distribution packages: the best code, kept debuggable. Debug info
+# stays in the binary for the distribution's tooling to split into a
+# debug package; strip = "none" also keeps debug info that comes from
+# RUSTFLAGS, which the implicit strip = "debuginfo" of a profile without
+# debug would remove. panic = "unwind" is what release already uses; it
+# is spelled out because Drop must run after a panic.
+[profile.release-dist]
+inherits = "release"
+lto = "fat"
+codegen-units = 1
+debug = "line-tables-only"
+strip = "none"
+panic = "unwind"
+
 [profile.ci]
 inherits = "dev"
 debug = 0
