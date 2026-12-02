@@ -13,8 +13,8 @@
 //! Counterpart in scx_eevdf: preempt.bpf.c.
 
 use crate::{
-    SCHED_BATCH, SCHED_IDLE, accounting::time_before, charge, clock, effective_weight, features,
-    hrtick, pack, prepare_request, task_policy, task_request, taskctx,
+    SCHED_BATCH, SCHED_IDLE, accounting::time_before, cgroup, charge, clock, effective_weight,
+    features, hrtick, pack, prepare_request, task_policy, task_request, taskctx,
 };
 use scx_rustsched::dsq::{self, Edq};
 use scx_rustsched::sched::Cid;
@@ -53,18 +53,22 @@ pub(crate) fn should_preempt(
         hrtick::start(cid, now);
         return false;
     }
-    // The policies first, wakeup_preempt_fair(): a SCHED_IDLE task
-    // running is interrupted for anything else, protection and all, and
-    // a SCHED_IDLE or SCHED_BATCH wakee interrupts nothing. Those are
-    // policies for work that gives up latency, not for work served less.
+    // The policies first, wakeup_preempt_fair(): SCHED_IDLE work running,
+    // by policy or by an idle cgroup, is interrupted for anything else,
+    // protection and all, and SCHED_IDLE work or a SCHED_BATCH wakee
+    // interrupts nothing. Those are for work that gives up latency, not
+    // for work served less. Two tasks of a normal policy in idle cgroups
+    // are equals, and go on to the pick.
     let policy = task_policy(task);
-    if pack::curr_idle(cid) && policy != SCHED_IDLE {
+    let idle = cgroup::sched_idle(task, state);
+    let curr_idle = pack::curr_sched_idle(cid);
+    if curr_idle && !idle {
         pack::cancel_protect(cid, now);
         return true;
     }
     let request = task_request(task);
     let curr_request = pack::curr_request(cid);
-    if policy == SCHED_IDLE || policy == SCHED_BATCH {
+    if idle != curr_idle || policy == SCHED_IDLE || policy == SCHED_BATCH {
         // It has still joined the pack, so it clips the protection like
         // any other wakee that loses.
         clip_protect(cid, now, request, cid.min_slice());
@@ -139,6 +143,8 @@ pub(crate) fn keep_charge(task: &Task, state: &taskctx::Context, cid: Cid, now: 
     clock::owned(cid, now);
     charge(task, state, cid);
     prepare_request(task, state);
+    // A cpu.idle written during the run takes effect here.
+    pack::set_sched_idle(cid, cgroup::sched_idle(task, state));
     let request = task_request(task);
     pack::publish(
         cid,

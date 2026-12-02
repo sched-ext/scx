@@ -812,12 +812,7 @@ fn running(task: &Task) {
             pack::reweight(&state, weight, now);
         }
         let weight = effective_weight(task, &state);
-        let idle = task_policy(task) == SCHED_IDLE;
-        pack::set_class(
-            cid,
-            idle,
-            idle || (state.group().get().is_some() && cgroup::in_idle_group(&state)),
-        );
+        pack::set_sched_idle(cid, cgroup::sched_idle(task, &state));
         prepare_request(task, &state);
         pressure::resumed(cid, tnow);
         pressure::demand(cid, true, now);

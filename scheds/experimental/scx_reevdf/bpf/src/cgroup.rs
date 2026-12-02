@@ -49,12 +49,13 @@ use scx_rustsched::time;
 use scx_rustsched::var::Var;
 
 use crate::{
-    WEIGHT_IDLEPRIO,
+    SCHED_IDLE, WEIGHT_IDLEPRIO,
     accounting::{
         GROUP_WEIGHT_SHIFT, UTIL_HALF_LIFE_NS, cgroup_load_weight, group_shares, prop_weight,
         round_weight,
     },
     ravg::{FRAC_BITS, Ravg, accumulate, read},
+    task_policy,
     taskctx::{self, Context},
 };
 
@@ -394,6 +395,13 @@ pub fn in_idle_group(state: &Context) -> bool {
         queue = parent;
     }
     false
+}
+
+/// Is `task` SCHED_IDLE work, by its policy or by an idle cgroup anywhere
+/// above it? se_is_idle().
+#[inline(always)]
+pub fn sched_idle(task: &Task, state: &Context) -> bool {
+    task_policy(task) == SCHED_IDLE || in_idle_group(state)
 }
 
 /// Take the task out of its group's load, as it leaves its pack.

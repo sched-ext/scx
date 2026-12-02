@@ -57,14 +57,14 @@ scx_rustsched::arena_struct! {
         hrtick_at: u64,
         hrtick_due: u64,
         hrtick_run_at: u64,
-        /// Whether the running task is SCHED_IDLE, which any other wakee
-        /// preempts, and whether it is SCHED_IDLE work at all, by policy
-        /// or by an idle cgroup, which makes the CID a wakeup target, see
-        /// curr_sched_idle().
-        curr_idle: u64,
+        /// Whether the running task is SCHED_IDLE work, by policy or by an
+        /// idle cgroup, which any other wakee preempts and which makes the
+        /// CID a wakeup target, see curr_sched_idle().
         curr_sched_idle: u64,
         /// The context of the running task, see lone_reference().
         curr_task: Option<Context>,
+        /// Keeps the packs of two CIDs off one cache line.
+        pad: u64,
     }
 }
 
@@ -224,19 +224,16 @@ pub fn publish(
 pub fn unpublish(cid: Cid) {
     if valid(cid) {
         pack(cid).curr_weight().set(0);
-        set_class(cid, false, false);
+        set_sched_idle(cid, false);
     }
 }
 
-/// Record what the task starting on `cid` is: SCHED_IDLE by policy, and
-/// SCHED_IDLE work by policy or by an idle cgroup.
+/// Record whether the task running on `cid` is SCHED_IDLE work, by policy or
+/// by an idle cgroup.
 #[inline(always)]
-pub fn set_class(cid: Cid, idle: bool, sched_idle: bool) {
+pub fn set_sched_idle(cid: Cid, sched_idle: bool) {
     if !valid(cid) {
         return;
-    }
-    if (pack(cid).curr_idle().get() != 0) != idle {
-        pack(cid).curr_idle().set(u64::from(idle));
     }
     let was = pack(cid).curr_sched_idle().get() != 0;
     if was != sched_idle {
@@ -251,12 +248,6 @@ pub fn set_class(cid: Cid, idle: bool, sched_idle: bool) {
 #[inline(always)]
 pub fn any_sched_idle() -> bool {
     SCHED_IDLE_CIDS.count.get() != 0
-}
-
-/// Is the task running on `cid` SCHED_IDLE?
-#[inline(always)]
-pub fn curr_idle(cid: Cid) -> bool {
-    valid(cid) && pack(cid).curr_weight().get() != 0 && pack(cid).curr_idle().get() != 0
 }
 
 /// Does `cid` run SCHED_IDLE work, a task of SCHED_IDLE policy or one in an
