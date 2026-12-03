@@ -4,8 +4,9 @@
 use scx_rustsched_build::{Spec, build_plugin, export_plugin};
 
 /// The crate of each plugin, which names its object, and its manifest.
-const PLUGINS: [(&str, &str); 2] = [
+const PLUGINS: [(&str, &str); 3] = [
     ("scx_reevdf_borrowing", "plugins/borrowing/Cargo.toml"),
+    ("scx_reevdf_heartbeat", "plugins/heartbeat/Cargo.toml"),
     ("scx_reevdf_virtual_llc", "plugins/virtual_llc/Cargo.toml"),
 ];
 

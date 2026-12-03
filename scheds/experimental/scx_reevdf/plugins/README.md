@@ -1,8 +1,9 @@
 # Reevdf plugins
 
-Two plugins are built with the scheduler and exported beside it: virtual-time
-borrowing, which replaces `enqueue`, and virtual LLCs, which replaces
-`select_cid`. They can be loaded together.
+Three plugins are built with the scheduler and exported beside it: virtual-time
+borrowing, which replaces `enqueue`, virtual LLCs, which replaces `select_cid`,
+and a heartbeat, which replaces nothing and samples the idle CPUs from a timer.
+They can be loaded together.
 
 ## Virtual-time borrowing plugin
 
@@ -94,12 +95,14 @@ cargo test --manifest-path scheds/experimental/scx_reevdf/plugins/borrowing/Carg
 ```
 
 The VM test checks verification, conflicts, callback selection, positive
-borrowing under pinned CPU contention, and clean arena teardown. It requires
+borrowing under pinned CPU contention, and clean arena teardown. With the
+heartbeat plugin as a third argument it also checks timers and a failing
+`init()`. It requires
 bpftool and a disposable VM with a CID-capable kernel and BPF arena support:
 
 ```sh
 # From a built kernel tree, using absolute paths:
-vng --cpus 4 --memory 4G -- 'python3 /path/to/scx/scheds/experimental/scx_reevdf/plugins/test.py /path/to/scx/target/debug/scx_reevdf /path/to/scx/target/debug/scx_reevdf_borrowing.bpf.o'
+vng --cpus 4 --memory 4G -- 'python3 /path/to/scx/scheds/experimental/scx_reevdf/plugins/test.py /path/to/scx/target/debug/scx_reevdf /path/to/scx/target/debug/scx_reevdf_borrowing.bpf.o /path/to/scx/target/debug/scx_reevdf_heartbeat.bpf.o'
 ```
 
 ## Virtual LLC plugin
@@ -136,4 +139,17 @@ that the host makes from `enqueue` does not use the groups.
 
 ```sh
 cargo test --manifest-path scheds/experimental/scx_reevdf/plugins/virtual_llc/Cargo.toml --target-dir target/plugin-tests
+```
+
+## Heartbeat plugin
+
+`heartbeat/src/main.rs` is an example of a plugin with a timer. Its `init()`
+sets the timer up and arms it. The timer counts the idle CPUs in the host's
+state, adds them to `heartbeat.idle` and arms itself again.
+`heartbeat.samples` is the number of samples, so that the first divided by the
+second is the average number of idle CPUs.
+`--plugin-param heartbeat.period_us=N` sets the period, 10000 us by default.
+
+```sh
+sudo target/release/scx_reevdf --plugin target/release/scx_reevdf_heartbeat.bpf.o --stats 1
 ```

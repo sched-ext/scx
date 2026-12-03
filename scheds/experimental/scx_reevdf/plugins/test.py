@@ -19,8 +19,29 @@ def run(*args, ok=True):
     return result.stdout + result.stderr
 
 
+def check_heartbeat(host, plugin, heartbeat):
+    """A timer of the plugin, set up by its init(), alone and with another."""
+    state = Path("/sys/kernel/sched_ext/state")
+    run(host, "--plugin", heartbeat, "--verify")
+    for others in [[], ["--plugin", plugin]]:
+        log = run(host, "--plugin", heartbeat, *others, "--plugin-param",
+                  "heartbeat.period_us=5000", "--duration", "5", "--stats", "1", "-v")
+        samples = sum(map(int, re.findall(r"plugin heartbeat\.samples (\d+)", log)))
+        idle = sum(map(int, re.findall(r"plugin heartbeat\.idle (\d+)", log)))
+        # 200 a second. The last interval is not reported.
+        assert 400 < samples < 1200, f"samples={samples}\n{log[-12000:]}"
+        assert 0 < idle <= samples * os.cpu_count(), f"idle={idle} samples={samples}"
+        assert "errors=0 failures=0" in log, log[-12000:]
+        assert state.read_text().strip() == "disabled"
+    # An init() that fails takes the scheduler down with it.
+    error = run(host, "--plugin", heartbeat, "--plugin-param", "heartbeat.period_us=0",
+                "--duration", "5", ok=False)
+    assert "init() of plugin heartbeat failed" in error, error
+    assert state.read_text().strip() == "disabled"
+
+
 def main():
-    host, plugin = map(str, map(Path.resolve, map(Path, sys.argv[1:])))
+    host, plugin, *heartbeat = map(str, map(Path.resolve, map(Path, sys.argv[1:])))
     assert Path("/sys/kernel/sched_ext/state").read_text().strip() == "disabled"
     run(host, "--verify")
     run(host, "--plugin", plugin, "--verify")
@@ -104,7 +125,10 @@ while time.monotonic() < end:
                 for worker in workers:
                     worker.wait(timeout=10)
         assert Path("/sys/kernel/sched_ext/state").read_text().strip() == "disabled"
-    print(f"PASS: verifier, conflicts, callback selection, {borrowed} credited wakeups and arena teardown")
+    for path in heartbeat:
+        check_heartbeat(host, plugin, path)
+    print(f"PASS: verifier, conflicts, callback selection, {borrowed} credited wakeups and arena teardown"
+          + (", timers" if heartbeat else ""))
 
 
 if __name__ == "__main__":
