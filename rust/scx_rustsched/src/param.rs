@@ -30,6 +30,10 @@
 //! loader fills from a list.
 //! The values are frozen when the object is loaded, so the verifier sees
 //! them as constants and drops the branches a `bool` rules out.
+//!
+//! A load-time plugin shares the host's tunables and declares its own with
+//! `plugin_params!`. `--plugin-param my_plugin.group_cores=4` sets
+//! GROUP_CORES of the plugin of that name.
 
 use core::ptr::read_volatile;
 
@@ -98,5 +102,27 @@ macro_rules! params {
         ))]
         $vis static $name: $crate::param::Param<$type> = $crate::param::Param::new($value);
         $crate::params! { $($rest)* }
+    };
+}
+
+/// Declare a plugin's own tunables: `NAME: type = default;` for each, of an
+/// integer type or `bool`. The default holds unless `--plugin-param` sets
+/// another value. The prefixes of the section and the symbol keep them apart
+/// from the host's.
+#[macro_export]
+macro_rules! plugin_params {
+    ($($(#[$doc:meta])* $vis:vis $name:ident: $type:ty = $value:expr;)*) => {
+        $(
+            $(#[$doc])*
+            #[used]
+            #[unsafe(export_name = concat!("plugin_param_", stringify!($name)))]
+            #[unsafe(link_section = concat!(
+                ".rodata.plugin.param.",
+                stringify!($name),
+                ".",
+                stringify!($type)
+            ))]
+            $vis static $name: $crate::param::Param<$type> = $crate::param::Param::new($value);
+        )*
     };
 }

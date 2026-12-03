@@ -30,7 +30,7 @@
 //! A map both objects have under one name is the host's. What the plugin
 //! keeps for itself has a name that says so: a section that starts with
 //! `.data.plugin` or `.bss.plugin`, a map that starts with `plugin_`, or
-//! what `plugin_counters!` declares.
+//! what `plugin_params!` and `plugin_counters!` declare.
 
 use scx_rustsched_abi::PLUGIN_PROTECTED;
 pub use scx_rustsched_abi::{Callback, PluginHeader};

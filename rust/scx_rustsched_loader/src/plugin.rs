@@ -142,10 +142,17 @@ impl Header {
     }
 }
 
-/// The section prefix of `scx_rustsched::plugin_counters!`.
+/// The section prefixes of `scx_rustsched::plugin_params!`, which the type
+/// follows, and of `plugin_counters!`.
+const PARAM_PREFIX: &str = ".rodata.plugin.param.";
 const COUNTER_PREFIX: &str = ".data.plugin.counter.";
 
-/// What users call `item`, a counter of `plugin`.
+/// The name and type of the plugin parameter `section` holds, if it does.
+fn param_of(section: &str) -> Option<(&str, &str)> {
+    section.strip_prefix(PARAM_PREFIX)?.rsplit_once('.')
+}
+
+/// What users call `item`, a parameter or a counter of `plugin`.
 fn label(plugin: &str, item: &str) -> String {
     format!("{plugin}.{}", item.to_ascii_lowercase())
 }
@@ -162,7 +169,7 @@ fn private(name: &str, read_only: bool) -> Result<bool> {
     {
         return Ok(true);
     }
-    // The compiler's literals.
+    // The compiler's literals, and the plugin's own parameters.
     if name.starts_with(".rodata") || name.ends_with(".rodata") {
         ensure!(read_only, "{name} is not read-only");
         return Ok(true);
@@ -174,6 +181,36 @@ fn private(name: &str, read_only: bool) -> Result<bool> {
         "{name}: a plugin's state needs a section of its own, see shared!"
     );
     Ok(false)
+}
+
+/// The `NAME=VALUE` settings by name.
+fn param_settings(settings: &[String]) -> Result<BTreeMap<&str, &str>> {
+    let mut values = BTreeMap::new();
+    for setting in settings {
+        let (name, value) = setting
+            .split_once('=')
+            .with_context(|| format!("--plugin-param {setting}: needs NAME=VALUE"))?;
+        ensure!(
+            values.insert(name, value).is_none(),
+            "--plugin-param sets {name} twice"
+        );
+    }
+    Ok(values)
+}
+
+/// Show the value of a parameter of type `ty`, from its bytes.
+fn param_text(ty: &str, data: &[u8]) -> String {
+    let mut bytes = [0; 8];
+    let signed = ty.starts_with('i') && data.last().is_some_and(|byte| byte & 0x80 != 0);
+    if signed {
+        bytes = [0xff; 8];
+    }
+    bytes[..data.len()].copy_from_slice(data);
+    match (ty, u64::from_ne_bytes(bytes)) {
+        ("bool", value) => (value != 0).to_string(),
+        (_, value) if signed => (value as i64).to_string(),
+        (_, value) => value.to_string(),
+    }
 }
 
 fn kernel_member(callback: Callback, ops: Struct<'_>) -> String {
@@ -214,6 +251,33 @@ pub(crate) struct Providers {
     pub counters: BTreeMap<String, (usize, String)>,
 }
 
+/// Set the parameters of the plugin `name` that `settings` names, and take
+/// them out of it.
+fn set_params(
+    object: &mut OpenObject,
+    name: &str,
+    settings: &mut BTreeMap<&str, &str>,
+) -> Result<()> {
+    for mut map in object.maps_mut() {
+        let section = map.name().to_string_lossy().into_owned();
+        let Some((tunable, ty)) = param_of(&section) else {
+            continue;
+        };
+        let label = label(name, tunable);
+        let data = map
+            .initial_value_mut()
+            .with_context(|| format!("parameter {label} has no value"))?;
+        if let Some(text) = settings.remove(label.as_str()) {
+            let value = crate::param_parse(ty, data.len(), text)
+                .with_context(|| format!("parameter {label}: {text:?} is not a valid {ty}"))?;
+            let size = data.len();
+            data.copy_from_slice(&value.to_ne_bytes()[..size]);
+        }
+        log::info!("plugin param {label} = {}", param_text(ty, data));
+    }
+    Ok(())
+}
+
 /// The callbacks the programs of `object` replace.
 fn callbacks_of(object: &OpenObject) -> Result<BTreeSet<Callback>> {
     let mut callbacks = BTreeSet::new();
@@ -250,6 +314,7 @@ impl Plan {
             .context("this scheduler does not take plugins")?;
         let mut claimed = BTreeSet::new();
         let mut names = BTreeSet::new();
+        let mut settings = param_settings(&options.plugin_params)?;
         let mut plugins = Vec::new();
         for path in &options.plugins {
             let bytes =
@@ -257,7 +322,8 @@ impl Plan {
             let mut open = || -> Result<Pending> {
                 let header = Header::read(&bytes, PLUGIN_SECTION)?
                     .context("the object is not a plugin: it has no .scx.plugin section")?;
-                let object = crate::open("scx_plugin", &bytes, &options.libbpf, options.verbose)?;
+                let mut object =
+                    crate::open("scx_plugin", &bytes, &options.libbpf, options.verbose)?;
                 let callbacks = callbacks_of(&object)?;
                 host.accepts(&header, &callbacks)?;
                 for &callback in &callbacks {
@@ -272,6 +338,7 @@ impl Plan {
                     "multiple plugins are named {}",
                     header.name
                 );
+                set_params(&mut object, &header.name, &mut settings)?;
                 Ok(Pending {
                     path: path.clone(),
                     name: header.name,
@@ -281,6 +348,11 @@ impl Plan {
             };
             plugins.push(open().with_context(|| format!("plugin {}", path.display()))?);
         }
+        ensure!(
+            settings.is_empty(),
+            "no plugin has the parameters: {}",
+            settings.keys().copied().collect::<Vec<_>>().join(", ")
+        );
         Ok(Self { plugins })
     }
 
@@ -865,7 +937,7 @@ mod tests {
             ".rodata",
             "scx_plug.rodata",
             ".rodata.cst16",
-            ".rodata.plugin.literals",
+            ".rodata.plugin.param.SIZE.u32",
         ] {
             assert!(private(name, true).unwrap(), "{name}");
             assert!(private(name, false).is_err(), "{name}");
@@ -873,6 +945,35 @@ mod tests {
         for name in [".data", ".bss", "scx_plug.data", "scx_plug.bss"] {
             assert!(private(name, false).is_err(), "{name}");
         }
+    }
+
+    #[test]
+    fn params_are_named_by_their_section() {
+        assert_eq!(
+            param_of(".rodata.plugin.param.SIZE.u32"),
+            Some(("SIZE", "u32"))
+        );
+        // The host's tunables are shared, not set here.
+        assert_eq!(param_of(".rodata.param.SIZE.u32"), None);
+        assert_eq!(param_of(".rodata.plugin.literals"), None);
+        assert_eq!(
+            label("virtual_llc", "GROUP_CORES"),
+            "virtual_llc.group_cores"
+        );
+    }
+
+    #[test]
+    fn param_settings_are_unique_pairs() {
+        let settings = |list: &[&str]| {
+            let list: Vec<_> = list.iter().map(|s| s.to_string()).collect();
+            param_settings(&list).map(|found| found.len())
+        };
+        assert_eq!(settings(&["a.b=1", "a.c=0x10"]).unwrap(), 2);
+        assert!(settings(&["a.b"]).is_err());
+        assert!(settings(&["a.b=1", "a.b=2"]).is_err());
+        assert_eq!(param_text("u32", &8_u32.to_ne_bytes()), "8");
+        assert_eq!(param_text("i16", &(-3_i16).to_ne_bytes()), "-3");
+        assert_eq!(param_text("bool", &[1]), "true");
     }
 
     #[test]

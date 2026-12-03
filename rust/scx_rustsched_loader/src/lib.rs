@@ -1404,6 +1404,8 @@ pub struct RunOptions {
     pub version: &'static str,
     /// BPF plugin objects, composed before scheduler registration.
     pub plugins: Vec<PathBuf>,
+    /// `NAME=VALUE` for parameters the plugins declare.
+    pub plugin_params: Vec<String>,
 }
 
 /// How the CPUs' capacities and packing ranks are read for the scheduler,
@@ -1881,6 +1883,13 @@ struct Cli {
         help = "Replace exported callbacks with a BPF plugin (repeatable)"
     )]
     plugins: Vec<PathBuf>,
+    #[arg(
+        long = "plugin-param",
+        value_name = "NAME=VALUE",
+        requires = "plugins",
+        help = "Set a parameter of a plugin (repeatable)"
+    )]
+    plugin_params: Vec<String>,
     #[arg(short = 'v', long, help = "Enable libbpf debug output")]
     verbose: bool,
     #[arg(short = 'V', long, help = "Print the scheduler version and exit")]
@@ -2010,6 +2019,7 @@ pub fn cli<S: Scheduler>(
             stats: options.stats,
             version,
             plugins: options.plugins,
+            plugin_params: options.plugin_params,
         },
         &shutdown,
         &matches,

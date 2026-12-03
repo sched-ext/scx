@@ -246,6 +246,23 @@ precedes their destruction. `OpsProfiler::sample_loaded()` reports the
 selected callback providers; `sample()` remains available for an individual
 object. Replacing callbacks adds no plugin dispatch to the scheduling path.
 
+A plugin declares tunables of its own, integers or `bool`s, with a default:
+
+```rust,ignore
+scx_rustsched::plugin_params! {
+    /// Cores in a group.
+    GROUP_CORES: u32 = 8;
+}
+```
+
+`--plugin-param my_plugin.group_cores=4` sets it, with the name of the plugin
+and the tunable in lower case. Repeat the option for more parameters. The
+values are written before the plugin is loaded and frozen, as the host's
+tunables are, so reading one costs no map lookup. An unknown name and a value
+outside the range of the type are errors. The loader prints the value of every
+parameter at startup, also with `--verify`. The host's tunables keep their own
+options, and a plugin reads them as the host does.
+
 A plugin declares counters with `plugin_counters!`, and adds to one with
 `HITS.add(1)`:
 

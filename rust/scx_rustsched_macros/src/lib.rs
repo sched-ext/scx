@@ -172,7 +172,7 @@ fn callbacks_of(item: &TokenStream) -> Result<(String, Vec<(String, usize)>), St
 /// ```
 ///
 /// `host` is the type that implements `plugin::Host`, and `name` is what
-/// the plugin's counters are listed under. The block
+/// the plugin's parameters and counters are listed under. The block
 /// defines the callbacks to replace, among those the host offers. The
 /// attribute declares the type the block implements.
 #[proc_macro_attribute]
