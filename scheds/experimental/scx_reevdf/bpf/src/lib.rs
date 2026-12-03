@@ -262,6 +262,19 @@ fn runtime(task: &Task) -> u64 {
 /// that the kernel does not call ops.enqueue() for it.
 #[inline(always)]
 fn select_cid(task: &Task, previous: Cid, wake_flags: WakeFlags) -> Cid {
+    select_cid_with(task, previous, wake_flags, |_| None)
+}
+
+/// Place a task with a statically selected policy applied to wakeups once
+/// their target is known. Bandwidth parking, delayed requeues and forks
+/// retain their ordinary paths.
+#[inline(always)]
+fn select_cid_with(
+    task: &Task,
+    previous: Cid,
+    wake_flags: WakeFlags,
+    policy: impl FnOnce(&api::Wakeup<'_>) -> Option<api::Claim>,
+) -> Cid {
     let Some(state) = taskctx::lookup(task) else {
         return previous;
     };
@@ -283,7 +296,7 @@ fn select_cid(task: &Task, previous: Cid, wake_flags: WakeFlags) -> Cid {
     {
         return Cid(cid);
     }
-    match idle::select_cid(task, &state, previous, wake_flags, now) {
+    match idle::select_cid(task, &state, previous, wake_flags, now, policy) {
         // A fork placed on a claimed CID is left to enqueue, which
         // joins it to the pack before it inserts it there to run at
         // once: inserted from here it would weigh nothing until it

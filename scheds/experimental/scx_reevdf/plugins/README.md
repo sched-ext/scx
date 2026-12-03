@@ -1,4 +1,10 @@
-# Virtual-time borrowing plugin
+# Reevdf plugins
+
+Two plugins are built with the scheduler and exported beside it: virtual-time
+borrowing, which replaces `enqueue`, and virtual LLCs, which replaces
+`select_cid`. They can be loaded together.
+
+## Virtual-time borrowing plugin
 
 `borrowing/src/main.rs` replaces reevdf's `enqueue` callback with a wakeup-credit
 policy inspired by scx_rburst. It grants queued wakeups 1 ms of service at
@@ -94,4 +100,40 @@ bpftool and a disposable VM with a CID-capable kernel and BPF arena support:
 ```sh
 # From a built kernel tree, using absolute paths:
 vng --cpus 4 --memory 4G -- 'python3 /path/to/scx/scheds/experimental/scx_reevdf/plugins/test.py /path/to/scx/target/debug/scx_reevdf /path/to/scx/target/debug/scx_reevdf_borrowing.bpf.o'
+```
+
+## Virtual LLC plugin
+
+`virtual_llc/src/main.rs` replaces `select_cid` to keep communicating tasks on
+nearby cores of a large LLC. With many CPUs in the same LLC, the cost of
+handing over a cache line can depend on how far apart the CPUs are. NVIDIA
+Olympus, for example, has 88 cores in one LLC.
+
+```sh
+sudo target/release/scx_reevdf --smt-asym-packing --smt-whole-core --plugin target/release/scx_reevdf_virtual_llc.bpf.o
+```
+
+The plugin cuts each LLC into groups of contiguous cores, with all their SMT
+threads, in CID order. `--plugin-param virtual_llc.group_cores=N` sets the
+size of a group, eight cores by default. A wakeup looks for a whole idle core
+in the group of its target, which is the CPU of the waker or the previous CPU
+of the task. An LLC that is no larger than a group is left to the host, and so
+is everything with a size of 0.
+
+Where CPU capacities differ, the host's capacity scan sends a task that needs
+a whole CPU to the fastest one, however small the gain. The plugin treats CPUs
+within about 5% of the fastest as equal. It looks for a whole idle core in the
+group, the LLC and the rest of the capacity domain, in that order, before it
+settles for the SMT thread of a busy core. A task that may run on no more CPUs
+than an LLC has does not search past it. Without asymmetric capacities, a full
+group goes back to the host's search.
+
+The plugin calls `Reevdf::select_cid_with`, which runs its policy once the
+target of a wakeup is known. Bandwidth parking, delayed requeues and forks
+keep their ordinary paths. `Wakeup` hands out idle CIDs as `Claim`s, which
+respect the affinity of the task and the preferred SMT sibling. The search
+that the host makes from `enqueue` does not use the groups.
+
+```sh
+cargo test --manifest-path scheds/experimental/scx_reevdf/plugins/virtual_llc/Cargo.toml --target-dir target/plugin-tests
 ```

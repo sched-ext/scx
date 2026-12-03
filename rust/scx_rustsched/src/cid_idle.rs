@@ -1373,6 +1373,21 @@ pub fn pick_in_tier(task: &Task, anchor: Cid, scope: Scope, kind: Kind, tier: u3
     }
 }
 
+/// pick() among the `nr` CIDs from `base`, for a domain the topology does
+/// not have. The scan starts at `start`, which it may return, and wraps.
+#[inline(always)]
+pub fn pick_in_range(task: &Task, base: u32, nr: u32, start: u32, kind: Kind) -> OptCid {
+    unsafe {
+        OptCid::from_raw(rust_scan_window(
+            task.as_ptr(),
+            u64::from(nr) << 32 | u64::from(base),
+            u64::from(nr) << 32 | u64::from(start),
+            -1,
+            scan_filter(kind, ANY_TIER),
+        ))
+    }
+}
+
 /// pick(), as a global function, verified once however many scopes a
 /// caller widens through; `task` is tagged trusted by build.rs.
 #[unsafe(no_mangle)]

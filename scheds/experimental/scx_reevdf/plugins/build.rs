@@ -3,16 +3,25 @@
 
 use scx_rustsched_build::{Spec, build_plugin, export_plugin};
 
+/// The crate of each plugin, which names its object, and its manifest.
+const PLUGINS: [(&str, &str); 2] = [
+    ("scx_reevdf_borrowing", "plugins/borrowing/Cargo.toml"),
+    ("scx_reevdf_virtual_llc", "plugins/virtual_llc/Cargo.toml"),
+];
+
 pub fn build(host: &Spec<'_>) {
-    let spec = Spec {
-        package: "scx_reevdf_borrowing",
-        manifest: "plugins/borrowing/Cargo.toml",
-        crate_name: "scx_reevdf_borrowing",
-        catalog: host.catalog,
-        kfuncs: host.kfuncs.clone(),
-        ksyms: host.ksyms,
-        variants: &[("sized", true)],
-    };
-    build_plugin(&spec, "bpf");
-    export_plugin(&spec, "bpf", "scx_reevdf_borrowing");
+    for (name, manifest) in PLUGINS {
+        let spec = Spec {
+            package: name,
+            manifest,
+            crate_name: name,
+            catalog: host.catalog,
+            kfuncs: host.kfuncs.clone(),
+            ksyms: host.ksyms,
+            variants: &[("sized", true)],
+        };
+        // Both builds write the same file in OUT_DIR: export it at once.
+        build_plugin(&spec, "bpf");
+        export_plugin(&spec, "bpf", name);
+    }
 }
