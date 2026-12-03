@@ -13,7 +13,10 @@
  * The deadline of a task is its virtual time plus an offset: a full slice
  * plus the length of the current burst, divided by the latency criticality.
  * It keeps growing while a task runs without sleeping and remains tiny for
- * tasks that only run briefly before blocking again.
+ * tasks that only run briefly before blocking again. For a task whose
+ * bursts have been steady, the burst counts as the longer of what it ran so
+ * far and what is forecast for it, see forecast.bpf.h, so a task that
+ * computes for long each time is placed behind the others as it wakes up.
  *
  * Latency criticality rewards tasks that sleep often, wake up other tasks
  * often and run briefly once awake. Each factor goes through a binary
@@ -117,41 +120,6 @@ static __always_inline u32 flow_log2_u64(u64 v)
 	return r;
 }
 
-/* Moving average with a 1/8 gain. A zero sample leaves the average alone. */
-static __always_inline u64 flow_calc_avg(u64 old, u64 sample)
-{
-	if (!sample)
-		return old;
-	if (!old)
-		return sample;
-	return old - (old >> 3) + (sample >> 3);
-}
-
-/* Fold the interval between two events into an event rate in Hz. */
-static __always_inline u64 flow_calc_avg_freq(u64 old_freq, u64 interval_ns)
-{
-	u64 freq;
-
-	if (!interval_ns)
-		return old_freq;
-	freq = FLOW_NSEC_PER_SEC / interval_ns;
-	if (!old_freq)
-		return freq;
-	return old_freq - (old_freq >> 3) + (freq >> 3);
-}
-
-/*
- * An event happened at @now. @last_clk holds when the previous one did and
- * @freq the rate so far, which now takes in the interval between the two.
- * The first event only starts the clock.
- */
-static __always_inline void flow_note_event(u64 *last_clk, u64 *freq, u64 now)
-{
-	if (*last_clk && time_after(now, *last_clk))
-		*freq = flow_calc_avg_freq(*freq, now - *last_clk);
-	*last_clk = now;
-}
-
 /*
  * Virtual time charged to @p for @ran of CPU time, when it has been running
  * for @acc since it last woke up. A burst that fits in a boosted slice is
@@ -168,13 +136,10 @@ static __always_inline u64 flow_charge(const struct task_struct *p, u64 ran, u64
 	return flow_by_weight(p, ran) * scale;
 }
 
-/*
- * Expected length of the current burst: the average of completed bursts,
- * or what the task already ran since it woke up if that is longer.
- */
+/* Expected length of the current burst, see flow_fc_burst(). */
 static __always_inline u64 flow_burst(const struct flow_task_ctx *t)
 {
-	return flow_max(t->avg_runtime_ns, t->acc_runtime_ns);
+	return flow_fc_burst(&t->fc);
 }
 
 /* CPU time @t got in its current run, up to @now. */
@@ -183,12 +148,40 @@ static __always_inline u64 flow_ran(const struct flow_task_ctx *t, u64 now)
 	return time_after(now, t->last_running_clk) ? now - t->last_running_clk : 0;
 }
 
+/*
+ * A run of @p begins at @now. With --performance, the CPU time that the
+ * kernel accounted for @p so far is where the charge of the run starts, see
+ * flow_stint_ns().
+ */
+static __always_inline void flow_begin_stint(const struct task_struct *p,
+					     struct flow_task_ctx *t, u64 now)
+{
+	t->last_running_clk = now;
+	if (flow_performance)
+		t->sum_exec_ns = p->se.sum_exec_runtime;
+}
+
+/*
+ * The CPU time of the run of @p that is ending. With --performance, it is
+ * what the kernel accounted for the run, which is exact. The kernel brings
+ * that time up to date right before ops.stopping(), from the clock of the
+ * runqueue of @p, which was updated for the switch, so the clock is not
+ * read once more. Otherwise it is the time since the run began.
+ */
+static __always_inline u64 flow_stint_ns(const struct task_struct *p,
+					 const struct flow_task_ctx *t)
+{
+	if (flow_performance)
+		return p->se.sum_exec_runtime - t->sum_exec_ns;
+	return t->last_running_clk ? flow_ran(t, flow_now()) : 0;
+}
+
 /* Charge @used of CPU time to @p, which continues its current burst. */
 static __always_inline void flow_charge_run(const struct task_struct *p, struct flow_task_ctx *t,
 					    u64 used)
 {
-	t->acc_runtime_ns += used;
-	t->vtime += flow_charge(p, used, t->acc_runtime_ns);
+	flow_fc_add_run(&t->fc, used);
+	t->vtime += flow_charge(p, used, flow_acc(t));
 }
 
 /*
@@ -285,7 +278,7 @@ static __always_inline void flow_charge_exec(struct task_struct *p, struct flow_
 		flow_charge_run(p, t, used);
 		return;
 	}
-	t->acc_runtime_ns += used;
+	flow_fc_add_run(&t->fc, used);
 	t->vtime += flow_charge_cgrp(p, t, used);
 }
 
@@ -296,15 +289,14 @@ static __always_inline void flow_charge_exec(struct task_struct *p, struct flow_
  */
 static __always_inline void flow_end_burst(struct flow_task_ctx *t, u64 now)
 {
-	t->avg_runtime_ns = flow_calc_avg(t->avg_runtime_ns, t->acc_runtime_ns);
-	flow_note_event(&t->last_quiescent_clk, &t->wait_freq, now);
+	flow_fc_end_burst(&t->fc, now);
 }
 
 /* The task of @wt woke up the task of @t at @now. */
 static __always_inline void flow_note_wakeup(struct flow_task_ctx *t, struct flow_task_ctx *wt,
 					     u64 now)
 {
-	flow_note_event(&wt->last_wake_clk, &wt->wake_freq, now);
+	flow_fc_note_wake(&wt->fc, now);
 
 	t->lat_cri_waker = wt->lat_cri;
 	wt->lat_cri_wakee = t->lat_cri;
@@ -313,15 +305,16 @@ static __always_inline void flow_note_wakeup(struct flow_task_ctx *t, struct flo
 static u32 flow_calc_lat_cri(const struct task_struct *p, const struct flow_task_ctx *t)
 {
 	u64 burst = flow_burst(t);
-	u64 wait = t->wait_freq, wake = t->wake_freq, runtime_ft, inherit;
+	u64 wait = flow_fc_wait_hz(&t->fc), wake = flow_fc_wake_hz(&t->fc);
+	u64 runtime_ft, inherit;
 	u32 lat_cri;
 
 	/*
 	 * A task that ran for T without sleeping sleeps at most 1/T times a
 	 * second.
 	 */
-	if (t->acc_runtime_ns)
-		wait = flow_min(wait, FLOW_NSEC_PER_SEC / t->acc_runtime_ns);
+	if (flow_acc(t))
+		wait = flow_min(wait, FLOW_NSEC_PER_SEC / flow_acc(t));
 	wait = flow_min(wait, FLOW_FREQ_MAX) + 1;
 	wake = flow_min(wake, FLOW_FREQ_MAX) + 1;
 
@@ -350,11 +343,20 @@ static u32 flow_calc_lat_cri(const struct task_struct *p, const struct flow_task
 
 /*
  * Deadline of a task at virtual time @vtime that has run for @acc since
- * waking up.
+ * waking up. The offset is a slice plus the length of the burst, over the
+ * latency criticality. Ranking by the burst, rather than by what has run so
+ * far, only moves a deadline later, and only for a task whose bursts have
+ * been steady, see flow_fc_rank_burst(). Such a task that computes for a
+ * long time each time it wakes up is placed behind the tasks that wake up
+ * to run briefly, whose latency criticality may be no higher, and it is
+ * placed there when it wakes up and not only once it has run long. A task
+ * with uneven bursts, or too few, is ranked by what it ran, which is what
+ * it would be without the forecast.
  */
 static __always_inline u64 flow_deadline(const struct flow_task_ctx *t, u64 vtime, u64 acc)
 {
-	u64 runtime = FLOW_SLICE_MAX_NS + flow_min(acc, FLOW_BURST_MAX_NS);
+	u64 burst = flow_fc_rank_burst(&t->fc, acc);
+	u64 runtime = FLOW_SLICE_MAX_NS + flow_min(burst, FLOW_BURST_MAX_NS);
 
 	return vtime + runtime / t->lat_cri;
 }
@@ -388,7 +390,7 @@ static u64 flow_score_task(const struct task_struct *p, struct flow_task_ctx *t)
 	t->lat_cri_waker = 0;
 	t->lat_cri_wakee = 0;
 	flow_clamp_vtime(t);
-	return flow_deadline(t, t->vtime, t->acc_runtime_ns);
+	return flow_deadline(t, t->vtime, flow_acc(t));
 }
 
 /*
@@ -400,7 +402,7 @@ static u64 flow_score_task(const struct task_struct *p, struct flow_task_ctx *t)
 static __always_inline u64 flow_handoff_deadline(const struct task_struct *p,
 						 struct flow_task_ctx *t, u64 now)
 {
-	t->acc_runtime_ns = 0;
+	flow_restart_burst(t);
 	if (now - t->score_clk < FLOW_RESCORE_NS) {
 		flow_clamp_vtime(t);
 		return flow_deadline(t, t->vtime, 0);
@@ -430,16 +432,18 @@ static u64 flow_calc_slice(const struct flow_task_ctx *t, s32 cpu)
 }
 
 /*
- * When a task that has run for @acc since waking up and now gets @slice is
- * expected to stop: at the end of a typical burst, or at the end of the
- * slice once it is past that.
+ * When a task that has run for @acc since waking up and now gets @slice on
+ * @cpu is expected to stop: at the end of a typical burst, or at the end of
+ * the slice once it is past that. The burst is in work, and @cpu takes
+ * longer for it when it is a slow one, so it is converted before it is
+ * compared with the slice, which is time.
  */
-static __always_inline u64 flow_est_stop(const struct flow_task_ctx *t, u64 acc, u64 slice,
-					 u64 now)
+static __always_inline u64 flow_est_stop(const struct flow_task_ctx *t, s32 cpu, u64 acc,
+					 u64 slice, u64 now)
 {
-	u64 avg = t->avg_runtime_ns;
+	u64 avg = flow_fc_burst_avg(&t->fc);
 
-	return now + (avg > acc ? flow_min(avg - acc, slice) : slice);
+	return now + (avg > acc ? flow_min(flow_time_on(cpu, avg - acc), slice) : slice);
 }
 
 #endif /* __FLOW_FAIR_BPF_H */
