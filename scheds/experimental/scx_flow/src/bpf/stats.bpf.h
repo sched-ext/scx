@@ -50,19 +50,6 @@ static u32 flow_stat_runs;
 static u64 flow_stat_vtime;
 
 /*
- * Send a performance target for @cpu. Callers either hold the rq lock of
- * @cpu (ops.running() and ops.tick() on their own CPU) or hold no rq lock
- * at all (the timer), in which case the kernel takes the lock of @cpu.
- */
-static __always_inline void flow_cpuperf_commit(s32 cpu, struct flow_cpu_state *cs,
-						u32 perf, u64 now)
-{
-	scx_bpf_cpuperf_set(cpu, perf);
-	WRITE_ONCE(cs->cpuperf_cur, perf);
-	WRITE_ONCE(cs->cpuperf_commit_clk, now);
-}
-
-/*
  * The performance target of @cpu once it is idle: half of what it can do.
  * The kernel weighs a target against the capacity of the CPU, so on a CPU
  * of less than full capacity, half of SCX_CPUPERF_ONE would ask for more
@@ -129,12 +116,12 @@ static u64 flow_calc_base_slice(u64 nr_queued)
  */
 static void flow_update_lat_cri(u64 avg_lat, u64 max_lat)
 {
-	u64 avg = flow_calc_avg(READ_ONCE(flow_sys_stat.avg_lat_cri), avg_lat);
-	u64 max = flow_calc_avg(READ_ONCE(flow_sys_stat.max_lat_cri), max_lat);
+	struct flow_lat_fc *l = &flow_sys_stat.lat;
+	u64 avg = flow_fc_avg(flow_lat_fc_avg(l), avg_lat);
+	u64 max = flow_fc_avg(flow_lat_fc_max(l), max_lat);
 	u32 shift = flow_performance ? FLOW_PERF_PREEMPT_SHIFT : FLOW_PREEMPT_SHIFT;
 
-	WRITE_ONCE(flow_sys_stat.avg_lat_cri, avg);
-	WRITE_ONCE(flow_sys_stat.max_lat_cri, max);
+	flow_lat_fc_set(l, avg, max);
 	WRITE_ONCE(flow_sys_stat.thr_lat_cri,
 		   max > avg ? max - ((max - avg) >> shift) : max);
 }
@@ -164,8 +151,7 @@ static void flow_track_busy(struct flow_cpu_meter *m, u64 idle_start, u64 now)
 	m->idle_seen = idle;
 	busy = FLOW_STAT_INTERVAL_NS - flow_min(idled, FLOW_STAT_INTERVAL_NS);
 
-	util = m->util - (m->util >> 3) + ((busy * FLOW_UTIL_ONE / FLOW_STAT_INTERVAL_NS) >> 3);
-	m->util = util;
+	util = flow_util_fc_note(&m->busy, busy * FLOW_UTIL_ONE / FLOW_STAT_INTERVAL_NS);
 	if (util >= FLOW_UTIL_BUSY)
 		WRITE_ONCE(m->shallow, 1);
 	else if (util < FLOW_UTIL_IDLE)
@@ -185,9 +171,9 @@ __hidden int flow_sample_cpu(u32 cpu, u64 now)
 		return 0;
 	cs = &flow_cpu_states[cpu];
 
-	flow_period.sum_lat_cri += __atomic_exchange_n(&cs->sum_lat_cri, 0, __ATOMIC_RELAXED);
-	flow_period.nr_sched += __atomic_exchange_n(&cs->nr_sched, 0, __ATOMIC_RELAXED);
-	lat = __atomic_exchange_n(&cs->max_lat_cri, 0, __ATOMIC_RELAXED);
+	flow_period.sum_lat_cri += flow_cs_take_sum_lat_cri(cs);
+	flow_period.nr_sched += flow_cs_take_nr_sched(cs);
+	lat = flow_cs_take_max_lat_cri(cs);
 	if (lat > flow_period.max_lat_cri)
 		flow_period.max_lat_cri = lat;
 
@@ -196,22 +182,22 @@ __hidden int flow_sample_cpu(u32 cpu, u64 now)
 	 * go idle again.
 	 */
 	if (flow_helicoprion) {
-		u32 idled = __atomic_exchange_n(&cs->idled, 0, __ATOMIC_RELAXED);
-		bool idle = READ_ONCE(cs->idle_start_clk);
+		u32 idled = flow_cs_take_idled(cs);
+		bool idle = flow_cs_idle_start(cs);
 
 		flow_period.idled |= idled || idle;
-		WRITE_ONCE(cs->busy, !idled && !idle);
+		flow_cs_set_busy(cs, !idled && !idle);
 	}
 
 	q = scx_bpf_dsq_nr_queued(flow_cpu_dsq(cpu));
 	flow_period.llc_nr_queued[flow_llc_of(cpu)] += q;
 	flow_period.nr_queued += q;
 
-	idle_start = READ_ONCE(cs->idle_start_clk);
+	idle_start = flow_cs_idle_start(cs);
 	if (flow_performance)
-		flow_track_busy(&cs->meter, idle_start, now);
+		flow_track_busy(flow_cs_meter(cs), idle_start, now);
 	if (idle_start && now - idle_start >= FLOW_STAT_INTERVAL_NS &&
-	    READ_ONCE(cs->cpuperf_cur) != flow_cpuperf_idle(cpu) && flow_cpu_runs_idle(cpu))
+	    flow_cs_perf(cs) != flow_cpuperf_idle(cpu) && flow_cpu_runs_idle(cpu))
 		flow_cpuperf_commit(cpu, cs, flow_cpuperf_idle(cpu), now);
 	return 0;
 }
@@ -278,7 +264,7 @@ static int flow_stat_timer_fn(void *map, int *key, struct bpf_timer *timer)
 		flow_update_lat_cri(flow_period.sum_lat_cri / flow_period.nr_sched,
 				    flow_period.max_lat_cri);
 	WRITE_ONCE(flow_sys_stat.nr_queued, flow_period.nr_queued);
-	if (flow_helicoprion) {
+	if (flow_counts_idle_periods()) {
 		WRITE_ONCE(flow_sys_stat.saturated, flow_period.nr_queued && !flow_period.idled);
 		if (++flow_stat_runs >= FLOW_CGRP_PERIOD_RUNS) {
 			flow_stat_runs = 0;

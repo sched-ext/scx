@@ -11,8 +11,11 @@
  * also keeps its weight and busy task counts here, and the system keeps
  * the totals and whether the cgroups compete for the CPUs. With
  * --performance, each CPU also counts the time it had no task to run.
- * Small helpers at the end of the file read and change this state, so the
- * policy code names what it wants instead of the fields that hold it.
+ * The averages that the policy reads are defined in forecast.bpf.h, which
+ * also holds the state they keep in the task, in the system statistics and
+ * in the state of a CPU. Small helpers at the end of the file read and
+ * change this state, so the policy code names what it wants instead of
+ * the fields that hold it.
  *
  * Copyright (c) 2026 Galih Tama <galpt@v.recipes>
  */
@@ -20,6 +23,16 @@
 #define __FLOW_MAPS_BPF_H
 
 #include "intf.h"
+
+static __always_inline u64 flow_min(u64 a, u64 b)
+{
+	return a < b ? a : b;
+}
+
+static __always_inline u64 flow_max(u64 a, u64 b)
+{
+	return a > b ? a : b;
+}
 
 enum flow_tunables {
 	FLOW_NSEC_PER_SEC		= 1000000000,
@@ -141,6 +154,8 @@ enum flow_task_flags {
 
 #define FLOW_CPUPERF_IDLE	(SCX_CPUPERF_ONE / 2)
 
+#include "forecast.bpf.h"
+
 /* How a task is charged while cgroups compete, see flow_refresh_cgrp(). */
 struct flow_cgrp_share {
 	u64	busy_ns;		/* CPU time charged since the last busy count */
@@ -148,24 +163,24 @@ struct flow_cgrp_share {
 	u32	period;			/* cgroup period of the last refresh */
 };
 
+/*
+ * The fields that the default and performance modes use are in the first
+ * 120 bytes. The rest is for the cgroup charge and the hand-offs of
+ * --helicoprion.
+ */
 struct flow_task_ctx {
 	u64	vtime;			/* virtual time, see flow_charge() */
-	u64	acc_runtime_ns;		/* runtime since the task last woke up */
-	u64	avg_runtime_ns;		/* average runtime between wakeup and sleep */
 	u64	last_running_clk;	/* when the task last started running */
-	u64	last_wake_clk;		/* when the task last woke up another task */
-	u64	last_quiescent_clk;	/* when the task last went to sleep */
-	u64	score_clk;		/* when last scored at a CPU hand-off */
 	u64	sum_exec_ns;		/* sum_exec_runtime already charged */
-	u64	wake_freq;		/* how often the task wakes others, in Hz */
-	u64	wait_freq;		/* how often the task sleeps, in Hz */
-	struct flow_cgrp_share	cgrp;	/* charge while cgroups compete */
+	struct flow_task_fc	fc;	/* what the task is expected to do */
 	u32	lat_cri;		/* latency criticality */
 	u32	lat_cri_waker;		/* lat_cri of the last waker, until scored */
 	u32	lat_cri_wakee;		/* lat_cri of the last wakee, until scored */
 	u32	flags;			/* FLOW_FLAG_* */
 	s32	pinned_cpu;		/* CPU whose nr_pinned counts this task */
 	u32	sync_score;		/* how reliably it sleeps after waking others */
+	u64	score_clk;		/* when last scored at a CPU hand-off */
+	struct flow_cgrp_share	cgrp;	/* charge while cgroups compete */
 	s32	last_waker;		/* pid of the task that last woke it up */
 };
 
@@ -173,7 +188,7 @@ struct flow_task_ctx {
 struct flow_cpu_meter {
 	u64	idle_ns;		/* time without a task to run */
 	u64	idle_seen;		/* idle_ns at the last timer run */
-	u32	util;			/* how busy, see flow_track_busy() */
+	struct flow_util_fc	busy;	/* how busy, see flow_track_busy() */
 	u32	shallow;		/* busy enough to wake up quickly */
 };
 
@@ -231,8 +246,7 @@ struct flow_cgrp_stat {
 struct flow_sys_stat {
 	u64	nr_queued;		/* tasks waiting in flow DSQs */
 	u64	slice_ns;		/* base slice for the current period */
-	u64	avg_lat_cri;		/* average lat_cri of running tasks */
-	u64	max_lat_cri;		/* average of the highest lat_cri per period */
+	struct flow_lat_fc	lat;	/* lat_cri of the tasks that ran */
 	u64	thr_lat_cri;		/* lat_cri needed to preempt another task */
 	u64	saturated;		/* no CPU was idle while tasks waited */
 } __attribute__((aligned(64)));
@@ -338,16 +352,6 @@ struct {
 	__type(value, struct flow_timer);
 } stat_timer SEC(".maps");
 
-static __always_inline u64 flow_min(u64 a, u64 b)
-{
-	return a < b ? a : b;
-}
-
-static __always_inline u64 flow_max(u64 a, u64 b)
-{
-	return a > b ? a : b;
-}
-
 /*
  * The clock of every time stamp. Stamps are compared between CPUs, and
  * scx_bpf_now() returns the runqueue clock of the calling CPU, which can be
@@ -397,6 +401,42 @@ static __always_inline u64 flow_time_on(s32 cpu, u64 work)
 		return work;
 	cap = flow_capacity(cpu);
 	return cap ? work * SCX_CPUPERF_ONE / cap : work;
+}
+
+/*
+ * What each mode adds, named by what it does so that the policy code does
+ * not test the flags itself. Every one reads its flag where it is called,
+ * and the flags are volatile, so a call can not move past other volatile
+ * accesses.
+ */
+static __always_inline bool flow_kicks_victim(void)
+{
+	return flow_performance;
+}
+
+static __always_inline bool flow_keeps_last_local(void)
+{
+	return flow_performance;
+}
+
+static __always_inline bool flow_meters_busy(void)
+{
+	return flow_performance;
+}
+
+static __always_inline bool flow_moves_clock_in_grains(void)
+{
+	return flow_helicoprion;
+}
+
+static __always_inline bool flow_learns_sync(void)
+{
+	return flow_helicoprion;
+}
+
+static __always_inline bool flow_counts_idle_periods(void)
+{
+	return flow_helicoprion;
 }
 
 /* The cgroups compete for the CPUs, so their weights are followed. */
@@ -449,7 +489,7 @@ static __always_inline u64 flow_nr_queued(void)
 
 static __always_inline u64 flow_avg_lat_cri(void)
 {
-	return READ_ONCE(flow_sys_stat.avg_lat_cri);
+	return flow_lat_fc_avg(&flow_sys_stat.lat);
 }
 
 static __always_inline bool flow_saturated(void)
@@ -513,6 +553,135 @@ static __always_inline void flow_unpin_from(s32 cpu)
 	__sync_fetch_and_sub(&flow_cpu_states[cpu].nr_pinned, 1);
 }
 
+/* The queue of a CPU holds tasks that wait for it, pinned or not. */
+static __always_inline bool flow_cpu_dsq_busy(s32 cpu)
+{
+	return flow_nr_pinned(cpu) || scx_bpf_dsq_nr_queued(flow_cpu_dsq(cpu)) > 0;
+}
+
+/*
+ * What the other files read and write of a CPU. Each takes the state that
+ * flow_cpu_state() returned, so the address is worked out once.
+ */
+static __always_inline u32 flow_cs_lat_cri(struct flow_cpu_state *cs)
+{
+	return READ_ONCE(cs->lat_cri);
+}
+
+static __always_inline void flow_cs_set_lat_cri(struct flow_cpu_state *cs, u32 lat_cri)
+{
+	WRITE_ONCE(cs->lat_cri, lat_cri);
+}
+
+static __always_inline u64 flow_cs_est_stop(struct flow_cpu_state *cs)
+{
+	return READ_ONCE(cs->est_stopping_clk);
+}
+
+static __always_inline void flow_cs_set_est_stop(struct flow_cpu_state *cs, u64 stop)
+{
+	WRITE_ONCE(cs->est_stopping_clk, stop);
+}
+
+/* Take the stop stamp @stop away, true if nobody else did first. */
+static __always_inline bool flow_cs_claim(struct flow_cpu_state *cs, u64 stop)
+{
+	return __sync_bool_compare_and_swap(&cs->est_stopping_clk, stop, 0);
+}
+
+static __always_inline u64 flow_cs_burst_start(struct flow_cpu_state *cs)
+{
+	return READ_ONCE(cs->burst_start_clk);
+}
+
+static __always_inline void flow_cs_set_burst_start(struct flow_cpu_state *cs, u64 clk)
+{
+	WRITE_ONCE(cs->burst_start_clk, clk);
+}
+
+static __always_inline u64 flow_cs_handoff(struct flow_cpu_state *cs)
+{
+	return READ_ONCE(cs->handoff_clk);
+}
+
+static __always_inline void flow_cs_set_handoff(struct flow_cpu_state *cs, u64 now)
+{
+	WRITE_ONCE(cs->handoff_clk, now);
+}
+
+static __always_inline u64 flow_cs_idle_start(struct flow_cpu_state *cs)
+{
+	return READ_ONCE(cs->idle_start_clk);
+}
+
+static __always_inline u32 flow_cs_busy(struct flow_cpu_state *cs)
+{
+	return READ_ONCE(cs->busy);
+}
+
+static __always_inline void flow_cs_set_busy(struct flow_cpu_state *cs, bool busy)
+{
+	WRITE_ONCE(cs->busy, busy);
+}
+
+static __always_inline u32 flow_cs_nr_pinned(struct flow_cpu_state *cs)
+{
+	return READ_ONCE(cs->nr_pinned);
+}
+
+/* The last performance target sent to the CPU, and how long ago. */
+static __always_inline u32 flow_cs_perf(struct flow_cpu_state *cs)
+{
+	return READ_ONCE(cs->cpuperf_cur);
+}
+
+static __always_inline u64 flow_cs_perf_age(struct flow_cpu_state *cs, u64 now)
+{
+	return now - READ_ONCE(cs->cpuperf_commit_clk);
+}
+
+/*
+ * Send a performance target for @cpu. Callers either hold the rq lock of
+ * @cpu (ops.running() and ops.tick() on their own CPU) or hold no rq lock
+ * at all (the timer), in which case the kernel takes the lock of @cpu.
+ */
+static __always_inline void flow_cpuperf_commit(s32 cpu, struct flow_cpu_state *cs,
+						u32 perf, u64 now)
+{
+	scx_bpf_cpuperf_set(cpu, perf);
+	WRITE_ONCE(cs->cpuperf_cur, perf);
+	WRITE_ONCE(cs->cpuperf_commit_clk, now);
+}
+
+/*
+ * The timer takes the samples of a CPU for the period that ended. Each
+ * call returns what was added since the last one and starts from zero.
+ */
+static __always_inline u64 flow_cs_take_sum_lat_cri(struct flow_cpu_state *cs)
+{
+	return __atomic_exchange_n(&cs->sum_lat_cri, 0, __ATOMIC_RELAXED);
+}
+
+static __always_inline u32 flow_cs_take_nr_sched(struct flow_cpu_state *cs)
+{
+	return __atomic_exchange_n(&cs->nr_sched, 0, __ATOMIC_RELAXED);
+}
+
+static __always_inline u32 flow_cs_take_max_lat_cri(struct flow_cpu_state *cs)
+{
+	return __atomic_exchange_n(&cs->max_lat_cri, 0, __ATOMIC_RELAXED);
+}
+
+static __always_inline u32 flow_cs_take_idled(struct flow_cpu_state *cs)
+{
+	return __atomic_exchange_n(&cs->idled, 0, __ATOMIC_RELAXED);
+}
+
+static __always_inline struct flow_cpu_meter *flow_cs_meter(struct flow_cpu_state *cs)
+{
+	return &cs->meter;
+}
+
 /*
  * The preemption code reads the latency criticality of the task that a CPU
  * runs and when it is expected to stop. A CPU without a stop stamp is no
@@ -530,7 +699,7 @@ static __always_inline void flow_cs_clear_victim(struct flow_cpu_state *cs)
  */
 static __always_inline void flow_cs_go_idle(struct flow_cpu_state *cs)
 {
-	if (flow_helicoprion && !READ_ONCE(cs->idled))
+	if (flow_counts_idle_periods() && !READ_ONCE(cs->idled))
 		WRITE_ONCE(cs->idled, 1);
 	if (!READ_ONCE(cs->idle_start_clk))
 		WRITE_ONCE(cs->idle_start_clk, flow_now());
@@ -539,7 +708,7 @@ static __always_inline void flow_cs_go_idle(struct flow_cpu_state *cs)
 /* @cs has a task to run at @now, which ends its idle time. */
 static __always_inline void flow_cs_leave_idle(struct flow_cpu_state *cs, u64 now)
 {
-	if (flow_performance) {
+	if (flow_meters_busy()) {
 		u64 idle_start = READ_ONCE(cs->idle_start_clk);
 
 		if (idle_start && time_after(now, idle_start))
@@ -548,19 +717,42 @@ static __always_inline void flow_cs_leave_idle(struct flow_cpu_state *cs, u64 no
 	WRITE_ONCE(cs->idle_start_clk, 0);
 }
 
+static __always_inline struct flow_task_ctx *flow_task_ctx(struct task_struct *p)
+{
+	return bpf_task_storage_get(&task_ctx_stor, p, 0, 0);
+}
+
+/* The latency criticality of @t, as it was last scored. */
+static __always_inline u32 flow_lat_cri(const struct flow_task_ctx *t)
+{
+	return t->lat_cri;
+}
+
+/* What @t ran since it woke up, and where that count starts over. */
+static __always_inline u64 flow_acc(const struct flow_task_ctx *t)
+{
+	return flow_fc_acc(&t->fc);
+}
+
+static __always_inline void flow_restart_burst(struct flow_task_ctx *t)
+{
+	flow_fc_restart(&t->fc);
+}
+
+/* The virtual time of @t. */
+static __always_inline u64 flow_vtime_of(const struct flow_task_ctx *t)
+{
+	return t->vtime;
+}
+
 /* @cs started the task of @t. The timer folds these samples every period. */
 static __always_inline void flow_cs_count_run(struct flow_cpu_state *cs,
 					      const struct flow_task_ctx *t)
 {
-	if (t->lat_cri > READ_ONCE(cs->max_lat_cri))
-		WRITE_ONCE(cs->max_lat_cri, t->lat_cri);
-	__sync_fetch_and_add(&cs->sum_lat_cri, t->lat_cri);
+	if (flow_lat_cri(t) > READ_ONCE(cs->max_lat_cri))
+		WRITE_ONCE(cs->max_lat_cri, flow_lat_cri(t));
+	__sync_fetch_and_add(&cs->sum_lat_cri, flow_lat_cri(t));
 	__sync_fetch_and_add(&cs->nr_sched, 1);
-}
-
-static __always_inline struct flow_task_ctx *flow_task_ctx(struct task_struct *p)
-{
-	return bpf_task_storage_get(&task_ctx_stor, p, 0, 0);
 }
 
 /* The flags of a task, see enum flow_task_flags. */
@@ -606,6 +798,14 @@ static __always_inline void flow_stat_inc(enum flow_stat_idx idx)
 	st = bpf_map_lookup_elem(&cpu_stats, &zero);
 	if (st)
 		st->cnt[idx]++;
+}
+
+/* Queue @p on the local DSQ of the CPU it runs on, due at @deadline. */
+static __always_inline void flow_insert_local(struct task_struct *p, u64 slice, u64 deadline,
+					      u64 flags)
+{
+	scx_bpf_task_set_dsq_vtime(p, deadline);
+	scx_bpf_dsq_insert(p, SCX_DSQ_LOCAL, slice, flags);
 }
 
 /* Tasks without a context or a usable CPU wait in the fallback DSQ. */
