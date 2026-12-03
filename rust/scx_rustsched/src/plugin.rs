@@ -31,6 +31,29 @@
 //! keeps for itself has a name that says so: a section that starts with
 //! `.data.plugin` or `.bss.plugin`, a map that starts with `plugin_`, or
 //! what `plugin_params!` and `plugin_counters!` declare.
+//!
+//! A plugin sets its own state up in `init()`, which the loader runs once
+//! after the scheduler is attached. A timer is such state:
+//!
+//! ```ignore
+//! scx_rustsched::timer_map!(pub plugin_beat: Beat, entries: 1, callback: fire);
+//!
+//! fn fire(_key: u32, timer: &Timer) {
+//!     timer.start(1_000_000);
+//! }
+//!
+//! #[scx_rustsched::plugin(host = my_scheduler::MyScheduler, name = "beat")]
+//! impl BeatPlugin {
+//!     fn init() -> Result<(), Error> {
+//!         Error::check(Beat::init(0))?;
+//!         Beat::start(0, 1_000_000);
+//!         Ok(())
+//!     }
+//! }
+//! ```
+//!
+//! The scheduler runs by then, so the plugin's callbacks can come before
+//! `init()` is done. Arming a timer that is not set up does nothing.
 
 use scx_rustsched_abi::PLUGIN_PROTECTED;
 pub use scx_rustsched_abi::{Callback, PluginHeader};

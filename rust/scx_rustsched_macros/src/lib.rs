@@ -175,6 +175,11 @@ fn callbacks_of(item: &TokenStream) -> Result<(String, Vec<(String, usize)>), St
 /// the plugin's parameters and counters are listed under. The block
 /// defines the callbacks to replace, among those the host offers. The
 /// attribute declares the type the block implements.
+///
+/// `fn init() -> Result<(), Error>` is the plugin's own and replaces
+/// nothing. The loader runs it once, in process context, when the scheduler
+/// is attached, and stops the scheduler if it fails. It is the place to set
+/// up a timer. A plugin with an `init()` needs no callback.
 #[proc_macro_attribute]
 pub fn plugin(arguments: TokenStream, item: TokenStream) -> TokenStream {
     let arguments: Vec<TokenTree> = arguments.into_iter().collect();
@@ -208,7 +213,7 @@ pub fn plugin(arguments: TokenStream, item: TokenStream) -> TokenStream {
         Err(message) => return error(&format!("#[plugin]{message}")),
     };
     if functions.is_empty() {
-        return error("#[plugin]: the block defines no callback");
+        return error("#[plugin]: the block defines no callback and no init()");
     }
     let mut output = format!(
         "pub struct {ty};
@@ -220,6 +225,23 @@ pub fn plugin(arguments: TokenStream, item: TokenStream) -> TokenStream {
     );
     let mut members = String::new();
     for (callback, count) in &functions {
+        if callback == "init" {
+            if *count != 0 {
+                return error("#[plugin]: init() takes no parameters");
+            }
+            // The kernel refuses BTF of a function with an unnamed
+            // parameter.
+            output += &format!(
+                "#[unsafe(no_mangle)]
+                 #[unsafe(link_section = \"syscall\")]
+                 pub unsafe extern \"C\" fn scx_plugin_init(_context: *const u64) -> i32 {{
+                     ::scx_rustsched::sched::enter();
+                     let result: Result<(), ::scx_rustsched::sched::Error> = {ty}::init();
+                     ::scx_rustsched::sched::Ret::ret(result) as i32
+                 }}\n"
+            );
+            continue;
+        }
         let (_, member, sleepable) = CALLBACKS
             .iter()
             .find(|(name, ..)| name == callback)
@@ -253,13 +275,15 @@ pub fn plugin(arguments: TokenStream, item: TokenStream) -> TokenStream {
     }
     // libbpf derives struct_ops verifier targets from this table. It is
     // created but never populated or attached; only the host table is.
-    output += &format!(
-        "::scx_rustsched::ops_map! {{
-             plugin_ops: sched_ext_ops_cid in \".struct_ops.link\",
-             name: b\"plugin\", flags: 0, timeout_ms: 0, dump_len: 0,
-             {{ {members} }}
-         }}\n"
-    );
+    if !members.is_empty() {
+        output += &format!(
+            "::scx_rustsched::ops_map! {{
+                 plugin_ops: sched_ext_ops_cid in \".struct_ops.link\",
+                 name: b\"plugin\", flags: 0, timeout_ms: 0, dump_len: 0,
+                 {{ {members} }}
+             }}\n"
+        );
+    }
     let mut output: TokenStream = match output.parse() {
         Ok(output) => output,
         Err(_) => return error("#[plugin]: could not generate the entry points"),

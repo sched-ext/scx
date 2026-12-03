@@ -277,6 +277,35 @@ Its label is `my_plugin.hits`. Plugins loaded together have different names.
 `Loaded::plugin_counters()` reads them by label, allowing a host to transport
 and display a generic map of counters without knowing any plugin's policy,
 map names or individual fields. `Loaded::plugin_objects()` remains available
-for custom readers. See `scheds/experimental/scx_reevdf/plugins/` for a
-virtual-time borrowing plugin and a VM integration test. There is no runtime
-replacement or plugin initialization protocol yet; restart to change providers.
+for custom readers.
+
+A plugin sets up what it needs in an `init()` of its own, which replaces
+nothing in the host:
+
+```rust,ignore
+scx_rustsched::timer_map!(pub plugin_beat: Beat, entries: 1, callback: fire);
+
+fn fire(_key: u32, timer: &Timer) {
+    timer.start(1_000_000);
+}
+
+#[scx_rustsched::plugin(host = my_scheduler::MyScheduler, name = "beat")]
+impl BeatPlugin {
+    fn init() -> Result<(), Error> {
+        Error::check(Beat::init(0))?;
+        Beat::start(0, 1_000_000);
+        Ok(())
+    }
+}
+```
+
+The loader runs it once, as a syscall program, after the scheduler is attached.
+The host's state is ready then, but callbacks of the plugin can already have
+run. If `init()` returns an error, the loader detaches the scheduler and exits.
+`--verify` loads the program without running it. The timer map has a `plugin_`
+name because it belongs to the plugin, and the kernel cancels its timers when
+the loader exits. A plugin that only observes needs no callback at all.
+
+See `scheds/experimental/scx_reevdf/plugins/` for example plugins and a VM
+integration test. Plugins cannot be replaced at runtime; restart the scheduler
+to change them.

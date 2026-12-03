@@ -14,7 +14,7 @@ use std::{
 use anyhow::{Context, Result, bail, ensure};
 use libbpf_rs::libbpf_sys as sys;
 use libbpf_rs::{
-    AsRawLibbpf, Btf, MapCore, MapFlags, MapType, Object, OpenObject,
+    AsRawLibbpf, Btf, MapCore, MapFlags, MapType, Object, OpenObject, ProgramInput,
     btf::{
         BtfType, HasSize,
         types::{Composite, Ptr, Struct},
@@ -25,8 +25,8 @@ use object::{Object as _, ObjectSection};
 use crate::{
     RunOptions,
     config::{
-        Callback, PLUGIN_ABI, PLUGIN_FORMAT, PLUGIN_HOST_SECTION, PLUGIN_PROTECTED, PLUGIN_SECTION,
-        PluginHeader,
+        Callback, PLUGIN_ABI, PLUGIN_FORMAT, PLUGIN_HOST_SECTION, PLUGIN_INIT, PLUGIN_PROTECTED,
+        PLUGIN_SECTION, PluginHeader,
     },
     member,
 };
@@ -249,6 +249,34 @@ pub(crate) struct Providers {
     pub objects: Vec<Object>,
     pub callbacks: BTreeMap<Callback, usize>,
     pub counters: BTreeMap<String, (usize, String)>,
+    /// The plugins' names, as `objects`.
+    names: Vec<String>,
+}
+
+impl Providers {
+    /// Run the `init()` of every plugin that has one. The scheduler is
+    /// attached, so the host's state is there for it.
+    pub fn init(&mut self) -> Result<()> {
+        for (object, name) in self.objects.iter_mut().zip(&self.names) {
+            let Some(program) = object
+                .progs_mut()
+                .find(|program| program.name() == OsStr::new(PLUGIN_INIT))
+            else {
+                continue;
+            };
+            let output = program
+                .test_run(ProgramInput::default())
+                .with_context(|| format!("run init() of plugin {name}"))?;
+            match output.return_value as i32 {
+                0 => {}
+                errno => bail!(
+                    "init() of plugin {name} failed: {}",
+                    std::io::Error::from_raw_os_error(-errno)
+                ),
+            }
+        }
+        Ok(())
+    }
 }
 
 /// Set the parameters of the plugin `name` that `settings` names, and take
@@ -285,7 +313,7 @@ fn callbacks_of(object: &OpenObject) -> Result<BTreeSet<Callback>> {
         let name = program.name().to_str().context("non-UTF8 plugin program")?;
         // The runtime emits this userspace topology probe even in a
         // plugin. Only the host loader runs it.
-        if name == CPU_PRIORITY {
+        if name == CPU_PRIORITY || name == PLUGIN_INIT {
             continue;
         }
         let callback = name
@@ -450,6 +478,7 @@ impl Plan {
                     .callbacks
                     .insert(callback, providers.objects.len());
             }
+            providers.names.push(plugin.name);
             providers.objects.push(object);
         }
         Ok(providers)

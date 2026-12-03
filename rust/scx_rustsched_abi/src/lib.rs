@@ -21,6 +21,8 @@ pub const PLUGIN_ABI: u32 = 1;
 /// plugins and of a plugin.
 pub const PLUGIN_HOST_SECTION: &str = ".scx.host";
 pub const PLUGIN_SECTION: &str = ".scx.plugin";
+/// The program of a plugin's `init()`.
+pub const PLUGIN_INIT: &str = "scx_plugin_init";
 /// The layout of `PluginHeader`.
 pub const PLUGIN_FORMAT: u32 = 2;
 

@@ -1746,7 +1746,7 @@ pub fn run<S: Scheduler>(
         .map(|_| plugin::Table::capture(&mut open, bytes, ops))
         .transpose()?;
     let mut object = open.load().context("load Rust BPF object")?;
-    let providers = plan
+    let mut providers = plan
         .map(|plan| plan.load(&object))
         .transpose()?
         .unwrap_or_default();
@@ -1775,6 +1775,8 @@ pub fn run<S: Scheduler>(
     } else {
         None
     };
+    // An error detaches the scheduler on the way out.
+    providers.init()?;
     let object = Loaded(Arc::new(LoadedObjects {
         object,
         plugins: providers,
