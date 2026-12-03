@@ -88,6 +88,13 @@ static bool flow_queued_ahead(u64 dsq_id, u64 deadline, s32 cpu)
 	return false;
 }
 
+/* A task of @cpu or @llc is due before @deadline, see flow_queued_ahead(). */
+static bool flow_due_ahead(s32 cpu, u32 llc, u64 deadline)
+{
+	return flow_queued_ahead(flow_cpu_dsq(cpu), deadline, cpu) ||
+	       flow_queued_ahead(flow_llc_dsq(llc), deadline, cpu);
+}
+
 /*
  * Move a task pinned to @cpu or a task of @llc to the local DSQ of @cpu.
  * Pinned tasks cannot run anywhere else, so they go first unless the head
@@ -119,7 +126,7 @@ static bool flow_consume_local(s32 cpu, u32 llc)
 static bool flow_keep_prev(s32 cpu, u32 llc, struct task_struct *prev, bool always)
 {
 	struct flow_task_ctx *t;
-	u64 now, ran, acc, vtime, deadline, slice;
+	u64 now, ran, acc, vtime, deadline, slice, stop;
 	bool cgrp = flow_cgrp_active();
 
 	if (!prev || !(prev->scx.flags & SCX_TASK_QUEUED) ||
@@ -131,13 +138,13 @@ static bool flow_keep_prev(s32 cpu, u32 llc, struct task_struct *prev, bool alwa
 
 	now = flow_now();
 	ran = flow_work_on(cpu, flow_ran(t, now));
-	acc = t->acc_runtime_ns + ran;
+	acc = flow_acc(t) + ran;
 	if (flow_hybrid && !flow_is_pinned(prev) && flow_hog_leaves(acc, cpu))
 		return false;
-	vtime = t->vtime + (cgrp ? flow_charge_cgrp(prev, t, ran) : flow_charge(prev, ran, acc));
+	vtime = flow_vtime_of(t) +
+		(cgrp ? flow_charge_cgrp(prev, t, ran) : flow_charge(prev, ran, acc));
 	deadline = flow_deadline(t, vtime, acc);
-	if (!always && (flow_queued_ahead(flow_cpu_dsq(cpu), deadline, cpu) ||
-			flow_queued_ahead(flow_llc_dsq(llc), deadline, cpu)))
+	if (!always && flow_due_ahead(cpu, llc, deadline))
 		return false;
 
 	if (cgrp || !flow_long_burst(acc))
@@ -145,7 +152,8 @@ static bool flow_keep_prev(s32 cpu, u32 llc, struct task_struct *prev, bool alwa
 	scx_bpf_task_set_dsq_vtime(prev, deadline);
 	slice = flow_calc_slice(t, cpu);
 	scx_bpf_task_set_slice(prev, slice);
-	WRITE_ONCE(flow_cpu_state(cpu)->est_stopping_clk, flow_est_stop(t, acc, slice, now));
+	stop = flow_est_stop(t, cpu, acc, slice, now);
+	flow_cs_set_est_stop(flow_cpu_state(cpu), stop);
 	return true;
 }
 
@@ -184,43 +192,6 @@ void BPF_STRUCT_OPS(flow_dispatch, s32 cpu, struct task_struct *prev)
 	flow_cs_go_idle(cs);
 }
 
-/*
- * A run of @p begins at @now. With --performance, the CPU time that the
- * kernel accounted for @p so far is where the charge of the run starts, see
- * flow_stint_ns().
- */
-static __always_inline void flow_begin_stint(const struct task_struct *p,
-					     struct flow_task_ctx *t, u64 now)
-{
-	t->last_running_clk = now;
-	if (flow_performance)
-		t->sum_exec_ns = p->se.sum_exec_runtime;
-}
-
-/*
- * The CPU time of the run of @p that is ending. With --performance, it is
- * what the kernel accounted for the run, which is exact. The kernel brings
- * that time up to date right before ops.stopping(), from the clock of the
- * runqueue of @p, which was updated for the switch, so the clock is not
- * read once more. Otherwise it is the time since the run began.
- */
-static __always_inline u64 flow_stint_ns(const struct task_struct *p,
-					 const struct flow_task_ctx *t)
-{
-	if (flow_performance)
-		return p->se.sum_exec_runtime - t->sum_exec_ns;
-	return t->last_running_clk ? flow_ran(t, flow_now()) : 0;
-}
-
-/* @cs runs @p from @now, which makes it a victim candidate. */
-static __always_inline void flow_cs_publish(struct flow_cpu_state *cs,
-					    const struct task_struct *p,
-					    const struct flow_task_ctx *t, u64 now)
-{
-	WRITE_ONCE(cs->lat_cri, t->lat_cri);
-	WRITE_ONCE(cs->est_stopping_clk, flow_est_stop(t, t->acc_runtime_ns, p->scx.slice, now));
-}
-
 void BPF_STRUCT_OPS(flow_running, struct task_struct *p)
 {
 	struct flow_task_ctx *t = flow_task_ctx(p);
@@ -232,21 +203,22 @@ void BPF_STRUCT_OPS(flow_running, struct task_struct *p)
 		return;
 
 	now = flow_now();
-	if ((!flow_long_burst(t->acc_runtime_ns) || flow_cgrp_active()) &&
-	    (!flow_helicoprion ||
-	     time_after(t->vtime, flow_vtime_now() + FLOW_VTIME_GRAIN_NS)))
-		flow_advance_vtime_now(t->vtime);
+	if ((!flow_long_burst(flow_acc(t)) || flow_cgrp_active()) &&
+	    (!flow_moves_clock_in_grains() ||
+	     time_after(flow_vtime_of(t), flow_vtime_now() + FLOW_VTIME_GRAIN_NS)))
+		flow_advance_vtime_now(flow_vtime_of(t));
 	flow_clear_pinned(t);
 	flow_begin_stint(p, t, now);
 
 	cs = flow_cpu_state(cpu);
-	flow_cs_publish(cs, p, t, now);
+	flow_cs_set_lat_cri(cs, flow_lat_cri(t));
+	flow_cs_set_est_stop(cs, flow_est_stop(t, cpu, flow_acc(t), p->scx.slice, now));
 	flow_cs_leave_idle(cs, now);
 	if (flow_hog_preempt_enabled())
-		WRITE_ONCE(cs->burst_start_clk, now - t->acc_runtime_ns);
+		flow_cs_set_burst_start(cs, now - flow_acc(t));
 	flow_cs_count_run(cs, t);
 
-	if (READ_ONCE(cs->cpuperf_cur) != SCX_CPUPERF_ONE)
+	if (flow_cs_perf(cs) != SCX_CPUPERF_ONE)
 		flow_cpuperf_commit(cpu, cs, SCX_CPUPERF_ONE, now);
 }
 
@@ -262,7 +234,7 @@ void BPF_STRUCT_OPS(flow_tick, struct task_struct *p)
 	cs = flow_cpu_state(cpu);
 
 	now = flow_now();
-	if (now - READ_ONCE(cs->cpuperf_commit_clk) >= FLOW_CPUPERF_REFRESH_NS)
+	if (flow_cs_perf_age(cs, now) >= FLOW_CPUPERF_REFRESH_NS)
 		flow_cpuperf_commit(cpu, cs, SCX_CPUPERF_ONE, now);
 
 	/*
@@ -271,8 +243,8 @@ void BPF_STRUCT_OPS(flow_tick, struct task_struct *p)
 	 * briefly poll for each other on two CPUs, which says nothing about
 	 * how they behave once they share one.
 	 */
-	if (flow_helicoprion && flow_ran(t, now) >= FLOW_SLICE_MIN_NS)
-		t->sync_score = 0;
+	if (flow_learns_sync() && flow_ran(t, now) >= FLOW_SLICE_MIN_NS)
+		flow_drop_sync(t);
 
 	/*
 	 * Once the task had a minimum slice, give the CPU to a waiting task
@@ -291,7 +263,7 @@ void BPF_STRUCT_OPS(flow_tick, struct task_struct *p)
 	 * A pinned task cannot go elsewhere, so cut a long slice short for it.
 	 */
 	base = flow_slice_ns();
-	if (READ_ONCE(cs->nr_pinned) && p->scx.slice > base)
+	if (flow_cs_nr_pinned(cs) && p->scx.slice > base)
 		scx_bpf_task_set_slice(p, base);
 }
 
@@ -318,6 +290,7 @@ s32 BPF_STRUCT_OPS_SLEEPABLE(flow_init_task, struct task_struct *p,
 	if (!t)
 		return -ENOMEM;
 	t->vtime = flow_vtime_now();
+	flow_fc_init(&t->fc);
 	t->sum_exec_ns = p->se.sum_exec_runtime;
 	t->cgrp.factor = FLOW_FACTOR_ONE;
 	t->lat_cri = 1;

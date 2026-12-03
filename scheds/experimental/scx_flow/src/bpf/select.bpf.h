@@ -53,19 +53,28 @@ static __always_inline void flow_tag_wakeup(struct flow_task_ctx *t, u64 wake_fl
 static bool flow_wants_big_cache(const struct flow_task_ctx *t, s32 prev_cpu)
 {
 	return flow_has_big_cache &&
-	       t->lat_cri >= flow_avg_lat_cri() &&
+	       flow_lat_cri(t) >= flow_avg_lat_cri() &&
 	       !bpf_cpumask_test_cpu(prev_cpu, cast_mask(&flow_big_cache_cpumask));
+}
+
+/*
+ * Some CPU of @mask is idle, or with @smt, has an idle core, which means
+ * that all its hardware threads are.
+ */
+static __always_inline bool flow_idle_intersects(struct bpf_cpumask *mask, bool smt)
+{
+	const struct cpumask *idle = smt ? scx_bpf_get_idle_smtmask() : scx_bpf_get_idle_cpumask();
+	bool found;
+
+	found = bpf_cpumask_intersects(cast_mask(mask), idle);
+	scx_bpf_put_idle_cpumask(idle);
+	return found;
 }
 
 /* With flow_hybrid: a whole core of the fastest kind is idle. */
 static bool flow_fast_core_idle(void)
 {
-	const struct cpumask *idle = scx_bpf_get_idle_smtmask();
-	bool found;
-
-	found = bpf_cpumask_intersects(cast_mask(&flow_cap_cpumask[FLOW_CAP_TOP]), idle);
-	scx_bpf_put_idle_cpumask(idle);
-	return found;
+	return flow_idle_intersects(&flow_cap_cpumask[FLOW_CAP_TOP], true);
 }
 
 /*
@@ -97,7 +106,8 @@ static s32 flow_pick_in_caps(struct task_struct *p, s32 prev_cpu, u64 wake_flags
 /* @t runs in short bursts and sleeps often. */
 static __always_inline bool flow_short_sleeper(const struct flow_task_ctx *t)
 {
-	return t->avg_runtime_ns < FLOW_SLEEPER_BURST_NS && t->wait_freq >= FLOW_SLEEPER_WAIT_HZ;
+	return flow_fc_burst_avg(&t->fc) < FLOW_SLEEPER_BURST_NS &&
+	       flow_fc_wait_hz(&t->fc) >= FLOW_SLEEPER_WAIT_HZ;
 }
 
 /*
@@ -131,7 +141,7 @@ static s32 flow_pick_by_capacity(struct task_struct *p, const struct flow_task_c
 			return -EBUSY;
 		return flow_pick_in_caps(p, prev_cpu, wake_flags, false);
 	}
-	if (flow_short_sleeper(t) || t->lat_cri >= flow_avg_lat_cri())
+	if (flow_short_sleeper(t) || flow_lat_cri(t) >= flow_avg_lat_cri())
 		return flow_pick_in_caps(p, prev_cpu, wake_flags, true);
 	return -EBUSY;
 }
@@ -147,16 +157,10 @@ static s32 flow_pick_by_capacity(struct task_struct *p, const struct flow_task_c
  */
 static bool flow_hog_leaves(u64 acc, s32 cpu)
 {
-	const struct cpumask *idle;
-	bool leave;
-
 	if (acc < FLOW_SLICE_BOOST_MAX_NS || !flow_cpu_valid(cpu) ||
 	    flow_capacity(cpu) != SCX_CPUPERF_ONE || flow_fast_core_idle())
 		return false;
-	idle = scx_bpf_get_idle_cpumask();
-	leave = bpf_cpumask_intersects(cast_mask(&flow_cap_cpumask[FLOW_CAP_BELOW_TOP]), idle);
-	scx_bpf_put_idle_cpumask(idle);
-	return leave;
+	return flow_idle_intersects(&flow_cap_cpumask[FLOW_CAP_BELOW_TOP], false);
 }
 
 /* Claim an idle CPU for @p, or return a negative value if there is none. */
@@ -209,8 +213,8 @@ static __always_inline bool flow_smt_contended(s32 cpu, u64 now)
 	if (sib == cpu || sib >= FLOW_MAX_CPUS)
 		return false;
 	cs = flow_cpu_state(sib);
-	if (READ_ONCE(cs->idle_start_clk) ||
-	    (!READ_ONCE(cs->busy) && now - READ_ONCE(cs->handoff_clk) > FLOW_SLICE_MIN_NS))
+	if (flow_cs_idle_start(cs) ||
+	    (!flow_cs_busy(cs) && now - flow_cs_handoff(cs) > FLOW_SLICE_MIN_NS))
 		return false;
 
 	idle = scx_bpf_get_idle_cpumask();
@@ -268,7 +272,8 @@ static bool flow_sync_handoff(struct task_struct *p, struct flow_task_ctx *t,
 	u32 llc;
 
 	if (wt->sync_score < FLOW_SYNC_SCORE_MIN ||
-	    t->avg_runtime_ns >= FLOW_SYNC_WAKE_NS || wt->avg_runtime_ns >= FLOW_SYNC_WAKE_NS ||
+	    flow_fc_burst_avg(&t->fc) >= FLOW_SYNC_WAKE_NS ||
+	    flow_fc_burst_avg(&wt->fc) >= FLOW_SYNC_WAKE_NS ||
 	    flow_has_flag(t, FLOW_FLAG_HARDIRQ_WAKEUP | FLOW_FLAG_SOFTIRQ_WAKEUP) ||
 	    !flow_cpu_valid(cpu) || !flow_may_run_on(p, cpu))
 		return false;
@@ -286,9 +291,9 @@ static bool flow_sync_handoff(struct task_struct *p, struct flow_task_ctx *t,
 		return false;
 
 	deadline = flow_handoff_deadline(p, t, now);
-	WRITE_ONCE(flow_cpu_state(cpu)->handoff_clk, now);
+	flow_cs_set_handoff(flow_cpu_state(cpu), now);
 
-	if (queued || flow_nr_pinned(cpu) || scx_bpf_dsq_nr_queued(flow_cpu_dsq(cpu)) > 0 ||
+	if (queued || flow_cpu_dsq_busy(cpu) ||
 	    (head && time_before(head->scx.dsq_vtime, deadline - FLOW_SLICE_MAX_NS) &&
 	     time_after(bpf_jiffies64(), head->scx.runnable_at + 1) &&
 	     bpf_cpumask_test_cpu(cpu, head->cpus_ptr))) {
@@ -299,8 +304,7 @@ static bool flow_sync_handoff(struct task_struct *p, struct flow_task_ctx *t,
 		scx_bpf_dsq_insert(p, SCX_DSQ_LOCAL, FLOW_SYNC_SLICE_NS, SCX_ENQ_PREEMPT);
 		return true;
 	} else {
-		scx_bpf_task_set_dsq_vtime(p, deadline);
-		scx_bpf_dsq_insert(p, SCX_DSQ_LOCAL, FLOW_SYNC_SLICE_NS, 0);
+		flow_insert_local(p, FLOW_SYNC_SLICE_NS, deadline, 0);
 	}
 	if (waker->scx.slice > FLOW_SYNC_SLICE_NS)
 		scx_bpf_task_set_slice(waker, FLOW_SYNC_SLICE_NS);
@@ -321,8 +325,8 @@ static s32 flow_claim_sibling(const struct task_struct *p, const struct flow_tas
 	s32 cpu = bpf_get_smp_processor_id();
 	u32 sib;
 
-	if (!flow_cpu_valid(cpu) || t->avg_runtime_ns >= FLOW_SYNC_WAKE_NS ||
-	    wt->avg_runtime_ns >= FLOW_SYNC_WAKE_NS)
+	if (!flow_cpu_valid(cpu) || flow_fc_burst_avg(&t->fc) >= FLOW_SYNC_WAKE_NS ||
+	    flow_fc_burst_avg(&wt->fc) >= FLOW_SYNC_WAKE_NS)
 		return -EBUSY;
 
 	sib = flow_cpu_sibling[cpu];
@@ -342,11 +346,24 @@ static s32 flow_claim_sibling(const struct task_struct *p, const struct flow_tas
  */
 static __always_inline void flow_learn_sync(struct flow_task_ctx *t)
 {
-	if (t->acc_runtime_ns >= FLOW_SYNC_WAKE_NS)
+	if (flow_acc(t) >= FLOW_SYNC_WAKE_NS)
 		t->sync_score >>= 1;
 	else if (flow_has_flag(t, FLOW_FLAG_WOKE))
 		t->sync_score = flow_min(t->sync_score + FLOW_SYNC_SCORE_STEP, FLOW_SYNC_SCORE_MAX);
 	flow_clear_flag(t, FLOW_FLAG_WOKE | FLOW_FLAG_YIELDED);
+}
+
+/* @t is no longer taken to sleep soon after it wakes up a partner. */
+static __always_inline void flow_drop_sync(struct flow_task_ctx *t)
+{
+	t->sync_score = 0;
+}
+
+/* What @t learned about its partner no longer holds. */
+static __always_inline void flow_forget_partner(struct flow_task_ctx *t)
+{
+	flow_drop_sync(t);
+	t->last_waker = 0;
 }
 
 /*
@@ -366,7 +383,7 @@ static __always_inline void flow_wake_task(struct task_struct *p, struct flow_ta
 	flow_charge_exec(p, t);
 	flow_learn_sync(t);
 	flow_end_burst(t, now);
-	t->acc_runtime_ns = 0;
+	flow_restart_burst(t);
 	if (!wt)
 		return;
 	flow_note_wakeup(t, wt, now);
@@ -463,7 +480,7 @@ s32 BPF_STRUCT_OPS(flow_select_cpu, struct task_struct *p, s32 prev_cpu, u64 wak
 		return prev_cpu;
 
 	/* The task starts a new activation, so it has not run yet. */
-	t->acc_runtime_ns = 0;
+	flow_restart_burst(t);
 	scx_bpf_task_set_dsq_vtime(p, flow_score_task(p, t));
 	scx_bpf_dsq_insert(p, SCX_DSQ_LOCAL, flow_calc_slice(t, cpu), 0);
 	flow_stat_inc(FLOW_STAT_DIRECT);
