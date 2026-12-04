@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0
 /*
- * Wakeup placement for the flow scheduler.
+ * Placement for the flow scheduler: which CPU a task runs on.
  *
  * The kernel's idle CPU picker already walks the topology in the order
  * flow wants: the previous CPU if its core is fully idle, a fully idle
@@ -24,14 +24,18 @@
  * kernel then skips ops.enqueue() for that wakeup. With --helicoprion, the
  * partner of a waker with tiny bursts tries to take over the CPU of the
  * waker first, see flow_sync_handoff(), and then the idle hardware thread
- * next to it. With --performance, the kernel may queue a wakeup to the CPU
- * of the wakee, so the waker is noted here rather than in ops.runnable(),
- * see flow_note_waker().
+ * next to it. Outside --helicoprion, the kernel may queue a wakeup to the
+ * CPU of the wakee, so the waker is noted here rather than in
+ * ops.runnable(), see flow_note_waker().
+ *
+ * A task that is queued does not get a CPU picked here, except a hog that
+ * leaves one of the fastest CPUs for an idle slower one, see
+ * flow_hog_move().
  *
  * Copyright (c) 2026 Galih Tama <galpt@v.recipes>
  */
-#ifndef __FLOW_SELECT_BPF_H
-#define __FLOW_SELECT_BPF_H
+#ifndef __FLOW_PLACEMENT_BPF_H
+#define __FLOW_PLACEMENT_BPF_H
 
 #include "maps.bpf.h"
 #include "fair.bpf.h"
@@ -106,8 +110,8 @@ static s32 flow_pick_in_caps(struct task_struct *p, s32 prev_cpu, u64 wake_flags
 /* @t runs in short bursts and sleeps often. */
 static __always_inline bool flow_short_sleeper(const struct flow_task_ctx *t)
 {
-	return flow_fc_burst_avg(&t->fc) < FLOW_SLEEPER_BURST_NS &&
-	       flow_fc_wait_hz(&t->fc) >= FLOW_SLEEPER_WAIT_HZ;
+	return flow_ewma_burst_avg(&t->ewma) < FLOW_SLEEPER_BURST_NS &&
+	       flow_ewma_wait_hz(&t->ewma) >= FLOW_SLEEPER_WAIT_HZ;
 }
 
 /*
@@ -272,8 +276,8 @@ static bool flow_sync_handoff(struct task_struct *p, struct flow_task_ctx *t,
 	u32 llc;
 
 	if (wt->sync_score < FLOW_SYNC_SCORE_MIN ||
-	    flow_fc_burst_avg(&t->fc) >= FLOW_SYNC_WAKE_NS ||
-	    flow_fc_burst_avg(&wt->fc) >= FLOW_SYNC_WAKE_NS ||
+	    flow_ewma_burst_avg(&t->ewma) >= FLOW_SYNC_WAKE_NS ||
+	    flow_ewma_burst_avg(&wt->ewma) >= FLOW_SYNC_WAKE_NS ||
 	    flow_has_flag(t, FLOW_FLAG_HARDIRQ_WAKEUP | FLOW_FLAG_SOFTIRQ_WAKEUP) ||
 	    !flow_cpu_valid(cpu) || !flow_may_run_on(p, cpu))
 		return false;
@@ -325,8 +329,8 @@ static s32 flow_claim_sibling(const struct task_struct *p, const struct flow_tas
 	s32 cpu = bpf_get_smp_processor_id();
 	u32 sib;
 
-	if (!flow_cpu_valid(cpu) || flow_fc_burst_avg(&t->fc) >= FLOW_SYNC_WAKE_NS ||
-	    flow_fc_burst_avg(&wt->fc) >= FLOW_SYNC_WAKE_NS)
+	if (!flow_cpu_valid(cpu) || flow_ewma_burst_avg(&t->ewma) >= FLOW_SYNC_WAKE_NS ||
+	    flow_ewma_burst_avg(&wt->ewma) >= FLOW_SYNC_WAKE_NS)
 		return -EBUSY;
 
 	sib = flow_cpu_sibling[cpu];
@@ -482,9 +486,47 @@ s32 BPF_STRUCT_OPS(flow_select_cpu, struct task_struct *p, s32 prev_cpu, u64 wak
 	/* The task starts a new activation, so it has not run yet. */
 	flow_restart_burst(t);
 	scx_bpf_task_set_dsq_vtime(p, flow_score_task(p, t));
-	scx_bpf_dsq_insert(p, SCX_DSQ_LOCAL, flow_calc_slice(t, cpu), 0);
+	scx_bpf_dsq_insert(p, SCX_DSQ_LOCAL, FLOW_SLICE_BOOST_MAX_NS, 0);
 	flow_stat_inc(FLOW_STAT_DIRECT);
 	return cpu;
 }
 
-#endif /* __FLOW_SELECT_BPF_H */
+/*
+ * Whether the task running here woke up @p. With queued wakeups, the
+ * kernel skips ops.select_cpu() for a task that can only run on one CPU,
+ * and for one that it wakes up while it is still switching out, so
+ * ops.runnable() has to note the waker of such a task. A wakeup activated
+ * on a CPU other than that of @p was not queued and runs on the CPU of the
+ * waker. One activated on the CPU of @p may come from a waker on that CPU,
+ * but also from an IPI, the idle loop or a CPU stopper, where the running
+ * task is not the waker. The two cannot be told apart, so such a wakeup
+ * is not noted.
+ */
+static __always_inline bool flow_waker_is_current(const struct task_struct *p)
+{
+	return !flow_queued_wakeup || bpf_get_smp_processor_id() != scx_bpf_task_cpu(p);
+}
+
+/*
+ * With flow_hybrid: @p, due at @deadline with @slice, is the last runnable
+ * task of @cpu and a hog that gives up one of the fastest CPUs, see
+ * flow_hog_leaves(). It goes straight to an idle CPU among the slowest, or
+ * failing that anywhere but among the fastest. Returns false if there was
+ * none to claim after all.
+ */
+static __noinline bool flow_hog_move(struct task_struct *p, const struct flow_task_ctx *t,
+				     s32 cpu, u64 deadline, u64 slice)
+{
+	s32 target;
+
+	if (!flow_hog_leaves(flow_acc(t), cpu))
+		return false;
+	target = flow_pick_in_caps(p, cpu, 0, false);
+	if (target < 0)
+		return false;
+	scx_bpf_task_set_dsq_vtime(p, deadline);
+	scx_bpf_dsq_insert(p, SCX_DSQ_LOCAL_ON | target, slice, 0);
+	return true;
+}
+
+#endif /* __FLOW_PLACEMENT_BPF_H */

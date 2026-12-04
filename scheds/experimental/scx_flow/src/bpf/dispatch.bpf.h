@@ -7,18 +7,17 @@
  * the other LLCs of its node and finally remote LLCs. A task of its own
  * LLC that is due well before the pinned tasks goes first, so pinned tasks
  * cannot starve the LLC. When nothing is queued anywhere and the previous
- * task still wants to run, it keeps the CPU with a fresh slice.
+ * task still wants to run, it keeps the CPU with a fresh slice. A task that
+ * calls sched_yield() gives its CPU to a waiting task if there is one, see
+ * flow_yield().
  *
- * Runtime is charged when a task stops running, from the time it spent on
- * the CPU, as the work done in it when the CPUs differ in capacity, see
- * fair.bpf.h. With --performance, that time is what the kernel accounted for
- * the run, from the clock of the runqueue of the task. With --helicoprion,
- * it is charged when the task wakes up or is queued again, from the CPU
- * time the kernel accounted for it. At every tick, a task that already had
- * a minimum slice gives up the CPU when a waiting task is due before it,
- * so an urgent wakeup waits for at most about one tick even when every CPU
- * is busy. With --helicoprion, the cgroup callbacks keep the weight of
- * each cgroup for that charge.
+ * Runtime is charged when a task stops running, from the CPU time that the
+ * kernel accounted for the run, as the work done in it when the CPUs differ
+ * in capacity, see fair.bpf.h. With --helicoprion, it is charged when the
+ * task wakes up or is queued again, from the same count. At every tick, a
+ * task that already had a minimum slice gives up the CPU when a waiting
+ * task is due before it, see preempt.bpf.h. With --helicoprion, the cgroup
+ * callbacks keep the weight of each cgroup for that charge.
  *
  * A busy CPU asks for its highest performance level when a task starts
  * and refreshes the request every tick, because the cpufreq governor
@@ -32,6 +31,7 @@
 #include "maps.bpf.h"
 #include "fair.bpf.h"
 #include "stats.bpf.h"
+#include "preempt.bpf.h"
 #include "enqueue.bpf.h"
 
 /*
@@ -63,39 +63,6 @@ static __always_inline bool flow_long_burst(u64 acc)
 }
 
 /*
- * True when a task of @dsq_id that can run on @cpu is due before @deadline.
- * The first FLOW_AHEAD_DEPTH tasks are looked at, so that a head that may
- * only run on other CPUs does not hide the tasks behind it. The walk takes
- * the lock of the DSQ at every step, while the head can be read without
- * it, so the walk only starts when the head is due first but cannot run on
- * @cpu.
- */
-static bool flow_queued_ahead(u64 dsq_id, u64 deadline, s32 cpu)
-{
-	struct task_struct *p = __COMPAT_scx_bpf_dsq_peek(dsq_id);
-	u32 seen = 0;
-
-	if (!p || !time_before(p->scx.dsq_vtime, deadline))
-		return false;
-	if (flow_task_fits(p, cpu))
-		return true;
-	bpf_for_each(scx_dsq, p, dsq_id, 0) {
-		if (!time_before(p->scx.dsq_vtime, deadline) || seen++ >= FLOW_AHEAD_DEPTH)
-			return false;
-		if (flow_task_fits(p, cpu))
-			return true;
-	}
-	return false;
-}
-
-/* A task of @cpu or @llc is due before @deadline, see flow_queued_ahead(). */
-static bool flow_due_ahead(s32 cpu, u32 llc, u64 deadline)
-{
-	return flow_queued_ahead(flow_cpu_dsq(cpu), deadline, cpu) ||
-	       flow_queued_ahead(flow_llc_dsq(llc), deadline, cpu);
-}
-
-/*
  * Move a task pinned to @cpu or a task of @llc to the local DSQ of @cpu.
  * Pinned tasks cannot run anywhere else, so they go first unless the head
  * of @llc is due more than a maximum slice before them. Without that
@@ -119,12 +86,14 @@ static bool flow_consume_local(s32 cpu, u32 llc)
  * refreshed from the virtual time it reached so far. Unless @always is
  * set, @prev only keeps the CPU while nothing queued for @cpu, in its own
  * DSQ or for @llc, is due before it, which spares a switch and a likely
- * move to another core. When the CPUs differ in capacity, a hog that should
- * leave one of the fastest CPUs never keeps it, see flow_hog_leaves(), and
- * moves when it is queued.
+ * move to another core, and not at all right after it gave way in
+ * sched_yield(), see flow_yield(). When the CPUs differ in capacity, a hog
+ * that should leave one of the fastest CPUs never keeps it, see
+ * flow_hog_leaves(), and moves when it is queued.
  */
 static bool flow_keep_prev(s32 cpu, u32 llc, struct task_struct *prev, bool always)
 {
+	struct flow_cpu_state *cs;
 	struct flow_task_ctx *t;
 	u64 now, ran, acc, vtime, deadline, slice, stop;
 	bool cgrp = flow_cgrp_active();
@@ -133,11 +102,11 @@ static bool flow_keep_prev(s32 cpu, u32 llc, struct task_struct *prev, bool alwa
 	    !bpf_cpumask_test_cpu(cpu, prev->cpus_ptr))
 		return false;
 	t = flow_task_ctx(prev);
-	if (!t)
+	if (!t || (!always && flow_take_flag(t, FLOW_FLAG_GAVE_WAY)))
 		return false;
 
 	now = flow_now();
-	ran = flow_work_on(cpu, flow_ran(t, now));
+	ran = flow_work_on(cpu, flow_ran(prev, t));
 	acc = flow_acc(t) + ran;
 	if (flow_hybrid && !flow_is_pinned(prev) && flow_hog_leaves(acc, cpu))
 		return false;
@@ -153,7 +122,9 @@ static bool flow_keep_prev(s32 cpu, u32 llc, struct task_struct *prev, bool alwa
 	slice = flow_calc_slice(t, cpu);
 	scx_bpf_task_set_slice(prev, slice);
 	stop = flow_est_stop(t, cpu, acc, slice, now);
-	flow_cs_set_est_stop(flow_cpu_state(cpu), stop);
+	cs = flow_cpu_state(cpu);
+	flow_cs_set_est_stop(cs, stop);
+	flow_time_slice(cpu, cs, slice, now);
 	return true;
 }
 
@@ -197,7 +168,7 @@ void BPF_STRUCT_OPS(flow_running, struct task_struct *p)
 	struct flow_task_ctx *t = flow_task_ctx(p);
 	s32 cpu = scx_bpf_task_cpu(p);
 	struct flow_cpu_state *cs;
-	u64 now;
+	u64 now, slice;
 
 	if (!t || !flow_cpu_valid(cpu))
 		return;
@@ -208,15 +179,24 @@ void BPF_STRUCT_OPS(flow_running, struct task_struct *p)
 	     time_after(flow_vtime_of(t), flow_vtime_now() + FLOW_VTIME_GRAIN_NS)))
 		flow_advance_vtime_now(flow_vtime_of(t));
 	flow_clear_pinned(t);
-	flow_begin_stint(p, t, now);
+	flow_clear_flag(t, FLOW_FLAG_GAVE_WAY);
+	flow_begin_stint(p, t);
 
 	cs = flow_cpu_state(cpu);
 	flow_cs_set_lat_cri(cs, flow_lat_cri(t));
-	flow_cs_set_est_stop(cs, flow_est_stop(t, cpu, flow_acc(t), p->scx.slice, now));
-	flow_cs_leave_idle(cs, now);
-	if (flow_hog_preempt_enabled())
-		flow_cs_set_burst_start(cs, now - flow_acc(t));
+	/*
+	 * Tasks are queued with the longest slice there is, or a shorter one
+	 * that a hand-off of --helicoprion chose, and get their share of the
+	 * budget of @cpu here, see slice.bpf.h.
+	 */
+	slice = flow_min(p->scx.slice, flow_calc_slice(t, cpu));
+	scx_bpf_task_set_slice(p, slice);
+	flow_time_slice(cpu, cs, slice, now);
+	flow_cs_set_est_stop(cs, flow_est_stop(t, cpu, flow_acc(t), slice, now));
+	flow_cs_leave_idle(cs);
+	flow_cs_set_burst_start(cs, now - flow_acc(t));
 	flow_cs_count_run(cs, t);
+	flow_note_lat_crit(cs, t, now);
 
 	if (flow_cs_perf(cs) != SCX_CPUPERF_ONE)
 		flow_cpuperf_commit(cpu, cs, SCX_CPUPERF_ONE, now);
@@ -227,7 +207,7 @@ void BPF_STRUCT_OPS(flow_tick, struct task_struct *p)
 	struct flow_task_ctx *t = flow_task_ctx(p);
 	s32 cpu = scx_bpf_task_cpu(p);
 	struct flow_cpu_state *cs;
-	u64 now, deadline, base;
+	u64 now;
 
 	if (!t || !flow_cpu_valid(cpu))
 		return;
@@ -243,31 +223,15 @@ void BPF_STRUCT_OPS(flow_tick, struct task_struct *p)
 	 * briefly poll for each other on two CPUs, which says nothing about
 	 * how they behave once they share one.
 	 */
-	if (flow_learns_sync() && flow_ran(t, now) >= FLOW_SLICE_MIN_NS)
+	if (flow_learns_sync() && flow_ran(p, t) >= FLOW_SLICE_MIN_NS)
 		flow_drop_sync(t);
 
-	/*
-	 * Once the task had a minimum slice, give the CPU to a waiting task
-	 * with an earlier deadline. Comparing against the deadline the task
-	 * started with lets equally urgent tasks run their slices out.
-	 */
-	deadline = p->scx.dsq_vtime;
-	if (flow_ran(t, now) >= FLOW_SLICE_MIN_NS &&
-	    (flow_queued_ahead(flow_cpu_dsq(cpu), deadline, cpu) ||
-	     flow_queued_ahead(flow_llc_dsq(flow_llc_of(cpu)), deadline, cpu))) {
-		scx_bpf_task_set_slice(p, 0);
+	if (flow_tick_preempt(p, t, cpu))
 		return;
-	}
-
-	/*
-	 * A pinned task cannot go elsewhere, so cut a long slice short for it.
-	 */
-	base = flow_slice_ns();
-	if (flow_cs_nr_pinned(cs) && p->scx.slice > base)
-		scx_bpf_task_set_slice(p, base);
+	flow_trim_for_pinned(p, cpu, cs);
 }
 
-/* @p is charged the CPU time of its run, see flow_stint_ns(). */
+/* @p is charged the CPU time of its run, see flow_ran(). */
 void BPF_STRUCT_OPS(flow_stopping, struct task_struct *p, bool runnable)
 {
 	struct flow_task_ctx *t = flow_task_ctx(p);
@@ -275,10 +239,49 @@ void BPF_STRUCT_OPS(flow_stopping, struct task_struct *p, bool runnable)
 	if (!t)
 		return;
 
-	flow_charge_run(p, t, flow_work_of(p, flow_stint_ns(p, t)));
+	flow_charge_run(p, t, flow_work_of(p, flow_ran(p, t)));
 
 	if (runnable)
 		flow_stat_inc(FLOW_STAT_PREEMPTED);
+}
+
+/*
+ * @from calls sched_yield(), as threads do while they spin waiting for
+ * another one. When a task that can run on its CPU waits there or in its
+ * LLC, whatever its deadline, @from gives the CPU up: its slice ends and
+ * flow_keep_prev() lets it keep the CPU only if that task cannot be
+ * dispatched after all. Otherwise @from keeps the CPU and its slice, since
+ * giving it up would only make it run again. Either way, the time it spent
+ * spinning is charged without counting toward its burst, within a bound,
+ * see flow_charge_yield(). A yield to a given task, which only KVM asks
+ * for, is not supported and returns false.
+ */
+bool BPF_STRUCT_OPS(flow_yield, struct task_struct *from, struct task_struct *to)
+{
+	struct flow_cpu_state *cs;
+	struct flow_task_ctx *t;
+	s32 cpu;
+
+	if (to)
+		return false;
+	t = flow_task_ctx(from);
+	cpu = scx_bpf_task_cpu(from);
+	if (!t || !flow_cpu_valid(cpu)) {
+		scx_bpf_task_set_slice(from, 0);
+		return false;
+	}
+	/* Take the pointer from the CPU as checked, not before the check. */
+	barrier_var(cpu);
+	cs = flow_cpu_state(cpu);
+
+	flow_charge_yield(from, t);
+	flow_cs_set_burst_start(cs, flow_now() - flow_acc(t));
+	if (flow_others_wait(cpu, flow_llc_of(cpu))) {
+		flow_set_flag(t, FLOW_FLAG_GAVE_WAY);
+		scx_bpf_task_set_slice(from, 0);
+		flow_stat_inc(FLOW_STAT_GAVE_WAY);
+	}
+	return false;
 }
 
 s32 BPF_STRUCT_OPS_SLEEPABLE(flow_init_task, struct task_struct *p,
@@ -290,8 +293,9 @@ s32 BPF_STRUCT_OPS_SLEEPABLE(flow_init_task, struct task_struct *p,
 	if (!t)
 		return -ENOMEM;
 	t->vtime = flow_vtime_now();
-	flow_fc_init(&t->fc);
-	t->sum_exec_ns = p->se.sum_exec_runtime;
+	flow_ewma_init(&t->ewma);
+	t->run_start_ns = p->se.sum_exec_runtime;
+	t->sum_exec_ns = t->run_start_ns;
 	t->cgrp.factor = FLOW_FACTOR_ONE;
 	t->lat_cri = 1;
 	t->pinned_cpu = -1;
@@ -422,7 +426,7 @@ static s32 flow_init_cpus(void)
 s32 BPF_STRUCT_OPS_SLEEPABLE(flow_init)
 {
 	struct flow_timer *ft;
-	u32 llc, zero = 0;
+	u32 i, llc, zero = 0;
 	s32 ret;
 
 	if (!flow_nr_cpus || flow_nr_cpus > FLOW_MAX_CPUS ||
@@ -433,11 +437,23 @@ s32 BPF_STRUCT_OPS_SLEEPABLE(flow_init)
 		return -EINVAL;
 	}
 
-	WRITE_ONCE(flow_sys_stat.slice_ns, FLOW_SLICE_MAX_NS);
-
 	ret = flow_init_cpus();
 	if (ret)
 		return ret;
+	ret = flow_init_slice_timers();
+	if (ret) {
+		scx_bpf_error("failed to set up the slice timers (%d)", ret);
+		return ret;
+	}
+	bpf_for(i, 0, flow_nr_usable) {
+		u32 cpu;
+
+		if (i >= FLOW_MAX_CPUS)
+			break;
+		cpu = flow_cpu_ids[i];
+		if (cpu < FLOW_MAX_CPUS)
+			flow_llc_nr_cpus[flow_llc_of(cpu)]++;
+	}
 
 	bpf_for(llc, 0, flow_nr_llcs) {
 		ret = scx_bpf_create_dsq(flow_llc_dsq(llc), -1);

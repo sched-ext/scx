@@ -9,9 +9,9 @@
  * CPU. Each CPU publishes what it is running in its own cache line for the
  * preemption and statistics code to read. With --helicoprion, each cgroup
  * also keeps its weight and busy task counts here, and the system keeps
- * the totals and whether the cgroups compete for the CPUs. With
- * --performance, each CPU also counts the time it had no task to run.
- * The averages that the policy reads are defined in forecast.bpf.h, which
+ * the totals and whether the cgroups compete for the CPUs. Each CPU also
+ * has a timer that ends slices on time, see slice.bpf.h. The
+ * averages that the policy reads are defined in ewma.bpf.h, which
  * also holds the state they keep in the task, in the system statistics and
  * in the state of a CPU. Small helpers at the end of the file read and
  * change this state, so the policy code names what it wants instead of
@@ -39,7 +39,19 @@ enum flow_tunables {
 	FLOW_SLICE_MIN_NS		= 500000,	/* 0.5 ms */
 	FLOW_SLICE_MAX_NS		= 5000000,	/* 5 ms */
 	FLOW_SLICE_BOOST_MAX_NS		= 20000000,	/* 20 ms */
+
+	/*
+	 * CPU time per wakeup that a task may spend between sched_yield()
+	 * calls without it counting toward its burst, see flow_charge_yield().
+	 */
+	FLOW_YIELD_CREDIT_NS		= FLOW_SLICE_BOOST_MAX_NS,
 	FLOW_TARGETED_LATENCY_NS	= 10000000,	/* 10 ms */
+
+	/*
+	 * A CPU that started a latency critical task within FLOW_FAST_WAKE_NS
+	 * wakes up quickly, see flow_note_fast_wake().
+	 */
+	FLOW_FAST_WAKE_NS		= 2000000000,	/* 2 s */
 
 	/* How far the virtual time of a task may trail or lead the clock. */
 	FLOW_VTIME_LAG_NS		= FLOW_SLICE_MAX_NS,
@@ -64,17 +76,8 @@ enum flow_tunables {
 
 	FLOW_STAT_INTERVAL_NS		= 10000000,	/* 10 ms */
 
-	/*
-	 * --performance: how busy a CPU must be to wake up quickly, see
-	 * flow_track_busy().
-	 */
-	FLOW_UTIL_ONE			= 1024,
-	FLOW_UTIL_BUSY			= FLOW_UTIL_ONE / 4,
-	FLOW_UTIL_IDLE			= FLOW_UTIL_ONE / 8,
-
 	FLOW_CPUPERF_REFRESH_NS		= 1000000,	/* 1 ms */
-	FLOW_PREEMPT_SHIFT		= 6,
-	FLOW_PERF_PREEMPT_SHIFT		= 1,	/* --performance */
+	FLOW_PREEMPT_SHIFT		= 1,
 	FLOW_VICTIM_PROBES		= 4,
 	FLOW_CLOCK_RETRIES		= 8,
 	FLOW_WEIGHT_DFLT		= 100,
@@ -150,11 +153,12 @@ enum flow_task_flags {
 	FLOW_FLAG_WOKE			= 1 << 4,	/* woke up a task since it woke up */
 	FLOW_FLAG_NEW			= 1 << 5,	/* not queued since it joined */
 	FLOW_FLAG_NOTED			= 1 << 6,	/* waker noted when it was placed */
+	FLOW_FLAG_GAVE_WAY		= 1 << 7,	/* gave way to a task */
 };
 
 #define FLOW_CPUPERF_IDLE	(SCX_CPUPERF_ONE / 2)
 
-#include "forecast.bpf.h"
+#include "ewma.bpf.h"
 
 /* How a task is charged while cgroups compete, see flow_refresh_cgrp(). */
 struct flow_cgrp_share {
@@ -164,15 +168,14 @@ struct flow_cgrp_share {
 };
 
 /*
- * The fields that the default and performance modes use are in the first
- * 120 bytes. The rest is for the cgroup charge and the hand-offs of
- * --helicoprion.
+ * Most of the fields that only --helicoprion uses, for the cgroup charge
+ * and the hand-offs, are in the last 32 bytes.
  */
 struct flow_task_ctx {
 	u64	vtime;			/* virtual time, see flow_charge() */
-	u64	last_running_clk;	/* when the task last started running */
+	u64	run_start_ns;		/* sum_exec_runtime at run start */
 	u64	sum_exec_ns;		/* sum_exec_runtime already charged */
-	struct flow_task_fc	fc;	/* what the task is expected to do */
+	struct flow_task_ewma	ewma;	/* averages of its bursts and rates */
 	u32	lat_cri;		/* latency criticality */
 	u32	lat_cri_waker;		/* lat_cri of the last waker, until scored */
 	u32	lat_cri_wakee;		/* lat_cri of the last wakee, until scored */
@@ -182,14 +185,7 @@ struct flow_task_ctx {
 	u64	score_clk;		/* when last scored at a CPU hand-off */
 	struct flow_cgrp_share	cgrp;	/* charge while cgroups compete */
 	s32	last_waker;		/* pid of the task that last woke it up */
-};
-
-/* How busy a CPU has been, kept with --performance. */
-struct flow_cpu_meter {
-	u64	idle_ns;		/* time without a task to run */
-	u64	idle_seen;		/* idle_ns at the last timer run */
-	struct flow_util_fc	busy;	/* how busy, see flow_track_busy() */
-	u32	shallow;		/* busy enough to wake up quickly */
+	u32	yield_ns;		/* burst forgiven since waking */
 };
 
 struct flow_cpu_state {
@@ -206,7 +202,9 @@ struct flow_cpu_state {
 	u32	idled;			/* went idle this period */
 	u32	busy;			/* never went idle in the last period */
 	u64	handoff_clk;		/* when a wakee last took this CPU over */
-	struct flow_cpu_meter	meter;	/* --performance */
+	u64	slice_end_clk;		/* slice timer deadline, 0 if unset */
+	u64	lat_crit_clk;		/* last start of a critical task */
+	u32	fast_wake;		/* keep out of deep idle, pmqos.rs */
 } __attribute__((aligned(64)));
 
 /*
@@ -245,8 +243,7 @@ struct flow_cgrp_stat {
 
 struct flow_sys_stat {
 	u64	nr_queued;		/* tasks waiting in flow DSQs */
-	u64	slice_ns;		/* base slice for the current period */
-	struct flow_lat_fc	lat;	/* lat_cri of the tasks that ran */
+	struct flow_lat_ewma	lat;	/* lat_cri of the tasks that ran */
 	u64	thr_lat_cri;		/* lat_cri needed to preempt another task */
 	u64	saturated;		/* no CPU was idle while tasks waited */
 } __attribute__((aligned(64)));
@@ -254,12 +251,10 @@ struct flow_sys_stat {
 /* Wakeup latency tuning and cgroup weights, enabled by --helicoprion. */
 const volatile bool flow_helicoprion;
 
-/* Higher frame rates and lower input latency, enabled by --performance. */
-const volatile bool flow_performance;
-
 /*
- * --performance on a kernel that may queue a wakeup to the CPU of the
- * wakee, see flow_runnable().
+ * The kernel may queue a wakeup to the CPU of the wakee, see
+ * flow_runnable(). The loader sets it outside --helicoprion when the
+ * kernel offers it.
  */
 const volatile bool flow_queued_wakeup;
 
@@ -313,6 +308,7 @@ struct flow_clock flow_clock;
 struct flow_sys_stat flow_sys_stat;
 struct flow_cgrp_stat flow_cgrp_stat;
 u64 flow_llc_nr_queued[FLOW_MAX_LLCS];
+u32 flow_llc_nr_cpus[FLOW_MAX_LLCS];	/* online CPUs per LLC */
 
 /*
  * Set once a task went to the fallback DSQ. Until then, ops.dispatch()
@@ -345,12 +341,25 @@ struct flow_timer {
 	struct bpf_timer timer;
 };
 
+enum flow_timer_clock {
+	FLOW_CLOCK_MONOTONIC	= 1,
+	FLOW_CLOCK_BOOTTIME	= 7,
+};
+
 struct {
 	__uint(type, BPF_MAP_TYPE_ARRAY);
 	__uint(max_entries, 1);
 	__type(key, u32);
 	__type(value, struct flow_timer);
 } stat_timer SEC(".maps");
+
+/* One timer per CPU that ends slices on time, see slice.bpf.h. */
+struct {
+	__uint(type, BPF_MAP_TYPE_ARRAY);
+	__uint(max_entries, FLOW_MAX_CPUS);
+	__type(key, u32);
+	__type(value, struct flow_timer);
+} slice_timer SEC(".maps");
 
 /*
  * The clock of every time stamp. Stamps are compared between CPUs, and
@@ -375,55 +384,11 @@ static __always_inline u32 flow_capacity(s32 cpu)
 }
 
 /*
- * @ns of CPU time on @cpu, counted as the time the fastest CPU would take
- * for the same work. A task on a slow core is then charged for the work it
- * got done, rather than for the time the core took to do it.
- */
-static __always_inline u64 flow_work_on(s32 cpu, u64 ns)
-{
-	if (!flow_hybrid || !flow_cpu_valid(cpu))
-		return ns;
-	return ns * flow_capacity(cpu) / SCX_CPUPERF_ONE;
-}
-
-/* flow_work_on() for the CPU that @p last ran on. */
-static __always_inline u64 flow_work_of(const struct task_struct *p, u64 ns)
-{
-	return flow_hybrid ? flow_work_on(scx_bpf_task_cpu(p), ns) : ns;
-}
-
-/* The CPU time that @cpu takes for @work, counted as by flow_work_on(). */
-static __always_inline u64 flow_time_on(s32 cpu, u64 work)
-{
-	u32 cap;
-
-	if (!flow_hybrid || !flow_cpu_valid(cpu))
-		return work;
-	cap = flow_capacity(cpu);
-	return cap ? work * SCX_CPUPERF_ONE / cap : work;
-}
-
-/*
  * What each mode adds, named by what it does so that the policy code does
  * not test the flags itself. Every one reads its flag where it is called,
  * and the flags are volatile, so a call can not move past other volatile
  * accesses.
  */
-static __always_inline bool flow_kicks_victim(void)
-{
-	return flow_performance;
-}
-
-static __always_inline bool flow_keeps_last_local(void)
-{
-	return flow_performance;
-}
-
-static __always_inline bool flow_meters_busy(void)
-{
-	return flow_performance;
-}
-
 static __always_inline bool flow_moves_clock_in_grains(void)
 {
 	return flow_helicoprion;
@@ -477,19 +442,9 @@ static __always_inline u64 flow_vtime_now(void)
 	return READ_ONCE(flow_clock.vtime_now);
 }
 
-static __always_inline u64 flow_slice_ns(void)
-{
-	return READ_ONCE(flow_sys_stat.slice_ns);
-}
-
-static __always_inline u64 flow_nr_queued(void)
-{
-	return READ_ONCE(flow_sys_stat.nr_queued);
-}
-
 static __always_inline u64 flow_avg_lat_cri(void)
 {
-	return flow_lat_fc_avg(&flow_sys_stat.lat);
+	return flow_lat_ewma_avg(&flow_sys_stat.lat);
 }
 
 static __always_inline bool flow_saturated(void)
@@ -512,6 +467,14 @@ static __always_inline u64 flow_cpu_dsq(s32 cpu)
 static __always_inline u64 flow_llc_dsq(u32 llc)
 {
 	return FLOW_LLC_DSQ_BASE + llc;
+}
+
+/* The online CPUs of @llc, at least one. */
+static __always_inline u32 flow_llc_cpus(u32 llc)
+{
+	u32 nr = llc < FLOW_MAX_LLCS ? READ_ONCE(flow_llc_nr_cpus[llc]) : 1;
+
+	return nr ? nr : 1;
 }
 
 static __always_inline struct bpf_cpumask *flow_llc_mask(u32 llc)
@@ -677,11 +640,6 @@ static __always_inline u32 flow_cs_take_idled(struct flow_cpu_state *cs)
 	return __atomic_exchange_n(&cs->idled, 0, __ATOMIC_RELAXED);
 }
 
-static __always_inline struct flow_cpu_meter *flow_cs_meter(struct flow_cpu_state *cs)
-{
-	return &cs->meter;
-}
-
 /*
  * The preemption code reads the latency criticality of the task that a CPU
  * runs and when it is expected to stop. A CPU without a stop stamp is no
@@ -703,17 +661,12 @@ static __always_inline void flow_cs_go_idle(struct flow_cpu_state *cs)
 		WRITE_ONCE(cs->idled, 1);
 	if (!READ_ONCE(cs->idle_start_clk))
 		WRITE_ONCE(cs->idle_start_clk, flow_now());
+	WRITE_ONCE(cs->slice_end_clk, 0);
 }
 
-/* @cs has a task to run at @now, which ends its idle time. */
-static __always_inline void flow_cs_leave_idle(struct flow_cpu_state *cs, u64 now)
+/* @cs has a task to run, which ends its idle time. */
+static __always_inline void flow_cs_leave_idle(struct flow_cpu_state *cs)
 {
-	if (flow_meters_busy()) {
-		u64 idle_start = READ_ONCE(cs->idle_start_clk);
-
-		if (idle_start && time_after(now, idle_start))
-			WRITE_ONCE(cs->meter.idle_ns, cs->meter.idle_ns + now - idle_start);
-	}
 	WRITE_ONCE(cs->idle_start_clk, 0);
 }
 
@@ -731,12 +684,26 @@ static __always_inline u32 flow_lat_cri(const struct flow_task_ctx *t)
 /* What @t ran since it woke up, and where that count starts over. */
 static __always_inline u64 flow_acc(const struct flow_task_ctx *t)
 {
-	return flow_fc_acc(&t->fc);
+	return flow_ewma_acc(&t->ewma);
 }
 
 static __always_inline void flow_restart_burst(struct flow_task_ctx *t)
 {
-	flow_fc_restart(&t->fc);
+	flow_ewma_restart(&t->ewma);
+	t->yield_ns = 0;
+}
+
+/*
+ * Take up to @ns of what @t may still have forgiven for sched_yield()
+ * since it woke up, see FLOW_YIELD_CREDIT_NS.
+ */
+static __always_inline u64 flow_take_yield_credit(struct flow_task_ctx *t, u64 ns)
+{
+	u64 used = flow_min(t->yield_ns, FLOW_YIELD_CREDIT_NS);
+	u64 credit = flow_min(ns, FLOW_YIELD_CREDIT_NS - used);
+
+	t->yield_ns = used + credit;
+	return credit;
 }
 
 /* The virtual time of @t. */
@@ -778,16 +745,6 @@ static __always_inline bool flow_take_flag(struct flow_task_ctx *t, u32 flags)
 
 	t->flags &= ~flags;
 	return was_set;
-}
-
-/*
- * With --helicoprion and --performance, a short task that wakes up while
- * every CPU computes interrupts the first hog it finds, see
- * flow_preempt_hog(). Each CPU then keeps when the burst of its task began.
- */
-static __always_inline bool flow_hog_preempt_enabled(void)
-{
-	return flow_helicoprion || flow_performance;
 }
 
 static __always_inline void flow_stat_inc(enum flow_stat_idx idx)

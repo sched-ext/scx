@@ -46,6 +46,7 @@ impl CpuCounters {
             kick_preempt: get(bpf_intf::flow_stat_idx_FLOW_STAT_KICK_PREEMPT),
             keep: get(bpf_intf::flow_stat_idx_FLOW_STAT_KEEP),
             preempted: get(bpf_intf::flow_stat_idx_FLOW_STAT_PREEMPTED),
+            gave_way: get(bpf_intf::flow_stat_idx_FLOW_STAT_GAVE_WAY),
         }
     }
 }
@@ -113,8 +114,8 @@ mod tests {
             1 + bpf_intf::flow_stat_idx_FLOW_STAT_DISPATCHED as u64
         );
         assert_eq!(
-            row.preempted,
-            1 + bpf_intf::flow_stat_idx_FLOW_STAT_PREEMPTED as u64
+            row.gave_way,
+            1 + bpf_intf::flow_stat_idx_FLOW_STAT_GAVE_WAY as u64
         );
         assert_eq!(row.queued, 0);
     }

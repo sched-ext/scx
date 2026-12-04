@@ -30,6 +30,7 @@ enum flow_stat_idx {
 	FLOW_STAT_KICK_PREEMPT,	/* running task asked to give up its CPU */
 	FLOW_STAT_KEEP,		/* previous task kept running with a new slice */
 	FLOW_STAT_PREEMPTED,	/* task stopped while still runnable */
+	FLOW_STAT_GAVE_WAY,	/* sched_yield() let a waiting task run */
 	FLOW_NR_STATS,
 };
 
