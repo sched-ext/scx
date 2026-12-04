@@ -54,16 +54,11 @@ fn poll_interval_secs(v: f64) -> Result<Duration> {
 pub enum Mode {
     Default,
     Helicoprion,
-    Performance,
 }
 
 impl Mode {
     pub fn helicoprion(self) -> bool {
         self == Mode::Helicoprion
-    }
-
-    pub fn performance(self) -> bool {
-        self == Mode::Performance
     }
 
     /// Whether the wakeup and enqueue paths of the BPF program do the work of
@@ -75,19 +70,15 @@ impl Mode {
     }
 
     /// The ops flag that lets the kernel queue a wakeup to the CPU of the
-    /// wakee. Kernels without it read zero here.
+    /// wakee. Kernels without it read zero here. --helicoprion leaves out
+    /// ops.runnable(), which notes the wakers of such wakeups, so it goes
+    /// without the flag.
     pub fn queued_wakeup_flag(self) -> u64 {
-        if self.performance() {
-            *scx_utils::compat::SCX_OPS_ALLOW_QUEUED_WAKEUP
-        } else {
+        if self.helicoprion() {
             0
+        } else {
+            *scx_utils::compat::SCX_OPS_ALLOW_QUEUED_WAKEUP
         }
-    }
-
-    /// Whether the busy CPUs are kept out of idle states that take time to
-    /// leave, see pmqos.rs.
-    pub fn limits_idle_states(self) -> bool {
-        self.performance()
     }
 
     /// What to tell the user once, when scx_flow starts.
@@ -96,14 +87,6 @@ impl Mode {
             "The --helicoprion mode is for research into whether it benefits users more than \
              running without it. User feedback may be shared with other developers to help \
              improve other schedulers and, where possible, the helicoprion benchmark itself.",
-        )
-    }
-
-    /// What to tell the user each time the scheduler is loaded.
-    pub fn load_notice(self) -> Option<&'static str> {
-        self.performance().then_some(
-            "Performance mode: urgent wakeups interrupt their CPU right away, and busy CPUs \
-             only poll while idle",
         )
     }
 }
@@ -121,14 +104,8 @@ pub struct Opts {
     pub monitor: Option<f64>,
 
     /// Tune scheduling for the wakeup latencies that helicoprion measures.
-    /// Without it, tasks are scheduled as in 5.2.28.
     #[clap(long)]
     pub helicoprion: bool,
-
-    /// Schedule for the highest frame rates and the lowest input latency,
-    /// at the cost of higher power use.
-    #[clap(long, conflicts_with = "helicoprion")]
-    pub performance: bool,
 
     /// Enable debug output, including libbpf messages.
     #[clap(short = 'v', long, action = clap::ArgAction::SetTrue)]
@@ -160,8 +137,6 @@ impl Opts {
     pub fn mode(&self) -> Mode {
         if self.helicoprion {
             Mode::Helicoprion
-        } else if self.performance {
-            Mode::Performance
         } else {
             Mode::Default
         }
@@ -187,9 +162,8 @@ mod tests {
     use super::*;
 
     #[test]
-    fn performance_excludes_helicoprion() {
-        assert!(Opts::try_parse_from(["scx_flow", "--performance"]).is_ok());
-        assert!(Opts::try_parse_from(["scx_flow", "--performance", "--helicoprion"]).is_err());
+    fn performance_is_gone() {
+        assert!(Opts::try_parse_from(["scx_flow", "--performance"]).is_err());
     }
 
     #[test]
@@ -218,10 +192,8 @@ mod tests {
 
         assert_eq!(mode(&[]), Mode::Default);
         assert_eq!(mode(&["--helicoprion"]), Mode::Helicoprion);
-        assert_eq!(mode(&["--performance"]), Mode::Performance);
         assert!(Mode::Helicoprion.startup_notice().is_some());
-        assert!(Mode::Performance.load_notice().is_some());
         assert!(Mode::Default.startup_notice().is_none());
-        assert!(Mode::Default.load_notice().is_none());
+        assert_eq!(Mode::Helicoprion.queued_wakeup_flag(), 0);
     }
 }

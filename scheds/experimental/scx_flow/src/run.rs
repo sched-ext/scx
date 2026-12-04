@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: GPL-2.0
 //! Loading and running the scx_flow BPF scheduler.
 //!
-//! With --performance, the busy CPUs are kept out of idle states that take
-//! time to leave while the scheduler runs, see pmqos.rs.
+//! While the scheduler runs, the CPUs that recently ran a latency critical
+//! task are kept out of idle states that take long to leave, see pmqos.rs.
 //!
 //! The scheduler is loaded again when the kernel asks for it, as after CPU
 //! hotplug, and after it fails, as on a stall, a few times with a growing
@@ -47,9 +47,6 @@ use crate::stats::Metrics;
 use crate::topology::BpfTopology;
 use crate::topology::Host;
 use crate::types;
-
-/// How often the idle state limits of --performance follow the busy CPUs.
-const IDLE_LIMIT_INTERVAL: Duration = Duration::from_millis(100);
 
 /// Failures within FAILURE_WINDOW that are restarted before giving up.
 const MAX_FAILURES: usize = 3;
@@ -127,7 +124,6 @@ impl LoadConfig {
             *slot = *cpu as u32;
         }
         rodata.flow_helicoprion = self.mode.helicoprion();
-        rodata.flow_performance = self.mode.performance();
         rodata.flow_hybrid = self.capacities.hybrid();
         self.capacities.fill(&mut rodata.flow_cpu_cap);
         rodata.flow_queued_wakeup = self.mode.queued_wakeup_flag() != 0;
@@ -152,7 +148,7 @@ pub(crate) struct Scheduler<'a> {
     skel: BpfSkel<'a>,
     struct_ops: Option<libbpf_rs::Link>,
     stats_server: StatsServer<(), Metrics>,
-    idle_limits: Option<IdleLimits>,
+    idle_limits: IdleLimits,
 }
 
 impl<'a> Scheduler<'a> {
@@ -189,9 +185,8 @@ impl<'a> Scheduler<'a> {
             skel.progs.flow_cgroup_set_weight.set_autoload(false);
         }
 
-        // With --performance, the kernel may queue a wakeup to the CPU of
-        // the wakee and activate it there, which saves the waker the
-        // remote runqueue lock.
+        // The kernel may queue a wakeup to the CPU of the wakee and activate
+        // it there, which saves the waker the remote runqueue lock.
         skel.struct_ops.flow_ops_mut().flags |= mode.queued_wakeup_flag();
         Ok(skel)
     }
@@ -216,20 +211,14 @@ impl<'a> Scheduler<'a> {
         config.log();
         let struct_ops = scx_ops_attach!(skel, flow_ops)?;
 
-        // A run that was killed may have left the idle state limits of
-        // --performance behind, whatever mode this run is in. The attach
-        // fails while another scheduler runs, which may be an scx_flow that
-        // still holds those limits, so they are only restored after it.
+        // A run that was killed may have left idle state limits behind. The
+        // attach fails while another scheduler runs, which may be an
+        // scx_flow that still holds those limits, so they are only restored
+        // after it.
         IdleLimits::restore_saved();
 
         let stats_server = StatsServer::new(Metrics::server_data()).launch()?;
-
-        let idle_limits = mode
-            .limits_idle_states()
-            .then(|| IdleLimits::new(config.online.clone()));
-        if let Some(notice) = mode.load_notice() {
-            info!("{notice}");
-        }
+        let idle_limits = IdleLimits::new(config.online.clone());
 
         Ok(Self {
             skel,
@@ -239,18 +228,16 @@ impl<'a> Scheduler<'a> {
         })
     }
 
-    /// With --performance, keep the CPUs that the BPF side counts as busy
-    /// out of deep idle states, see flow_track_busy().
+    /// Keep the CPUs that the BPF side marks out of deep idle states, see
+    /// flow_note_fast_wake().
     fn update_idle_limits(&mut self) {
-        let (Some(limits), Some(bss)) =
-            (self.idle_limits.as_mut(), self.skel.maps.bss_data.as_ref())
-        else {
+        let Some(bss) = self.skel.maps.bss_data.as_ref() else {
             return;
         };
-        limits.update(|cpu| {
+        self.idle_limits.update(|cpu| {
             bss.flow_cpu_states
                 .get(cpu)
-                .is_some_and(|cs| cs.meter.shallow != 0)
+                .is_some_and(|cs| cs.fast_wake != 0)
         });
     }
 
@@ -272,15 +259,9 @@ impl<'a> Scheduler<'a> {
 
     pub fn run(&mut self, shutdown: Arc<AtomicBool>) -> Result<RunEnd> {
         let (res_ch, req_ch) = self.stats_server.channels();
-        let wait = if self.idle_limits.is_some() {
-            IDLE_LIMIT_INTERVAL
-        } else {
-            Duration::from_secs(1)
-        };
-
         while !shutdown.load(Ordering::Relaxed) && !self.exited() {
             self.update_idle_limits();
-            match req_ch.recv_timeout(wait) {
+            match req_ch.recv_timeout(Duration::from_secs(1)) {
                 Ok(()) => {
                     res_ch.send(Metrics::read(&self.skel))?;
                     self.log_per_llc();
