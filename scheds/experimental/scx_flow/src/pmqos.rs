@@ -1,13 +1,13 @@
 // SPDX-License-Identifier: GPL-2.0
-//! Idle state limits of --performance.
+//! Idle state limits of the CPUs that run latency critical tasks.
 //!
 //! A CPU that wakes up from an idle state first has to leave it, and the
-//! deeper the state, the longer that takes. Even the shallowest one costs
-//! a little on every wakeup, and a game wakes its threads up thousands of
-//! times per second. With --performance, the CPUs that the BPF side counts
-//! as busy get a PM QoS resume latency limit of zero, written as "n/a",
-//! which leaves the idle governor nothing but polling. Polling burns power,
-//! so CPUs that are not busy get their old limit back and may sleep as
+//! deeper the state, the longer that takes, up to hundreds of microseconds.
+//! A game wakes its threads up thousands of times per second. The BPF side
+//! marks the CPUs that recently started a latency critical task, see
+//! flow_note_fast_wake(), and those get a PM QoS resume latency limit of
+//! FAST_WAKE_LIMIT, which keeps them out of the deep idle states but still
+//! lets them halt. Every other CPU keeps its old limit and may sleep as
 //! deeply as before.
 //!
 //! The old limits are written back when the scheduler stops or restarts.
@@ -26,8 +26,10 @@ use log::warn;
 /// is emptied at boot, which also resets the limits.
 const SAVED_LIMITS: &str = "/run/scx_flow/pmqos";
 
-/// The limit of a busy CPU: no exit latency at all, so it only polls.
-const BUSY_LIMIT: &str = "n/a";
+/// The limit of a marked CPU, in microseconds. Shallow idle states take a
+/// few microseconds to leave and deep ones hundreds, so this keeps the
+/// latter out.
+const FAST_WAKE_LIMIT: &str = "20";
 
 fn limit_path(cpu: usize) -> String {
     format!("/sys/devices/system/cpu/cpu{cpu}/power/pm_qos_resume_latency_us")
@@ -72,12 +74,12 @@ impl CpuLimit {
         })
     }
 
-    /// Apply the busy limit or the old one. Returns whether it holds now.
+    /// Apply FAST_WAKE_LIMIT or the old limit. Returns whether it holds now.
     fn set(&mut self, limited: bool) -> bool {
         if self.limited == limited {
             return true;
         }
-        let value = if limited { BUSY_LIMIT } else { &self.old };
+        let value = if limited { FAST_WAKE_LIMIT } else { &self.old };
         match fs::write(&self.path, value) {
             Ok(()) => {
                 self.limited = limited;
@@ -91,7 +93,7 @@ impl CpuLimit {
     }
 }
 
-/// The busy CPUs only poll while idle, see the module comment. The old
+/// The marked CPUs leave idle quickly, see the module comment. The old
 /// limits are written back when dropped.
 pub struct IdleLimits {
     cpus: Vec<CpuLimit>,
@@ -169,11 +171,11 @@ impl IdleLimits {
         Self { cpus }
     }
 
-    /// Limit the CPUs for which @busy is true and give the others their old
-    /// limit back.
-    pub fn update(&mut self, busy: impl Fn(usize) -> bool) {
+    /// Limit the CPUs for which @marked is true and give the others their
+    /// old limit back.
+    pub fn update(&mut self, marked: impl Fn(usize) -> bool) {
         for c in self.cpus.iter_mut() {
-            c.set(busy(c.cpu));
+            c.set(marked(c.cpu));
         }
     }
 }

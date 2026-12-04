@@ -39,13 +39,15 @@ pub struct Metrics {
     pub keep: u64,
     #[stat(desc = "Tasks stopped while still runnable")]
     pub preempted: u64,
+    #[stat(desc = "Calls to sched_yield() that gave the CPU to a waiting task")]
+    pub gave_way: u64,
 }
 
 impl Metrics {
     fn format<W: Write>(&self, w: &mut W) -> Result<()> {
         writeln!(
             w,
-            "queued={} dispatched={} direct={} steal={} fallback={} kick_idle={} kick_preempt={} keep={} preempted={}",
+            "queued={} dispatched={} direct={} steal={} fallback={} kick_idle={} kick_preempt={} keep={} preempted={} gave_way={}",
             self.queued,
             self.dispatched,
             self.direct,
@@ -55,6 +57,7 @@ impl Metrics {
             self.kick_preempt,
             self.keep,
             self.preempted,
+            self.gave_way,
         )?;
         Ok(())
     }
@@ -71,7 +74,7 @@ impl Metrics {
         self.format(w)
     }
 
-    /// Wrapping add, so that totals stay valid once a counter wraps.
+    /// Wrapping add, so that totals remain valid once a counter wraps.
     pub fn add(&mut self, rhs: &Self) {
         self.queued = self.queued.wrapping_add(rhs.queued);
         self.dispatched = self.dispatched.wrapping_add(rhs.dispatched);
@@ -82,6 +85,7 @@ impl Metrics {
         self.kick_preempt = self.kick_preempt.wrapping_add(rhs.kick_preempt);
         self.keep = self.keep.wrapping_add(rhs.keep);
         self.preempted = self.preempted.wrapping_add(rhs.preempted);
+        self.gave_way = self.gave_way.wrapping_add(rhs.gave_way);
     }
 
     /// Print the statistics of a running scheduler every @intv.
@@ -129,6 +133,7 @@ impl Metrics {
             kick_preempt: self.kick_preempt.wrapping_sub(rhs.kick_preempt),
             keep: self.keep.wrapping_sub(rhs.keep),
             preempted: self.preempted.wrapping_sub(rhs.preempted),
+            gave_way: self.gave_way.wrapping_sub(rhs.gave_way),
         }
     }
 }
@@ -169,11 +174,13 @@ mod tests {
             kick_preempt: 7,
             keep: 8,
             preempted: 9,
+            gave_way: 10,
         };
         let mut sum = one.clone();
         sum.add(&one);
         assert_eq!(sum.delta(&one).dispatched, one.dispatched);
         assert_eq!(sum.queued, 2);
         assert_eq!(sum.preempted, 18);
+        assert_eq!(sum.gave_way, 20);
     }
 }

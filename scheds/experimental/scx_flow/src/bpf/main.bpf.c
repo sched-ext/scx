@@ -22,9 +22,11 @@ char _license[] SEC("license") = "GPL";
 UEI_DEFINE(uei);
 
 #include "maps.bpf.h"
+#include "slice.bpf.h"
 #include "fair.bpf.h"
 #include "stats.bpf.h"
-#include "select.bpf.h"
+#include "placement.bpf.h"
+#include "preempt.bpf.h"
 #include "enqueue.bpf.h"
 #include "dispatch.bpf.h"
 
@@ -35,6 +37,7 @@ SCX_OPS_DEFINE(flow_ops,
 	       .runnable		= (void *)flow_runnable,
 	       .running			= (void *)flow_running,
 	       .tick			= (void *)flow_tick,
+	       .yield			= (void *)flow_yield,
 	       .cpu_release		= (void *)flow_cpu_release,
 	       .stopping		= (void *)flow_stopping,
 	       .quiescent		= (void *)flow_quiescent,
