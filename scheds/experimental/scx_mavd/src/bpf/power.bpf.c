@@ -887,6 +887,25 @@ static __always_inline u64 cpufreq_rate_limit_broken(u32 err)
 }
 
 /*
+ * Shadow the schedutil structures omitted when vmlinux.h is generated
+ * without CONFIG_CPU_FREQ_GOV_SCHEDUTIL, along with struct update_util_data
+ * so the shadow definition does not depend on it being in vmlinux.h either.
+ * The ___local suffix matches these against the kernel types at load time.
+ */
+struct update_util_data___local {
+	void *func;
+} __attribute__((preserve_access_index));
+
+struct sugov_policy___local {
+	s64 freq_update_delay_ns;
+} __attribute__((preserve_access_index));
+
+struct sugov_cpu___local {
+	struct update_util_data___local update_util;
+	struct sugov_policy___local *sg_policy;
+} __attribute__((preserve_access_index));
+
+/*
  * Read Linux CPU @cpu's schedutil rate limit, or 0 if schedutil does not
  * govern it. This relies on kernel internals:
  *
@@ -904,13 +923,13 @@ static u64 read_schedutil_rate_limit_ns(s32 cpu)
 	struct cpufreq_policy **policyp, *policy;
 	struct update_util_data **hookp, *hook;
 	struct cpufreq_governor *governor;
-	struct sugov_policy *sg_pol;
-	struct sugov_cpu *sg_cpu;
+	struct sugov_policy___local *sg_pol;
+	struct sugov_cpu___local *sg_cpu;
 	char name[sizeof("schedutil")];
 	s64 delay_ns;
 
 	/* Without schedutil, nothing reads the target. */
-	if (!bpf_core_type_exists(struct sugov_policy)) {
+	if (!bpf_core_type_exists(struct sugov_policy___local)) {
 		return 0;
 	}
 	if (!bpf_ksym_exists(&cpufreq_cpu_data) ||
@@ -920,9 +939,9 @@ static u64 read_schedutil_rate_limit_ns(s32 cpu)
 	if (!bpf_core_field_exists(struct cpufreq_policy, governor) ||
 	    !bpf_core_field_exists(struct cpufreq_policy, governor_data) ||
 	    !bpf_core_field_exists(struct cpufreq_governor, name) ||
-	    !bpf_core_field_exists(struct sugov_cpu, update_util) ||
-	    !bpf_core_field_exists(struct sugov_cpu, sg_policy) ||
-	    !bpf_core_field_exists(struct sugov_policy, freq_update_delay_ns)) {
+	    !bpf_core_field_exists(struct sugov_cpu___local, update_util) ||
+	    !bpf_core_field_exists(struct sugov_cpu___local, sg_policy) ||
+	    !bpf_core_field_exists(struct sugov_policy___local, freq_update_delay_ns)) {
 		return cpufreq_rate_limit_broken(LAVD_CPUFREQ_ERR_CORE);
 	}
 
@@ -959,7 +978,7 @@ static u64 read_schedutil_rate_limit_ns(s32 cpu)
 	if (!hook) {
 		return 0;
 	}
-	sg_cpu = (void *)hook - bpf_core_field_offset(struct sugov_cpu, update_util);
+	sg_cpu = (void *)hook - bpf_core_field_offset(struct sugov_cpu___local, update_util);
 	sg_pol = BPF_CORE_READ(sg_cpu, sg_policy);
 	if (!sg_pol || (void *)sg_pol != BPF_CORE_READ(policy, governor_data)) {
 		return cpufreq_rate_limit_broken(LAVD_CPUFREQ_ERR_HOOK);
