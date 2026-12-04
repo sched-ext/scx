@@ -46,6 +46,7 @@ const volatile bool	no_slice_boost;
 const volatile bool	per_cpu_dsq;
 const volatile bool	enable_cpu_bw;
 const volatile bool	is_autopilot_on;
+const volatile bool	no_core_compaction_forced; /* --no-core-compaction */
 const volatile u8	verbose;
 
 /*
