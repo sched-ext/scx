@@ -358,13 +358,12 @@ static void update_counters(struct task_struct *p, struct task_ctx *tctx, s32 cp
 	u64 delta = 0;
 	u64 sticky_delta = 0;
 
-	cctx = try_lookup_cpu_ctx(cpu);
-	if (cctx)
-		cctx->perf_events += delta;
-
 	if (perf_config) {
 		scx_pmu_read(p, perf_config, &delta, true);
 		tctx->perf_events = delta;
+		cctx = try_lookup_cpu_ctx(cpu);
+		if (cctx)
+			cctx->perf_events += delta;
 	}
 
 	if (perf_sticky) {
