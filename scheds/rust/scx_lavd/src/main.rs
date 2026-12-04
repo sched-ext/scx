@@ -205,6 +205,12 @@ struct Opts {
     #[clap(long = "preempt-shift", default_value = "6", value_parser=Opts::preempt_shift_range)]
     preempt_shift: u8,
 
+    /// Queue permanently pinned kernel threads locally on wakeup and request
+    /// preemption of ordinary SCX work. Disabled by default. After one slice,
+    /// sustained kernel work returns to normal deadline ordering.
+    #[clap(long = "percpu-kthread-preempt", action = clap::ArgAction::SetTrue)]
+    percpu_kthread_preempt: bool,
+
     /// List of CPUs in preferred order (e.g., "0-3,7,6,5,4"). The scheduler
     /// uses the CPU preference mode only when the core compaction is enabled
     /// (i.e., balanced or powersave mode is specified as an option or chosen
@@ -794,6 +800,7 @@ impl<'a> Scheduler<'a> {
         rodata.slice_min_ns = opts.slice_min_us * 1000;
         rodata.pinned_slice_ns = opts.pinned_slice_us.map(|v| v * 1000).unwrap_or(0);
         rodata.preempt_shift = opts.preempt_shift;
+        rodata.percpu_kthread_preempt = opts.percpu_kthread_preempt;
         rodata.lat_load_target_pct = opts.lat_load_target_pct;
         rodata.mig_delta_pct = opts.mig_delta_pct;
         rodata.warm_cpu_ns = opts.warm_cpu_us * 1000;
