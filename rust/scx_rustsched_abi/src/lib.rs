@@ -13,6 +13,156 @@
 
 #![no_std]
 
+/// ABI of independently loaded runtime users. Bump when shared runtime
+/// layouts or their lifetime rules change incompatibly.
+pub const PLUGIN_ABI: u32 = 1;
+
+/// The sections that hold the `PluginHeader` of a scheduler that takes
+/// plugins and of a plugin.
+pub const PLUGIN_HOST_SECTION: &str = ".scx.host";
+pub const PLUGIN_SECTION: &str = ".scx.plugin";
+/// The program of a plugin's `init()`.
+pub const PLUGIN_INIT: &str = "scx_plugin_init";
+/// The layout of `PluginHeader`.
+pub const PLUGIN_FORMAT: u32 = 2;
+
+macro_rules! callbacks {
+    ($($callback:ident = $name:literal,)*) => {
+        /// A callback of a scheduler, as `#[scheduler]` and `#[plugin]` know
+        /// it. Its value is its bit in `PluginHeader::callbacks`, so changing
+        /// the order needs a new PLUGIN_FORMAT.
+        #[repr(u8)]
+        #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+        pub enum Callback {
+            $($callback,)*
+        }
+
+        impl Callback {
+            pub const ALL: &'static [Self] = &[$(Self::$callback,)*];
+
+            /// The name of the function that defines it.
+            pub const fn name(self) -> &'static str {
+                match self {
+                    $(Self::$callback => $name,)*
+                }
+            }
+        }
+    };
+}
+
+callbacks! {
+    SelectCid = "select_cid",
+    Enqueue = "enqueue",
+    Dequeue = "dequeue",
+    Dispatch = "dispatch",
+    Tick = "tick",
+    Runnable = "runnable",
+    Running = "running",
+    Stopping = "stopping",
+    Quiescent = "quiescent",
+    YieldTask = "yield_task",
+    CoreSchedBefore = "core_sched_before",
+    SetWeight = "set_weight",
+    SetCmask = "set_cmask",
+    UpdateIdle = "update_idle",
+    InitTask = "init_task",
+    ExitTask = "exit_task",
+    Enable = "enable",
+    Disable = "disable",
+    Dump = "dump",
+    DumpCid = "dump_cid",
+    DumpTask = "dump_task",
+    CgroupInit = "cgroup_init",
+    CgroupExit = "cgroup_exit",
+    CgroupPrepMove = "cgroup_prep_move",
+    CgroupMove = "cgroup_move",
+    CgroupCancelMove = "cgroup_cancel_move",
+    CgroupSetWeight = "cgroup_set_weight",
+    CgroupSetBandwidth = "cgroup_set_bandwidth",
+    CgroupSetIdle = "cgroup_set_idle",
+    CidOnline = "cid_online",
+    CidOffline = "cid_offline",
+    Init = "init",
+    Exit = "exit",
+}
+
+impl Callback {
+    /// Its bit in `PluginHeader::callbacks`.
+    pub const fn bit(self) -> u64 {
+        1 << self as u8
+    }
+
+    /// The bits of `callbacks`.
+    pub const fn mask(callbacks: &[Self]) -> u64 {
+        let (mut mask, mut index) = (0, 0);
+        while index < callbacks.len() {
+            mask |= callbacks[index].bit();
+            index += 1;
+        }
+        mask
+    }
+}
+
+/// The callbacks in which the runtime does work of its own, which no
+/// plugin replaces.
+pub const PLUGIN_PROTECTED: &[Callback] = &[
+    Callback::Init,
+    Callback::Exit,
+    Callback::InitTask,
+    Callback::ExitTask,
+    Callback::Enable,
+    Callback::Dequeue,
+    Callback::Dispatch,
+    Callback::UpdateIdle,
+];
+
+/// What an object says of itself that its programs and maps do not. The
+/// attributes of scx_rustsched_macros generate it, and the plugin's copy
+/// of the host's identity comes from the library it is built with.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct PluginHeader {
+    pub format: u32,
+    /// PLUGIN_ABI of the runtime the object was built with.
+    pub runtime: u32,
+    /// The host's version of its callbacks' duties and its arena layouts.
+    pub contract: u32,
+    pub reserved: u32,
+    /// The scheduler, NUL-terminated as the rest.
+    pub host: [u8; 32],
+    /// The plugin, empty in the host.
+    pub name: [u8; 32],
+    /// What the host lets plugins replace, a `Callback::mask()`, 0 in a
+    /// plugin: its programs are what it replaces.
+    pub callbacks: u64,
+}
+
+impl PluginHeader {
+    pub const fn new(contract: u32, host: &str, name: &str, callbacks: &[Callback]) -> Self {
+        Self {
+            format: PLUGIN_FORMAT,
+            runtime: PLUGIN_ABI,
+            contract,
+            reserved: 0,
+            host: terminated(host),
+            name: terminated(name),
+            callbacks: Callback::mask(callbacks),
+        }
+    }
+}
+
+const fn terminated<const N: usize>(text: &str) -> [u8; N] {
+    let text = text.as_bytes();
+    assert!(text.len() < N, "too long for the plugin header");
+    let mut bytes = [0; N];
+    let mut index = 0;
+    while index < text.len() {
+        bytes[index] = text[index];
+        index += 1;
+    }
+    bytes
+}
+
 /// Words in the table: the entries below, and room for more.
 pub const WORDS: usize = 64;
 

@@ -156,3 +156,156 @@ the time.
 `Scheduler::runtime()` returns what the scheduler asks of the runtime, a
 mask of `config::runtime`'s bits, and `Scheduler::capacity()` how the
 CPUs' capacities and packing ranks are read.
+
+## Load-time plugins
+
+`--plugin PATH` loads a BPF ELF object (`.bpf.o`) that replaces callbacks
+exported by the scheduler.
+Repeat the option for disjoint callback sets. Conflicts are
+errors; command-line order does not give a plugin precedence. `--verify`
+loads the providers and populates the composed table without registering a
+scheduler. Initialization and scheduling behavior require an attached test.
+
+Plugins require Linux 7.3 or newer, or a kernel with the corresponding
+features backported. Before opening the objects, the loader checks kernel
+BTF for the sched_ext CID interface and the three-argument
+`scx_bpf_cid_topo(cid, out, out__sz)` prototype. It reports missing features
+and incompatible topology prototypes without relying on the kernel version.
+Without plugins, schedulers still support the older topology interface.
+
+A scheduler opts in from its BPF side. Its library says what it offers, in an
+implementation of `plugin::Host`, and `#[scheduler]` names that type:
+
+```rust,ignore
+use scx_rustsched::plugin::{Callback, Host};
+
+impl Host for MyScheduler {
+    const NAME: &'static str = "scx_my_scheduler";
+    const CONTRACT: u32 = 1;
+    const CALLBACKS: &'static [Callback] = &[Callback::SelectCid, Callback::Enqueue];
+}
+
+#[scx_rustsched::scheduler(name = "my", plugin_host = MyScheduler)]
+impl Native { ... }
+```
+
+A plugin links that library and defines the callbacks it replaces:
+
+```rust,ignore
+#[scx_rustsched::plugin(host = my_scheduler::MyScheduler, name = "fifo")]
+impl Fifo {
+    fn enqueue(task: &Task, flags: EnqFlags) { ... }
+}
+```
+
+Each attribute generates a header in a section of the object, `.scx.host` and
+`.scx.plugin`: the host's name, its contract version, the runtime ABI and the
+plugin's name. The plugin's copy comes from the host's library. The loader
+compares the two headers and reads the rest from the objects. The programs of
+the plugin are the callbacks it replaces. A callback the host does not offer
+fails the build of the plugin, and the loader checks it again.
+
+`CONTRACT` is specific to the scheduler. Increment it when arena layouts or
+callback semantics change. The verifier and the layout checks do not see
+those. The runtime ABI is `scx_rustsched_abi::PLUGIN_ABI`.
+
+`#[plugin]` takes the same typed arguments and returns as `#[scheduler]`. Use
+`scx_rustsched_build::build_plugin()` for the existing kfunc/BTF fixups and
+object variants.
+
+The initial implementation supports CID-form callbacks. It protects the
+framework lifecycle callbacks: init, exit, init_task, exit_task, enable,
+dequeue, dispatch and update_idle. Replacing a callback replaces all of it,
+including any scheduler accounting it performs. Plugins cannot call through
+to the original implementation or change scheduler identity and ops flags.
+
+The loader links the maps by name. A map that the host has too is the host's,
+tunables and the arena included, and the plugin's object reuses its FD before
+it is loaded. Map types, flags, dimensions, map_extra and BTF layouts must
+match; runtime-sized entry counts and the exit dump buffer are adjusted to the
+host. Matching sizes alone are insufficient.
+
+Read-only literal data stays private. So does mutable state that says so in its
+name: a `plugin_` map or a section that starts with `.data.plugin` or
+`.bss.plugin`. Any other map the host does not have is an error, so a missing
+runtime map cannot silently create a second allocator or independent
+task-state table. Statics without a section of their own are refused as well,
+since `.data` of the plugin is not `.data` of the host.
+
+Each plugin has a partial struct_ops map for libbpf's verifier-target
+resolution. That map is never populated or attached. The loader translates
+the host's selected shadow table to the running kernel's BTF layout, puts
+the selected program FDs into it, then populates and attaches the host map
+once. This avoids cross-object pointers in libbpf's shadow table and keeps
+every selected program associated with only the final table.
+The host is loaded in full, so replaced built-in callbacks are still
+verified even though the composed scheduler does not execute them.
+
+`Loaded` retains all provider objects along with the host. Detachment
+precedes their destruction. `OpsProfiler::sample_loaded()` reports the
+selected callback providers; `sample()` remains available for an individual
+object. Replacing callbacks adds no plugin dispatch to the scheduling path.
+
+A plugin declares tunables of its own, integers or `bool`s, with a default:
+
+```rust,ignore
+scx_rustsched::plugin_params! {
+    /// Cores in a group.
+    GROUP_CORES: u32 = 8;
+}
+```
+
+`--plugin-param my_plugin.group_cores=4` sets it, with the name of the plugin
+and the tunable in lower case. Repeat the option for more parameters. The
+values are written before the plugin is loaded and frozen, as the host's
+tunables are, so reading one costs no map lookup. An unknown name and a value
+outside the range of the type are errors. The loader prints the value of every
+parameter at startup, also with `--verify`. The host's tunables keep their own
+options, and a plugin reads them as the host does.
+
+A plugin declares counters with `plugin_counters!`, and adds to one with
+`HITS.add(1)`:
+
+```rust,ignore
+scx_rustsched::plugin_counters! {
+    /// Wakeups placed by the plugin.
+    HITS;
+}
+```
+
+Its label is `my_plugin.hits`. Plugins loaded together have different names.
+`Loaded::plugin_counters()` reads them by label, allowing a host to transport
+and display a generic map of counters without knowing any plugin's policy,
+map names or individual fields. `Loaded::plugin_objects()` remains available
+for custom readers.
+
+A plugin sets up what it needs in an `init()` of its own, which replaces
+nothing in the host:
+
+```rust,ignore
+scx_rustsched::timer_map!(pub plugin_beat: Beat, entries: 1, callback: fire);
+
+fn fire(_key: u32, timer: &Timer) {
+    timer.start(1_000_000);
+}
+
+#[scx_rustsched::plugin(host = my_scheduler::MyScheduler, name = "beat")]
+impl BeatPlugin {
+    fn init() -> Result<(), Error> {
+        Error::check(Beat::init(0))?;
+        Beat::start(0, 1_000_000);
+        Ok(())
+    }
+}
+```
+
+The loader runs it once, as a syscall program, after the scheduler is attached.
+The host's state is ready then, but callbacks of the plugin can already have
+run. If `init()` returns an error, the loader detaches the scheduler and exits.
+`--verify` loads the program without running it. The timer map has a `plugin_`
+name because it belongs to the plugin, and the kernel cancels its timers when
+the loader exits. A plugin that only observes needs no callback at all.
+
+See `scheds/experimental/scx_reevdf/plugins/` for example plugins and a VM
+integration test. Plugins cannot be replaced at runtime; restart the scheduler
+to change them.
