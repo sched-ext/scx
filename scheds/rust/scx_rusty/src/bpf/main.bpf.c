@@ -850,7 +850,7 @@ static bool task_set_domain(struct task_struct *p __arg_trusted,
 	 * here and @p might not be able to run in @dom_id anymore. Verify.
 	 */
 	if (bpf_cpumask_intersects(cast_mask(d_cpumask), p->cpus_ptr)) {
-		u64 now = scx_bpf_now();
+		u64 now = bpf_ktime_get_ns();
 
 		if (!init_dsq_vtime)
 			dom_xfer_task(p, new_dom_id, now);
@@ -1435,7 +1435,7 @@ static u64 update_freq(u64 freq, u64 interval)
 
 void BPF_STRUCT_OPS(rusty_runnable, struct task_struct *p, u64 enq_flags)
 {
-	u64 now = scx_bpf_now(), interval;
+	u64 now = bpf_ktime_get_ns(), interval;
 	struct task_struct *waker;
 	struct task_ctx *wakee_ctx, *waker_ctx;
 
@@ -1456,6 +1456,7 @@ void BPF_STRUCT_OPS(rusty_runnable, struct task_struct *p, u64 enq_flags)
 	if (!(waker_ctx = try_lookup_task_ctx(waker)))
 		return;
 
+	now = scx_bpf_now();
 	interval = now - waker_ctx->last_woke_at;
 	waker_ctx->waker_freq = update_freq(waker_ctx->waker_freq, interval);
 	waker_ctx->last_woke_at = now;
@@ -1557,7 +1558,7 @@ void BPF_STRUCT_OPS(rusty_stopping, struct task_struct *p, bool runnable)
 
 void BPF_STRUCT_OPS(rusty_quiescent, struct task_struct *p, u64 deq_flags)
 {
-	u64 now = scx_bpf_now(), interval;
+	u64 now = bpf_ktime_get_ns(), interval;
 	struct task_ctx *taskc;
 	dom_ptr domc;
 
@@ -1573,6 +1574,7 @@ void BPF_STRUCT_OPS(rusty_quiescent, struct task_struct *p, u64 deq_flags)
 	if (fifo_sched)
 		return;
 
+	now = scx_bpf_now();
 	interval = now - taskc->last_blocked_at;
 	taskc->blocked_freq = update_freq(taskc->blocked_freq, interval);
 	taskc->last_blocked_at = now;
