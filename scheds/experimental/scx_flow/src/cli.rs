@@ -69,18 +69,6 @@ impl Mode {
         self.helicoprion()
     }
 
-    /// The ops flag that lets the kernel queue a wakeup to the CPU of the
-    /// wakee. Kernels without it read zero here. --helicoprion leaves out
-    /// ops.runnable(), which notes the wakers of such wakeups, so it goes
-    /// without the flag.
-    pub fn queued_wakeup_flag(self) -> u64 {
-        if self.helicoprion() {
-            0
-        } else {
-            *scx_utils::compat::SCX_OPS_ALLOW_QUEUED_WAKEUP
-        }
-    }
-
     /// What to tell the user once, when scx_flow starts.
     pub fn startup_notice(self) -> Option<&'static str> {
         self.helicoprion().then_some(
@@ -194,6 +182,5 @@ mod tests {
         assert_eq!(mode(&["--helicoprion"]), Mode::Helicoprion);
         assert!(Mode::Helicoprion.startup_notice().is_some());
         assert!(Mode::Default.startup_notice().is_none());
-        assert_eq!(Mode::Helicoprion.queued_wakeup_flag(), 0);
     }
 }

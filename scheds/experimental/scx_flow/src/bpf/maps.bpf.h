@@ -152,8 +152,7 @@ enum flow_task_flags {
 	FLOW_FLAG_YIELDED		= 1 << 3,	/* preempted by its own wakee */
 	FLOW_FLAG_WOKE			= 1 << 4,	/* woke up a task since it woke up */
 	FLOW_FLAG_NEW			= 1 << 5,	/* not queued since it joined */
-	FLOW_FLAG_NOTED			= 1 << 6,	/* waker noted when it was placed */
-	FLOW_FLAG_GAVE_WAY		= 1 << 7,	/* gave way to a task */
+	FLOW_FLAG_GAVE_WAY		= 1 << 6,	/* gave way to a task */
 };
 
 #define FLOW_CPUPERF_IDLE	(SCX_CPUPERF_ONE / 2)
@@ -250,13 +249,6 @@ struct flow_sys_stat {
 
 /* Wakeup latency tuning and cgroup weights, enabled by --helicoprion. */
 const volatile bool flow_helicoprion;
-
-/*
- * The kernel may queue a wakeup to the CPU of the wakee, see
- * flow_runnable(). The loader sets it outside --helicoprion when the
- * kernel offers it.
- */
-const volatile bool flow_queued_wakeup;
 
 const volatile u32 flow_nr_cpus = 1;
 const volatile u32 flow_nr_usable = 1;	/* online CPUs, see the loader */

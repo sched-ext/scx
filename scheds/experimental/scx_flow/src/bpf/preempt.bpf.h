@@ -308,17 +308,6 @@ static bool flow_due_ahead(s32 cpu, u32 llc, u64 deadline)
 }
 
 /*
- * A task that can run on @cpu waits for it or for @llc, whatever its
- * deadline. The deadlines of queued tasks lie within a few seconds of
- * the system virtual time, so a deadline 2^62 ns past it is later than
- * all of them.
- */
-static bool flow_others_wait(s32 cpu, u32 llc)
-{
-	return flow_due_ahead(cpu, llc, flow_vtime_now() + (1ULL << 62));
-}
-
-/*
  * Once the task @p of @t had a minimum slice on @cpu, give the CPU to a
  * waiting task with an earlier deadline. Comparing against the deadline
  * the task started with lets equally urgent tasks run their slices out.
