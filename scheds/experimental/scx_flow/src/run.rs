@@ -126,7 +126,6 @@ impl LoadConfig {
         rodata.flow_helicoprion = self.mode.helicoprion();
         rodata.flow_hybrid = self.capacities.hybrid();
         self.capacities.fill(&mut rodata.flow_cpu_cap);
-        rodata.flow_queued_wakeup = self.mode.queued_wakeup_flag() != 0;
         for (cpu, slot) in rodata.flow_cpu_sibling.iter_mut().enumerate() {
             *slot = cpu as u32;
         }
@@ -184,10 +183,6 @@ impl<'a> Scheduler<'a> {
             skel.progs.flow_cgroup_init.set_autoload(false);
             skel.progs.flow_cgroup_set_weight.set_autoload(false);
         }
-
-        // The kernel may queue a wakeup to the CPU of the wakee and activate
-        // it there, which saves the waker the remote runqueue lock.
-        skel.struct_ops.flow_ops_mut().flags |= mode.queued_wakeup_flag();
         Ok(skel)
     }
 

@@ -8,8 +8,8 @@
  * LLC that is due well before the pinned tasks goes first, so pinned tasks
  * cannot starve the LLC. When nothing is queued anywhere and the previous
  * task still wants to run, it keeps the CPU with a fresh slice. A task that
- * calls sched_yield() gives its CPU to a waiting task if there is one, see
- * flow_yield().
+ * calls sched_yield() gives its CPU to a waiting task that is due before
+ * it, see flow_yield().
  *
  * Runtime is charged when a task stops running, from the CPU time that the
  * kernel accounted for the run, as the work done in it when the CPUs differ
@@ -248,10 +248,12 @@ void BPF_STRUCT_OPS(flow_stopping, struct task_struct *p, bool runnable)
 /*
  * @from calls sched_yield(), as threads do while they spin waiting for
  * another one. When a task that can run on its CPU waits there or in its
- * LLC, whatever its deadline, @from gives the CPU up: its slice ends and
+ * LLC and is due before @from, @from gives the CPU up: its slice ends and
  * flow_keep_prev() lets it keep the CPU only if that task cannot be
- * dispatched after all. Otherwise @from keeps the CPU and its slice, since
- * giving it up would only make it run again. Either way, the time it spent
+ * dispatched after all. Otherwise @from keeps the CPU and its slice. A
+ * thread that spins for a frame would otherwise hand its CPU to every
+ * task that waits, however late that task is due, and pay a switch and
+ * often a move to another core each time. Either way, the time it spent
  * spinning is charged without counting toward its burst, within a bound,
  * see flow_charge_yield(). A yield to a given task, which only KVM asks
  * for, is not supported and returns false.
@@ -276,7 +278,7 @@ bool BPF_STRUCT_OPS(flow_yield, struct task_struct *from, struct task_struct *to
 
 	flow_charge_yield(from, t);
 	flow_cs_set_burst_start(cs, flow_now() - flow_acc(t));
-	if (flow_others_wait(cpu, flow_llc_of(cpu))) {
+	if (flow_due_ahead(cpu, flow_llc_of(cpu), from->scx.dsq_vtime)) {
 		flow_set_flag(t, FLOW_FLAG_GAVE_WAY);
 		scx_bpf_task_set_slice(from, 0);
 		flow_stat_inc(FLOW_STAT_GAVE_WAY);

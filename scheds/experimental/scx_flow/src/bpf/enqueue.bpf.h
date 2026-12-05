@@ -54,26 +54,20 @@ static __always_inline void flow_mark_pinned(struct flow_task_ctx *t, s32 cpu)
 }
 
 /*
- * Every activation clears the flag that ops.select_cpu() set for it,
- * wakeup or not, so that the flag never carries over to a later wakeup.
+ * A wakeup starts a new burst. The kernel activates a wakeup on the CPU
+ * that asks for it, so the task running here is taken as the waker of @p.
  */
 void BPF_STRUCT_OPS(flow_runnable, struct task_struct *p, u64 enq_flags)
 {
 	struct flow_task_ctx *t, *wt;
 	struct task_struct *waker;
-	bool noted;
 
-	if (!(enq_flags & SCX_ENQ_WAKEUP) && !flow_queued_wakeup)
+	if (!(enq_flags & SCX_ENQ_WAKEUP))
 		return;
 	t = flow_task_ctx(p);
 	if (!t)
 		return;
-	noted = flow_take_flag(t, FLOW_FLAG_NOTED);
-	if (!(enq_flags & SCX_ENQ_WAKEUP))
-		return;
 	flow_restart_burst(t);
-	if (noted || !flow_waker_is_current(p))
-		return;
 
 	wt = flow_waker_ctx(&waker);
 	if (wt)
@@ -213,8 +207,7 @@ void BPF_STRUCT_OPS(flow_quiescent, struct task_struct *p, u64 deq_flags)
  * never runs here again, so it stops counting as waiting for its CPU.
  * ops.quiescent() already does this, but --helicoprion leaves it out. What
  * the task learned about its partner no longer holds once it runs in
- * another class either, and neither does a waker noted for a wakeup that
- * the other class activated. A hand-off it was part of is over, too, and
+ * another class either. A hand-off it was part of is over, too, and
  * so is the run in which it woke up others, or the task would come back
  * as the one that gave way or as a waker.
  */
@@ -226,7 +219,7 @@ void BPF_STRUCT_OPS(flow_disable, struct task_struct *p)
 		return;
 	flow_clear_pinned(t);
 	flow_forget_partner(t);
-	flow_clear_flag(t, FLOW_FLAG_NOTED | FLOW_FLAG_WOKE | FLOW_FLAG_YIELDED);
+	flow_clear_flag(t, FLOW_FLAG_WOKE | FLOW_FLAG_YIELDED);
 }
 
 /*

@@ -24,9 +24,7 @@
  * kernel then skips ops.enqueue() for that wakeup. With --helicoprion, the
  * partner of a waker with tiny bursts tries to take over the CPU of the
  * waker first, see flow_sync_handoff(), and then the idle hardware thread
- * next to it. Outside --helicoprion, the kernel may queue a wakeup to the
- * CPU of the wakee, so the waker is noted here rather than in
- * ops.runnable(), see flow_note_waker().
+ * next to it.
  *
  * A task that is queued does not get a CPU picked here, except a hog that
  * leaves one of the fastest CPUs for an idle slower one, see
@@ -407,36 +405,14 @@ static __always_inline struct flow_task_ctx *flow_waker_ctx(struct task_struct *
 }
 
 /*
- * With queued wakeups, the kernel may activate @p on its new CPU from an
- * IPI or from the idle loop, where the running task did not wake it up.
- * ops.select_cpu() still runs on the CPU of the waker, so the waker is
- * noted here, before @p is scored, and ops.runnable() leaves it alone. A
- * waker without a context, such as the idle task, is not noted, but the
- * wakeup still counts as noted, or ops.runnable() would pick an unrelated
- * task.
- */
-static __always_inline void flow_note_waker(struct task_struct *p, struct flow_task_ctx *t)
-{
-	struct task_struct *waker;
-	struct flow_task_ctx *wt = flow_waker_ctx(&waker);
-
-	flow_set_flag(t, FLOW_FLAG_NOTED);
-	if (wt && waker != p)
-		flow_note_wakeup(t, wt, flow_now());
-}
-
-/*
- * The work that a mode adds to the wakeup of @p, in one place. With queued
- * wakeups, the waker is noted. With --helicoprion, the callbacks that are
- * left out are done here, see flow_wake_task(), and @p may take over the CPU
- * of its waker, which returns true with that CPU in @cpu, or claim the
- * hardware thread next to it, which only sets @cpu.
+ * The work that --helicoprion adds to the wakeup of @p, in one place. The
+ * callbacks that it leaves out are done here, see flow_wake_task(), and @p
+ * may take over the CPU of its waker, which returns true with that CPU in
+ * @cpu, or claim the hardware thread next to it, which only sets @cpu.
  */
 static __always_inline bool flow_mode_wakeup(struct task_struct *p, struct flow_task_ctx *t,
 					     u64 wake_flags, s32 *cpu)
 {
-	if (flow_queued_wakeup && (wake_flags & SCX_WAKE_TTWU))
-		flow_note_waker(p, t);
 	if (flow_helicoprion && (wake_flags & SCX_WAKE_TTWU)) {
 		struct task_struct *waker;
 		struct flow_task_ctx *wt = flow_waker_ctx(&waker);
@@ -489,22 +465,6 @@ s32 BPF_STRUCT_OPS(flow_select_cpu, struct task_struct *p, s32 prev_cpu, u64 wak
 	scx_bpf_dsq_insert(p, SCX_DSQ_LOCAL, FLOW_SLICE_BOOST_MAX_NS, 0);
 	flow_stat_inc(FLOW_STAT_DIRECT);
 	return cpu;
-}
-
-/*
- * Whether the task running here woke up @p. With queued wakeups, the
- * kernel skips ops.select_cpu() for a task that can only run on one CPU,
- * and for one that it wakes up while it is still switching out, so
- * ops.runnable() has to note the waker of such a task. A wakeup activated
- * on a CPU other than that of @p was not queued and runs on the CPU of the
- * waker. One activated on the CPU of @p may come from a waker on that CPU,
- * but also from an IPI, the idle loop or a CPU stopper, where the running
- * task is not the waker. The two cannot be told apart, so such a wakeup
- * is not noted.
- */
-static __always_inline bool flow_waker_is_current(const struct task_struct *p)
-{
-	return !flow_queued_wakeup || bpf_get_smp_processor_id() != scx_bpf_task_cpu(p);
 }
 
 /*
