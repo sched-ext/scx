@@ -3,8 +3,8 @@ use std::fs;
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
+use zbus::Connection;
 use zbus::Result;
-use zbus::blocking::Connection;
 use zbus::proxy;
 
 #[proxy(
@@ -17,7 +17,7 @@ trait PowerProfiles {
     fn active_profile(&self) -> Result<String>;
 }
 
-static POWER_PROFILES_PROXY: OnceLock<PowerProfilesProxyBlocking<'static>> = OnceLock::new();
+static POWER_PROFILES_PROXY: OnceLock<PowerProfilesProxy<'static>> = OnceLock::new();
 static RETRIES: AtomicUsize = AtomicUsize::new(0);
 const MAX_RETRIES: usize = 10;
 
@@ -74,7 +74,7 @@ pub fn fetch_power_profile(no_ppd: bool) -> PowerProfile {
     }
     let proxy = POWER_PROFILES_PROXY.get();
     if let Some(proxy) = proxy {
-        proxy.active_profile().map_or_else(
+        zbus::block_on(proxy.active_profile()).map_or_else(
             |e| {
                 log::debug!("failed to fetch the active power profile from ppd: {e}");
                 read_energy_profile()
@@ -84,11 +84,12 @@ pub fn fetch_power_profile(no_ppd: bool) -> PowerProfile {
     } else {
         let retries = RETRIES.fetch_add(1, Ordering::Relaxed);
         if retries < MAX_RETRIES {
-            let proxy = Connection::system().map(Box::new).map(Box::leak).map(|bus|
-                    // This cannot fail. Proxy::new() does not check the existence of interface
-                    PowerProfilesProxyBlocking::new(bus).unwrap());
+            let proxy = zbus::block_on(async {
+                let bus = Connection::system().await?;
+                PowerProfilesProxy::new(&bus).await
+            });
             match proxy {
-                Ok(proxy) => match proxy.active_profile() {
+                Ok(proxy) => match zbus::block_on(proxy.active_profile()) {
                     Ok(profile) => {
                         let _ = POWER_PROFILES_PROXY.set(proxy);
                         parse_profile(&profile)
