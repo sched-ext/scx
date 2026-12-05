@@ -329,7 +329,8 @@ void shrink_slice_at_tick(struct task_struct *p, struct cpu_ctx *cpuc, u64 now)
 		new_slice_wall = time_delta(ub_wall, duration_wall);
 	}
 
-	scx_bpf_task_set_slice(p, new_slice_wall);
+	/* A tick may shorten a slice, including one resumed after RT preemption. */
+	scx_bpf_task_set_slice(p, min(new_slice_wall, p->scx.slice));
 	reset_cpu_flag(cpuc, LAVD_FLAG_SLICE_BOOST);
 	cpuc->nr_preempt++;
 }
