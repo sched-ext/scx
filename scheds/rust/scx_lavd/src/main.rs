@@ -217,6 +217,14 @@ struct Opts {
     #[clap(long = "no-use-em", action = clap::ArgAction::SetTrue)]
     no_use_em: bool,
 
+    /// Do not keep tasks on their NUMA home node. By default, on a machine
+    /// with more than one NUMA node, a task's home node comes from its memory
+    /// policy, from what the kernel's NUMA balancing measured before the
+    /// scheduler attached or from where it first ran, and the CPU pick
+    /// prefers an idle core on it.
+    #[clap(long = "no-numa-locality", action = clap::ArgAction::SetTrue)]
+    no_numa_locality: bool,
+
     /// Do not boost futex holders.
     #[clap(long = "no-futex-boost", action = clap::ArgAction::SetTrue)]
     no_futex_boost: bool,
@@ -579,10 +587,13 @@ impl<'a> Scheduler<'a> {
         Self::init_cpus(&mut skel, &order);
         Self::init_cpdoms(&mut skel, &order);
 
-        // When there are multiple domains, hook the execve() syscall family
-        // to enable aggressive cross-domain migration when execve() is called.
+        // When there are multiple domains, hook exec to enable aggressive
+        // cross-domain migration when a task execs.
         if order.cpdom_map.len() > 1 {
-            Self::attach_execve_tracepoints(&mut skel)?;
+            compat::cond_tracepoint_enable(
+                "sched:sched_process_exec",
+                &skel.progs.lavd_sched_process_exec,
+            )?;
         }
 
         // Initialize skel according to @opts.
@@ -661,21 +672,6 @@ impl<'a> Scheduler<'a> {
             (
                 "syscalls:sys_exit_futex_wake",
                 &skel.progs.rtp_sys_exit_futex_wake,
-            ),
-        ];
-
-        compat::cond_tracepoints_enable(tracepoints)
-    }
-
-    fn attach_execve_tracepoints(skel: &mut OpenBpfSkel) -> Result<bool> {
-        let tracepoints = vec![
-            (
-                "syscalls:sys_enter_execve",
-                &skel.progs.cond_hook_sys_enter_execve,
-            ),
-            (
-                "syscalls:sys_enter_execveat",
-                &skel.progs.cond_hook_sys_enter_execveat,
             ),
         ];
 
@@ -769,6 +765,26 @@ impl<'a> Scheduler<'a> {
         }
     }
 
+    /// Tasks a node may run before a new process looks at another node: the
+    /// number of LLCs in a node, or an eighth of its CPUs when it has a
+    /// single LLC.
+    fn numa_imb_nr(order: &CpuOrder) -> u32 {
+        use std::collections::{BTreeMap, BTreeSet};
+
+        let mut nodes: BTreeMap<usize, (BTreeSet<usize>, usize)> = BTreeMap::new();
+        for (k, v) in order.cpdom_map.iter() {
+            let node = nodes.entry(k.numa_adx).or_default();
+            node.0.insert(k.llc_adx);
+            node.1 += v.cpu_ids.len();
+        }
+        nodes
+            .values()
+            .map(|(llcs, cpus)| if llcs.len() > 1 { llcs.len() } else { cpus / 8 })
+            .min()
+            .unwrap_or(1)
+            .max(1) as u32
+    }
+
     fn init_globals(
         skel: &mut OpenBpfSkel,
         opts: &Opts,
@@ -803,6 +819,12 @@ impl<'a> Scheduler<'a> {
         rodata.no_use_em = opts.no_use_em as u8;
         rodata.no_fast_lb = opts.no_fast_lb as u8;
         rodata.no_force_steal_limit = opts.no_force_steal_limit as u8;
+        // Locality needs more than one node with CPUs; nr_numa counts only
+        // those.
+        let numa_on = !opts.no_numa_locality && order.nr_numa > 1;
+        rodata.numa_on = numa_on as u8;
+        rodata.numa_imb_nr = Self::numa_imb_nr(order);
+        info!("NUMA locality: {}", if numa_on { "on" } else { "off" });
         rodata.no_ovrflw_extend = opts.no_ovrflw_extend as u8;
 
         rodata.no_wake_sync = opts.no_wake_sync;
