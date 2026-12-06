@@ -432,7 +432,14 @@ int do_core_compaction(void)
 		/*
 		 * Assign an online cpu to active and overflow cpumasks
 		 */
+		bool need_kick = false;
+		bool has_queued = scx_bpf_dsq_nr_queued(SCX_DSQ_LOCAL_ON | cpu) ||
+				  (use_per_cpu_dsq() &&
+				   scx_bpf_dsq_nr_queued(cpu_to_dsq(cpu)));
+
 		if (i < nr_active) {
+			bool was_active = bpf_cpumask_test_cpu(cpu, cast_mask(active));
+
 			bpf_cpumask_set_cpu(cpu, active);
 			ovrflw_test_and_clear(ovrflw, cpu);
 
@@ -446,18 +453,27 @@ int do_core_compaction(void)
 				cpdomc->nr_acpus_temp++;
 			}
 
+			/*
+			 * Kick a newly activated CPU or one with queued work,
+			 * avoiding periodic idle IPIs when nothing is queued.
+			 */
+			if (!was_active || has_queued ||
+			    (use_cpdom_dsq() &&
+			     (scx_bpf_dsq_nr_queued(cpdom_to_dsq(cpuc->cpdom_id)) ||
+			      scx_bpf_dsq_nr_queued(cpdom_to_turb_dsq(cpuc->cpdom_id)))))
+				need_kick = true;
+
 		} else {
 			bpf_cpumask_clear_cpu(cpu, active);
 
-			if (cpuc->nr_pinned_tasks ||
-			    scx_bpf_dsq_nr_queued(SCX_DSQ_LOCAL_ON | cpu) ||
-			    (use_per_cpu_dsq() &&
-			     scx_bpf_dsq_nr_queued(cpu_to_dsq(cpu)))) {
+			if (cpuc->nr_pinned_tasks || has_queued) {
 				/*
 				 * If there is something to run on this CPU,
 				 * add this CPU to the overflow set.
 				 */
 				ovrflw_test_and_set(ovrflw, cpu);
+				if (has_queued)
+					need_kick = true;
 			} else {
 				if (!bpf_cpumask_test_cpu(cpu, cast_mask(ovrflw)))
 					continue;
@@ -486,9 +502,10 @@ int do_core_compaction(void)
 		}
 
 		/*
-		 * When the CPU is in either an active or overflow set, kick it.
+		 * Kick the CPU only when there is work waiting for it.
 		 */
-		scx_bpf_kick_cpu(cpu, SCX_KICK_IDLE);
+		if (need_kick)
+			scx_bpf_kick_cpu(cpu, SCX_KICK_IDLE);
 
 		/*
 		 * Calculate big capacity ratio if a CPU is on.
