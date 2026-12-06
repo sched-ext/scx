@@ -3,7 +3,6 @@
 // This software may be used and distributed according to the terms of the
 // GNU General Public License version 2.
 use crate::APP;
-use crate::STATS_SOCKET_PATH;
 use crate::TRACE_FILE_PREFIX;
 
 use anyhow::Result;
@@ -41,7 +40,7 @@ pub struct TuiArgs {
     #[arg(short, long, default_missing_value = "false")]
     pub exclude_bpf: Option<bool>,
     /// Stats unix socket path.
-    #[arg(short, long, default_missing_value = STATS_SOCKET_PATH.to_string())]
+    #[arg(short, long)]
     pub stats_socket_path: Option<String>,
     /// Trace file prefix for perfetto traces.
     #[arg(short, long, default_missing_value = TRACE_FILE_PREFIX.to_string())]
@@ -142,8 +141,8 @@ pub struct McpArgs {
     pub verbose: u8,
 
     /// Stats unix socket path for scx_stats integration.
-    #[arg(long, default_value = STATS_SOCKET_PATH)]
-    pub stats_socket_path: String,
+    #[arg(long)]
+    pub stats_socket_path: Option<String>,
 
     /// Process ID to monitor (or -1 for all processes).
     #[arg(long, default_value_t = -1)]
