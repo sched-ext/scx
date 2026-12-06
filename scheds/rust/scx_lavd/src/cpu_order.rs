@@ -102,13 +102,22 @@ impl CpuOrder {
     /// When @no_use_em is set, ignore the energy model even if the kernel
     /// provides one, so the CPU preference order is built as on a machine
     /// without an energy model.
+    /// When @cpu_pref_order is non-empty (e.g. "12-15,4-11,0-3"), override
+    /// the topological CPU preference order with the given CPU list.
     pub fn new(
         topology_args: Option<&scx_utils::TopologyArgs>,
         no_use_em: bool,
+        cpu_pref_order: &str,
     ) -> Result<CpuOrder> {
         let ctx = CpuOrderCtx::new(topology_args, no_use_em)?;
-        let cpus_pf = ctx.build_topo_order(false).unwrap();
-        let cpus_ps = ctx.build_topo_order(true).unwrap();
+        let mut cpus_pf = ctx.build_topo_order(false).unwrap();
+        let mut cpus_ps = ctx.build_topo_order(true).unwrap();
+
+        if !cpu_pref_order.trim().is_empty() {
+            cpus_ps = apply_cpu_pref_order(cpu_pref_order, &cpus_ps)?;
+            cpus_pf = apply_cpu_pref_order(cpu_pref_order, &cpus_pf)?;
+        }
+
         let cpdom_map = CpuOrderCtx::build_cpdom(&cpus_pf).unwrap();
         let perf_cpu_order = if ctx.em.is_ok() {
             let em = ctx.em.unwrap();
@@ -133,6 +142,72 @@ impl CpuOrder {
             has_energy_model: ctx.has_energy_model,
         })
     }
+}
+
+/// Parse a CPU preference order string (e.g. "12-15,4-11,0-3") and reorder
+/// @base accordingly. Any online CPUs not mentioned in @spec are appended
+/// in their existing order.
+fn apply_cpu_pref_order(spec: &str, base: &[CpuId]) -> Result<Vec<CpuId>> {
+    let mut requested = Vec::new();
+    let mut seen = HashSet::new();
+
+    for token in spec.split(',') {
+        let token = token.trim();
+        if token.is_empty() {
+            continue;
+        }
+        if let Some((start_s, end_s)) = token.split_once('-') {
+            let start: usize = start_s
+                .trim()
+                .parse()
+                .map_err(|_| anyhow!("Invalid CPU range start in --cpu-pref-order: {token}"))?;
+            let end: usize = end_s
+                .trim()
+                .parse()
+                .map_err(|_| anyhow!("Invalid CPU range end in --cpu-pref-order: {token}"))?;
+            if start <= end {
+                for cpu in start..=end {
+                    if seen.insert(cpu) {
+                        requested.push(cpu);
+                    }
+                }
+            } else {
+                for cpu in (end..=start).rev() {
+                    if seen.insert(cpu) {
+                        requested.push(cpu);
+                    }
+                }
+            }
+        } else {
+            let cpu: usize = token
+                .parse()
+                .map_err(|_| anyhow!("Invalid CPU ID in --cpu-pref-order: {token}"))?;
+            if seen.insert(cpu) {
+                requested.push(cpu);
+            }
+        }
+    }
+
+    let by_id: BTreeMap<usize, &CpuId> = base.iter().map(|c| (c.cpu_adx, c)).collect();
+    let mut ordered = Vec::with_capacity(base.len());
+    let mut added = HashSet::with_capacity(base.len());
+
+    for cpu in requested {
+        if let Some(&cpuid) = by_id.get(&cpu) {
+            ordered.push(cpuid.clone());
+            added.insert(cpu);
+        } else {
+            warn!("Ignoring unknown or offline CPU {cpu} in --cpu-pref-order");
+        }
+    }
+
+    for cpuid in base {
+        if added.insert(cpuid.cpu_adx) {
+            ordered.push(cpuid.clone());
+        }
+    }
+
+    Ok(ordered)
 }
 
 /// CpuOrderCtx is a helper struct used to build a CpuOrder
@@ -1608,5 +1683,26 @@ mod tests {
             pf_ids,
             vec![2, 0, 1, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15]
         );
+    }
+
+    #[test]
+    fn test_apply_cpu_pref_order() {
+        let base = cpu_pref_order(&(0..16).collect::<Vec<_>>());
+        let ordered = apply_cpu_pref_order("12-15,4-11,0-3", &base).unwrap();
+        let ids: Vec<usize> = ordered.iter().map(|c| c.cpu_adx).collect();
+        assert_eq!(
+            ids,
+            vec![12, 13, 14, 15, 4, 5, 6, 7, 8, 9, 10, 11, 0, 1, 2, 3]
+        );
+
+        // Partial list appends remaining CPUs in base order, and handles reverse ranges.
+        let partial = apply_cpu_pref_order("15-12, 12", &base).unwrap();
+        let ids: Vec<usize> = partial.iter().map(|c| c.cpu_adx).collect();
+        assert_eq!(
+            ids,
+            vec![15, 14, 13, 12, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]
+        );
+
+        assert!(apply_cpu_pref_order("foo", &base).is_err());
     }
 }

@@ -575,7 +575,7 @@ impl<'a> Scheduler<'a> {
         }
 
         // Initialize CPU topology with CLI arguments
-        let order = CpuOrder::new(opts.topology.as_ref(), opts.no_use_em).unwrap();
+        let order = CpuOrder::new(opts.topology.as_ref(), opts.no_use_em, &opts.cpu_pref_order)?;
         Self::init_cpus(&mut skel, &order);
         Self::init_cpdoms(&mut skel, &order);
 
