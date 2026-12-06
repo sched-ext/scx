@@ -8,9 +8,11 @@
  * calculates the load factor of each domain and tells the BPF part how to load
  * balance the domains.
  *
- * Every task has an entry in the task_data map which lists which domain the
- * task belongs to. When a task first enters the system (rusty_prep_enable),
- * they are round-robined to a domain.
+ * Every task has an entry in the task_data map which records the domain it
+ * belongs to, if any. When a task first enters the system
+ * (rusty_prep_enable), they are round-robined to a domain. A task whose
+ * affinity has no online domain remains domainless and is scheduled through
+ * the global DSQ until init_task or a set_cpumask change installs a domain.
  *
  * rusty_select_cpu is the primary scheduling logic, invoked when a task
  * becomes runnable. A task's target_dom field is populated by userspace to inform 
@@ -392,6 +394,28 @@ static void dom_dcycle_adj(dom_ptr domc, u32 weight, u64 now, bool runnable)
 			   ravg_read(&bucket->rd, now, load_half_life) >> RAVG_FRAC_BITS);
 		domc->dbg_dcycle_printed_at = now;
 	}
+}
+
+/*
+ * Detach @taskc from its current domain. If the task is runnable, remove its
+ * duty-cycle contribution before dropping domc; quiescent() can no longer
+ * reach the old domain after this.
+ */
+static void task_detach_domain(struct task_ctx *taskc,
+			       struct bpf_cpumask *t_cpumask)
+{
+	u64 now = scx_bpf_now();
+
+	if (taskc->domc && taskc->runnable) {
+		task_load_adj(taskc, now, false);
+		dom_dcycle_adj(taskc->domc, taskc->weight, now, false);
+	}
+
+	if (t_cpumask)
+		bpf_cpumask_clear(t_cpumask);
+
+	taskc->target_dom = NO_DOM_FOUND;
+	taskc->domc = NULL;
 }
 
 static void dom_dcycle_xfer_task(struct task_struct *p, struct task_ctx *taskc,
@@ -802,14 +826,18 @@ static void clamp_task_vtime(struct task_struct *p, struct task_ctx *taskc, u64 
 	}
 }
 
+/*
+ * Install @new_dom_id for @p. Returns true only when the domain was
+ * installed. If @p cannot run in @new_dom_id, including when it is
+ * NO_DOM_FOUND, detach it so its next enqueue uses the global DSQ.
+ */
 static bool task_set_domain(struct task_struct *p __arg_trusted,
 			    u32 new_dom_id, bool init_dsq_vtime)
 {
-	dom_ptr old_domc, new_domc;
+	dom_ptr new_domc;
 	struct bpf_cpumask *d_cpumask, *t_cpumask;
 	struct lb_domain *new_lb_domain;
 	struct task_ctx *taskc;
-	u32 old_dom_id;
 
 	taskc = lookup_task_ctx_mask(p, &t_cpumask);
 	if (!taskc || !t_cpumask) {
@@ -817,14 +845,9 @@ static bool task_set_domain(struct task_struct *p __arg_trusted,
 		return false;
 	}
 
-	old_dom_id = taskc->target_dom;
-	old_domc = lookup_dom_ctx(old_dom_id);
-	if (!old_domc)
-		return false;
-
 	if (new_dom_id == NO_DOM_FOUND) {
-		bpf_cpumask_clear(t_cpumask);
-		return !(p->scx.flags & SCX_TASK_QUEUED);
+		task_detach_domain(taskc, t_cpumask);
+		return false;
 	}
 
 	new_domc = try_lookup_dom_ctx_arena(new_dom_id);
@@ -844,28 +867,27 @@ static bool task_set_domain(struct task_struct *p __arg_trusted,
 		return false;
 	}
 
-
 	/*
 	 * set_cpumask might have happened between userspace requesting LB and
 	 * here and @p might not be able to run in @dom_id anymore. Verify.
 	 */
-	if (bpf_cpumask_intersects(cast_mask(d_cpumask), p->cpus_ptr)) {
-		u64 now = scx_bpf_now();
-
-		if (!init_dsq_vtime)
-			dom_xfer_task(p, new_dom_id, now);
-
-		taskc->target_dom = new_dom_id;
-		taskc->domc = new_domc;
-
-		cast_kern(new_domc);
-		scx_bpf_task_set_dsq_vtime(p, dom_min_vruntime(new_domc));
-		taskc->deadline = p->scx.dsq_vtime +
-				  scale_inverse_fair(taskc->avg_runtime, taskc->weight);
-		bpf_cpumask_and(t_cpumask, cast_mask(d_cpumask), p->cpus_ptr);
+	if (!bpf_cpumask_intersects(cast_mask(d_cpumask), p->cpus_ptr)) {
+		task_detach_domain(taskc, t_cpumask);
+		return false;
 	}
 
-	return taskc->target_dom == new_dom_id;
+	if (!init_dsq_vtime && taskc->domc)
+		dom_xfer_task(p, new_dom_id, scx_bpf_now());
+
+	taskc->target_dom = new_dom_id;
+	taskc->domc = new_domc;
+
+	cast_kern(new_domc);
+	scx_bpf_task_set_dsq_vtime(p, dom_min_vruntime(new_domc));
+	taskc->deadline = p->scx.dsq_vtime +
+			  scale_inverse_fair(taskc->avg_runtime, taskc->weight);
+	bpf_cpumask_and(t_cpumask, cast_mask(d_cpumask), p->cpus_ptr);
+	return true;
 }
 
 
@@ -1171,20 +1193,28 @@ void BPF_STRUCT_OPS(rusty_enqueue, struct task_struct *p __arg_trusted, u64 enq_
 		return;
 
 	domc = task_domain(taskc);
-	if (!domc)
+	if (!domc) {
+		taskc->dispatch_local = false;
+		scx_bpf_dsq_insert(p, SCX_DSQ_GLOBAL, slice_ns, enq_flags);
 		return;
+	}
 
 	/*
 	 * Migrate @p to a new domain if requested by userland by setting target_dom.
 	 */
-	if (domc->id != taskc->target_dom &&
-	    task_set_domain(p, domc->id, false)) {
-		stat_add(RUSTY_STAT_LOAD_BALANCE, 1);
+	if (domc->id != taskc->target_dom) {
+		if (task_set_domain(p, domc->id, false)) {
+			stat_add(RUSTY_STAT_LOAD_BALANCE, 1);
+			taskc->dispatch_local = false;
+			cpu = bpf_cpumask_any_distribute(cast_mask(p_cpumask));
+			if (cpu < nr_cpu_ids)
+				scx_bpf_kick_cpu(cpu, 0);
+			goto dom_queue;
+		}
+
 		taskc->dispatch_local = false;
-		cpu = bpf_cpumask_any_distribute(cast_mask(p_cpumask));
-		if (cpu < nr_cpu_ids)
-			scx_bpf_kick_cpu(cpu, 0);
-		goto dom_queue;
+		scx_bpf_dsq_insert(p, SCX_DSQ_GLOBAL, slice_ns, enq_flags);
+		return;
 	}
 
 	if (taskc->dispatch_local) {
@@ -1444,6 +1474,9 @@ void BPF_STRUCT_OPS(rusty_runnable, struct task_struct *p, u64 enq_flags)
 
 	wakee_ctx->is_kworker = p->flags & PF_WQ_WORKER;
 
+	if (!wakee_ctx->domc)
+		return;
+
 	task_load_adj(wakee_ctx, now, true);
 	dom_dcycle_adj(wakee_ctx->domc, wakee_ctx->weight, now, true);
 
@@ -1488,7 +1521,7 @@ void BPF_STRUCT_OPS(rusty_running, struct task_struct *p)
 
 	domc = task_domain(taskc);
 	if (!domc) {
-		scx_bpf_error("Invalid dom ID");
+		taskc->last_run_at = scx_bpf_now();
 		return;
 	}
 
@@ -1559,16 +1592,16 @@ void BPF_STRUCT_OPS(rusty_quiescent, struct task_struct *p, u64 deq_flags)
 {
 	u64 now = scx_bpf_now(), interval;
 	struct task_ctx *taskc;
+	bool was_runnable;
 	dom_ptr domc;
 
 	if (!(taskc = lookup_task_ctx(p)))
 		return;
 
-	if (!(domc = task_domain(taskc)))
-		return;
-
+	was_runnable = taskc->runnable;
 	task_load_adj(taskc, now, false);
-	dom_dcycle_adj(domc, taskc->weight, now, false);
+	if ((domc = task_domain(taskc)) && was_runnable)
+		dom_dcycle_adj(domc, taskc->weight, now, false);
 
 	if (fifo_sched)
 		return;
@@ -1634,14 +1667,10 @@ static void task_pick_and_set_domain(struct task_ctx *taskc,
 				     const struct cpumask *cpumask,
 				     bool init_dsq_vtime)
 {
-	u32 dom_id = 0;
-
-	if (nr_doms > 1)
-		dom_id = task_pick_domain(taskc, p, cpumask);
+	u32 dom_id = task_pick_domain(taskc, p, cpumask);
 
 	if (!task_set_domain(p, dom_id, init_dsq_vtime))
-		scx_bpf_error("Failed to set dom%d for %s[%p]",
-			      dom_id, p->comm, p);
+		return;
 }
 
 void BPF_STRUCT_OPS(rusty_set_cpumask, struct task_struct *p,
