@@ -287,8 +287,20 @@ bool init_ao_masks(struct pick_ctx *ctx)
 	ctx->affinitized = is_affinitized(ctx->p);
 	if (!ctx->affinitized) {
 		ctx->a_mask = ctx->active;
-		ctx->o_mask = ctx->ovrflw;
-		ctx->a_empty = ctx->o_empty = false;
+		/*
+		 * In powersave mode, keep unpinned tasks strictly within
+		 * active_cpumask so transient overflow CPUs opened by pinned
+		 * kernel threads on inactive compute tiles (e.g., kworker/0)
+		 * do not pull unpinned workloads onto P/E cores.
+		 */
+		if (READ_ONCE(is_powersave_mode)) {
+			ctx->o_mask = NULL;
+			ctx->a_empty = false;
+			ctx->o_empty = true;
+		} else {
+			ctx->o_mask = ctx->ovrflw;
+			ctx->a_empty = ctx->o_empty = false;
+		}
 		return true;
 	}
 
@@ -355,7 +367,10 @@ bool repartition_masks_for_latency(struct pick_ctx *ctx)
 	 * steady_set = eligible_cpus ∩ steady
 	 * turb_set   = eligible_cpus - steady
 	 */
-	bpf_cpumask_or(steady_set, cast_mask(ctx->active), cast_mask(ctx->ovrflw));
+	if (READ_ONCE(is_powersave_mode) && !ctx->affinitized)
+		bpf_cpumask_copy(steady_set, cast_mask(ctx->active));
+	else
+		bpf_cpumask_or(steady_set, cast_mask(ctx->active), cast_mask(ctx->ovrflw));
 
 	if (ctx->affinitized)
 		bpf_cpumask_and(steady_set, ctx->p->cpus_ptr, cast_mask(steady_set));
@@ -594,10 +609,7 @@ bool can_run_on_cpu(struct pick_ctx *ctx, s32 cpu)
 	struct bpf_cpumask *a_mask;
 	struct bpf_cpumask *o_mask;
 
-	if (!ctx->affinitized)
-		return true;
-
-	if (!bpf_cpumask_test_cpu(cpu, ctx->p->cpus_ptr))
+	if (ctx->affinitized && !bpf_cpumask_test_cpu(cpu, ctx->p->cpus_ptr))
 		return false;
 
 	a_mask = ctx->a_mask;
@@ -614,9 +626,6 @@ bool can_run_on_domain(struct pick_ctx *ctx, s64 cpdom)
 {
 	struct cpdom_ctx *cpdc;
 	struct bpf_cpumask *cpd_mask, *a_mask, *o_mask;
-
-	if (!ctx->affinitized)
-		return true;
 
 	cpd_mask = MEMBER_VPTR(cpdom_cpumask, [cpdom]);
 	cpdc = MEMBER_VPTR(cpdom_ctxs, [cpdom]);
@@ -1121,10 +1130,39 @@ s32 pick_idle_cpu(struct pick_ctx *ctx, bool extend_ovrflw, bool *is_idle)
 
 	/*
 	 * If failed to find a sticky domain -- i.e., @p cannot run on previous
-	 * CPU's compute domain, choose an arbitrary CPU from the active and
-	 * overflow set.
+	 * CPU's compute domain (e.g., core compaction moved active cores to
+	 * another LLC/LP island), first try to claim an idle CPU in an active
+	 * domain so @p can direct-dispatch there before falling back to
+	 * pick_random_cpu().
 	 */
 	if (sticky_cpdom < 0) {
+		u64 cpdom_id;
+
+		/*
+		 * First pass: prefer domains with active CPUs. Passing scope=0
+		 * to pick_idle_cpu_at_cpdom() still prefers fully idle SMT
+		 * cores inside each domain before partially idle CPUs.
+		 */
+		bpf_for(cpdom_id, 0, nr_cpdoms) {
+			if (cpdom_id >= LAVD_CPDOM_MAX_NR)
+				break;
+			cpdc = MEMBER_VPTR(cpdom_ctxs, [cpdom_id]);
+			if (!cpdc || !cpdc->nr_active_cpus)
+				continue;
+			cpu = pick_idle_cpu_at_cpdom(ctx, cpdom_id, 0);
+			if (cpu >= 0)
+				goto idle_out;
+		}
+		/* Second pass: fall back to overflow-only domains if allowed. */
+		if (ctx->o_mask) {
+			bpf_for(cpdom_id, 0, nr_cpdoms) {
+				if (cpdom_id >= LAVD_CPDOM_MAX_NR)
+					break;
+				cpu = pick_idle_cpu_at_cpdom(ctx, cpdom_id, 0);
+				if (cpu >= 0)
+					goto idle_out;
+			}
+		}
 		cpu = pick_random_cpu(ctx);
 		goto unlock_out;
 	}

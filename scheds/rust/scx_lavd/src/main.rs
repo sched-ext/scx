@@ -575,7 +575,7 @@ impl<'a> Scheduler<'a> {
         }
 
         // Initialize CPU topology with CLI arguments
-        let order = CpuOrder::new(opts.topology.as_ref(), opts.no_use_em).unwrap();
+        let order = CpuOrder::new(opts.topology.as_ref(), opts.no_use_em, &opts.cpu_pref_order)?;
         Self::init_cpus(&mut skel, &order);
         Self::init_cpdoms(&mut skel, &order);
 
@@ -609,8 +609,34 @@ impl<'a> Scheduler<'a> {
         let task_size = std::mem::size_of::<types::task_ctx>();
         let arenalib = ArenaLib::setup(skel.object_mut(), task_size, 0, *NR_CPU_IDS)?;
 
-        // Attach.
-        let struct_ops = Some(scx_ops_attach!(skel, lavd_ops)?);
+        // Attach on the most energy-efficient allowed CPU so lavd_init()'s
+        // periodic bpf_timer starts on an LP/LITTLE core instead of waking a
+        // big core.
+        let orig_affinity = unsafe {
+            let mut set: libc::cpu_set_t = mem::zeroed();
+            let has_orig =
+                libc::sched_getaffinity(0, mem::size_of::<libc::cpu_set_t>(), &mut set) == 0;
+            if has_orig
+                && let Some(&ps_cpu) = order.cpus_ps.first()
+                && ps_cpu < libc::CPU_SETSIZE as usize
+                && libc::CPU_ISSET(ps_cpu, &set)
+            {
+                let mut pin: libc::cpu_set_t = mem::zeroed();
+                libc::CPU_ZERO(&mut pin);
+                libc::CPU_SET(ps_cpu, &mut pin);
+                let _ = libc::sched_setaffinity(0, mem::size_of::<libc::cpu_set_t>(), &pin);
+                Some(set)
+            } else {
+                None
+            }
+        };
+        let attach_res = scx_ops_attach!(skel, lavd_ops);
+        if let Some(orig) = orig_affinity {
+            unsafe {
+                let _ = libc::sched_setaffinity(0, mem::size_of::<libc::cpu_set_t>(), &orig);
+            }
+        }
+        let struct_ops = Some(attach_res?);
         let stats_server = StatsServer::new(stats::server_data(*NR_CPU_IDS as u64)).launch()?;
 
         Ok(Self {
@@ -712,6 +738,16 @@ impl<'a> Scheduler<'a> {
         for i in nr_pco_states..LAVD_PCO_STATE_MAX as u8 {
             Self::init_pco_tuple(skel, i as usize, last_pco);
         }
+
+        // Populate dedicated topological powersave order used in powersave mode
+        // even when the energy model is active.
+        {
+            let rodata = skel.maps.rodata_data.as_mut().unwrap();
+            for (j, &cpu_adx) in order.cpus_ps.iter().enumerate() {
+                rodata.pco_ps_order[j] = cpu_adx as u16;
+            }
+        }
+        info!("powersave CPU order: {:?}", order.cpus_ps);
     }
 
     fn init_pco_tuple(skel: &mut OpenBpfSkel, i: usize, pco: &PerfCpuOrder) {

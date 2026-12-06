@@ -852,11 +852,17 @@ int update_sys_stat(void)
 
 static int update_timer_cb(void *map, int *key, struct bpf_timer *timer)
 {
+	u64 interval = LAVD_SYS_STAT_INTERVAL_NS;
 	int err;
 
 	update_sys_stat();
 
-	err = bpf_timer_start(timer, LAVD_SYS_STAT_INTERVAL_NS, 0);
+	if (READ_ONCE(is_powersave_mode) &&
+	    sys_stat.nr_queued_task == 0 &&
+	    sys_stat.avg_util_wall < p2s(2))
+		interval = LAVD_SYS_STAT_INTERVAL_IDLE_NS;
+
+	err = bpf_timer_start(timer, interval, 0);
 	if (err)
 		scx_bpf_error("Failed to arm update timer");
 
