@@ -287,8 +287,20 @@ bool init_ao_masks(struct pick_ctx *ctx)
 	ctx->affinitized = is_affinitized(ctx->p);
 	if (!ctx->affinitized) {
 		ctx->a_mask = ctx->active;
-		ctx->o_mask = ctx->ovrflw;
-		ctx->a_empty = ctx->o_empty = false;
+		/*
+		 * In powersave mode, keep unpinned tasks strictly within
+		 * active_cpumask so transient overflow CPUs opened by pinned
+		 * kernel threads on inactive compute tiles (e.g., kworker/0)
+		 * do not pull unpinned workloads onto P/E cores.
+		 */
+		if (READ_ONCE(is_powersave_mode)) {
+			ctx->o_mask = NULL;
+			ctx->a_empty = false;
+			ctx->o_empty = true;
+		} else {
+			ctx->o_mask = ctx->ovrflw;
+			ctx->a_empty = ctx->o_empty = false;
+		}
 		return true;
 	}
 
@@ -355,7 +367,10 @@ bool repartition_masks_for_latency(struct pick_ctx *ctx)
 	 * steady_set = eligible_cpus ∩ steady
 	 * turb_set   = eligible_cpus - steady
 	 */
-	bpf_cpumask_or(steady_set, cast_mask(ctx->active), cast_mask(ctx->ovrflw));
+	if (READ_ONCE(is_powersave_mode) && !ctx->affinitized)
+		bpf_cpumask_copy(steady_set, cast_mask(ctx->active));
+	else
+		bpf_cpumask_or(steady_set, cast_mask(ctx->active), cast_mask(ctx->ovrflw));
 
 	if (ctx->affinitized)
 		bpf_cpumask_and(steady_set, ctx->p->cpus_ptr, cast_mask(steady_set));

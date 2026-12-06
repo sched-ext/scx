@@ -85,6 +85,7 @@ pub struct PerfCpuOrder {
 pub struct CpuOrder {
     pub all_cpus_mask: Cpumask,
     pub cpuids: Vec<CpuId>,
+    pub cpus_ps: Vec<usize>,
     pub perf_cpu_order: BTreeMap<usize, PerfCpuOrder>,
     pub cpdom_map: BTreeMap<ComputeDomainId, ComputeDomain>,
     pub nr_cpus: usize,
@@ -126,10 +127,13 @@ impl CpuOrder {
             EnergyModelOptimizer::get_fake_perf_cpu_order_table(&cpus_pf, &cpus_ps)
         };
 
+        let cpus_ps_ids: Vec<usize> = cpus_ps.iter().map(|c| c.cpu_adx).collect();
+
         let nr_cpdoms = cpdom_map.len();
         Ok(CpuOrder {
             all_cpus_mask: ctx.topo.span,
             cpuids: cpus_pf,
+            cpus_ps: cpus_ps_ids,
             perf_cpu_order,
             cpdom_map,
             nr_cpus: ctx.topo.all_cpus.len(),
