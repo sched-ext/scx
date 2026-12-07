@@ -24,7 +24,7 @@ regex = "1"
 scx_stats = { path = "../scx_stats", version = "1.1.5" }
 serde = { version = "1", features = ["derive"] }
 sscanf = "0.5"
-zbus = { version = "5", optional = true }
+zbus = { version = "6", optional = true }
 num = "0.4"
 tempfile = "3"
 tracing = "0.1"
