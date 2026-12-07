@@ -19,7 +19,6 @@ use std::io::IsTerminal;
 use std::mem::MaybeUninit;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
-use std::sync::atomic::AtomicU64;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 
@@ -425,6 +424,7 @@ struct HandoffTimings {
     handoff_max_ns: u64,
     slice_floor_ns: u64,
     deep_idle_ns: u64,
+    seat_burst_ns: u64,
 }
 
 const HANDOFF_DEFAULT_NS: u64 = 1_464;
@@ -433,6 +433,8 @@ const HANDOFF_MAX_NS: u64 = 12_000;
 const SLICE_FLOOR_MIN_NS: u64 = 512;
 const SLICE_FLOOR_MAX_NS: u64 = 4_096;
 const DEEP_IDLE_MIN_NS: u64 = 4_000;
+const SEAT_BURST_FLOOR_NS: u64 = bpf_intf::consts_SEAT_BURST_MIN_NS as u64;
+const SEAT_BURST_CEIL_NS: u64 = 256_000;
 
 /// Derive decoupled BPF timing constants from same-CPU and cross-CPU wake probes.
 /// Waiting behind a waker beats migrating iff remaining runtime < (cross - same).
@@ -461,11 +463,15 @@ fn derive_handoff_timings(
         .clamp(SLICE_FLOOR_MIN_NS, SLICE_FLOOR_MAX_NS);
     let slice_floor_ns = (raw_floor + tag_align - 1) & !(tag_align - 1);
     let deep_idle_ns = handoff_max_ns.saturating_mul(2).max(DEEP_IDLE_MIN_NS);
+    let seat_burst_ns = handoff_max_ns
+        .saturating_mul(44)
+        .clamp(SEAT_BURST_FLOOR_NS, SEAT_BURST_CEIL_NS);
 
     HandoffTimings {
         handoff_max_ns,
         slice_floor_ns,
         deep_idle_ns,
+        seat_burst_ns,
     }
 }
 
@@ -522,6 +528,8 @@ fn tune_handoff_and_tick(
     rodata.cake_handoff_max_ns = timings.handoff_max_ns;
     rodata.cake_slice_floor_ns = timings.slice_floor_ns;
     rodata.cake_deep_idle_ns = timings.deep_idle_ns;
+    rodata.cake_seat_burst_ns = timings.seat_burst_ns;
+    rodata.cake_seat_burst_inv = u64::MAX / timings.seat_burst_ns;
     if let Some(ns) = handoff_override {
         warn!("   sweep   handoff_max {ns} ns (policy override)");
     }
@@ -542,8 +550,11 @@ fn tune_handoff_and_tick(
             if verbose {
                 let same_med = same.map_or(0, |s| s.median);
                 info!(
-                    "Handoff      same {same_med} ns / cross {med} ns (p99 {p99} ns); handoff {} ns, floor {} ns, deep-idle {} ns",
-                    timings.handoff_max_ns, timings.slice_floor_ns, timings.deep_idle_ns
+                    "Handoff      same {same_med} ns / cross {med} ns (p99 {p99} ns); handoff {} ns, floor {} ns, deep-idle {} ns, seat {} ns",
+                    timings.handoff_max_ns,
+                    timings.slice_floor_ns,
+                    timings.deep_idle_ns,
+                    timings.seat_burst_ns
                 );
             }
         }
@@ -573,7 +584,7 @@ fn attach_hooks(skel: &BpfSkel<'_>, idle_exit_max_ns: u64) -> Vec<libbpf_rs::Lin
     ] {
         match attach_irq_pair(|| Ok(leave.attach()?), || Ok(enter.attach()?)) {
             Ok(links) => irq_links.extend(links),
-            Err(e) => warn!("   irq     {name} {e:#}; this source uses chronic steering only"),
+            Err(e) => warn!("   irq     {name} {e:#}; IRQ steering disabled for this source"),
         }
     }
 
@@ -632,8 +643,6 @@ struct Scheduler<'a> {
     /// Print runtime diagnostics. Off by default: a release run is not a
     /// measurement session, and a scheduler logging into a game is noise.
     verbose: bool,
-    /// Live IRQ-sink tracking state.
-    sinks: SinkMonitor,
     signal_report: Option<std::fs::File>,
     signals_enabled: bool,
 }
@@ -757,7 +766,6 @@ impl<'a> Scheduler<'a> {
             _irq_links: irq_links,
             probe_on,
             verbose: opts.verbose,
-            sinks: SinkMonitor::new(*NR_CPU_IDS),
             signal_report,
             signals_enabled: signals.enabled,
         }))
@@ -775,10 +783,6 @@ impl<'a> Scheduler<'a> {
 
             if self.verbose && (polls == 2 || polls == 6) {
                 self.log_stuck_irq_depth(polls);
-            }
-
-            if let Some(set) = self.sinks.tick(*NR_CPU_IDS) {
-                self.publish_sinks(&set);
             }
         }
 
@@ -826,66 +830,6 @@ impl<'a> Scheduler<'a> {
             );
         }
     }
-
-    /// Publish the existing IRQ measurements as aligned CPU-mask words.
-    /// Wide hosts may observe different publication epochs across words;
-    /// these are placement preferences, never CPU admission or reservations.
-    fn publish_sinks(&mut self, set: &[bool]) {
-        const N: usize = bpf_intf::consts_QMASK_WORDS as usize;
-        let words = sink_words::<N>(set);
-        // The whole-core expansion, computed once per publication instead of on
-        // every claim walk in BPF: a sink's SMT sibling shares its core.
-        let siblings: Vec<i32> = self
-            .skel
-            .maps
-            .rodata_data
-            .as_ref()
-            .map(|ro| ro.cpu_sibling.to_vec())
-            .unwrap_or_default();
-        let mut cores = words;
-        for (cpu, hot) in set.iter().take(N * 64).enumerate() {
-            if let (true, Some(&sib)) = (*hot, siblings.get(cpu))
-                && sib >= 0
-                && (sib as usize) < N * 64
-            {
-                cores[sib as usize / 64] |= 1u64 << (sib as usize % 64);
-            }
-        }
-        let Some(bss) = self.skel.maps.bss_data.as_mut() else {
-            return;
-        };
-        for (published, word) in bss.cpu_irq_hot_words.iter_mut().zip(words) {
-            // SAFETY: the skeleton maps writable, u64-aligned BSS that BPF
-            // reads concurrently; the atomic view lives no longer than the
-            // &mut it is built from. No cross-word atomicity assumed.
-            unsafe { AtomicU64::from_ptr(published) }.store(word, Ordering::Relaxed);
-        }
-        for (published, word) in bss.cpu_irq_hot_cores.iter_mut().zip(cores) {
-            // SAFETY: as above.
-            unsafe { AtomicU64::from_ptr(published) }.store(word, Ordering::Relaxed);
-        }
-
-        // Verbose only: the flip rate is a covariate of a frame capture, and a
-        // release run is not a measurement session.
-        if self.verbose {
-            let named: Vec<usize> = set
-                .iter()
-                .enumerate()
-                .filter_map(|(cpu, hot)| hot.then_some(cpu))
-                .collect();
-            info!("   irq     sinks {named:?} steered around");
-        }
-    }
-}
-
-fn sink_words<const N: usize>(set: &[bool]) -> [u64; N] {
-    let mut words = [0; N];
-    for (cpu, hot) in set.iter().take(N * 64).enumerate() {
-        if *hot {
-            words[cpu / 64] |= 1u64 << (cpu % 64);
-        }
-    }
-    words
 }
 
 /// One host's wake+block+switch hop, as a distribution rather than a mean.
@@ -897,37 +841,6 @@ struct HandoffProbe {
     p99: u64,
 }
 
-/// Per-CPU time spent in interrupt handlers, in kernel ticks, from
-/// `/proc/stat` (irq + softirq columns, CONFIG_IRQ_TIME_ACCOUNTING). Handler
-/// TIME is the harm itself: a wake suffers when it lands on a running handler,
-/// so line counts mis-price it; softirq is included because NAPI shadows wakes.
-fn read_irq_ticks(nr_cpus: usize) -> Option<Vec<Option<u64>>> {
-    let text = std::fs::read_to_string("/proc/stat").ok()?;
-    let mut ticks = vec![None; nr_cpus];
-    let mut seen = false;
-    for line in text.lines() {
-        let mut fields = line.split_whitespace();
-        let Some(cpu) = fields
-            .next()
-            .and_then(|l| l.strip_prefix("cpu"))
-            .and_then(|n| n.parse::<usize>().ok())
-        else {
-            continue;
-        };
-        if cpu >= nr_cpus {
-            continue;
-        }
-        // cpuN user nice system idle iowait irq softirq ...
-        let vals: Vec<u64> = fields.filter_map(|v| v.parse().ok()).collect();
-        if vals.len() < 7 {
-            continue;
-        }
-        ticks[cpu] = Some(vals[5] + vals[6]);
-        seen = true;
-    }
-    seen.then_some(ticks)
-}
-
 /// The highest CPU id in a sysfs cpulist ("0-15", "0-3,8-11", "0").
 fn last_cpu_id(list: &str) -> Option<usize> {
     list.trim()
@@ -937,197 +850,6 @@ fn last_cpu_id(list: &str) -> Option<usize> {
         .next()?
         .parse()
         .ok()
-}
-
-/// The CPUs `/proc/stat` reported in both reads, and their handler-time
-/// deltas in that order. Only those are ranked: a possible-but-offline id has
-/// no handler time and would push the whole online set above the widest gap.
-fn sink_deltas(current: &[Option<u64>], before: &[Option<u64>]) -> (Vec<usize>, Vec<u64>) {
-    current
-        .iter()
-        .zip(before)
-        .enumerate()
-        .filter_map(|(cpu, (c, b))| Some((cpu, (*c)?.checked_sub((*b)?)?)))
-        .unzip()
-}
-
-/// Split the host's handler-time distribution at its widest gap: sinks are the
-/// CPUs above the cut. No unit-carrying threshold, so it adapts to any host. A
-/// zero delta enters at half a tick so every ratio stays finite. A flat set has
-/// no sinks; a cut condemning half the machine is load, not affinity (None).
-fn sinks_by_widest_gap(deltas: &[u64]) -> Option<Vec<bool>> {
-    let mut ranked: Vec<(f64, usize)> = deltas
-        .iter()
-        .enumerate()
-        .map(|(cpu, &d)| ((d as f64).max(0.5), cpu))
-        .collect();
-    ranked.sort_by(|a, b| b.0.total_cmp(&a.0));
-
-    let mut cut = 0;
-    let mut widest = 1.0f64;
-    for i in 1..ranked.len() {
-        let ratio = ranked[i - 1].0 / ranked[i].0;
-        if ratio > widest {
-            widest = ratio;
-            cut = i;
-        }
-    }
-    if cut == 0 {
-        return Some(vec![false; deltas.len()]);
-    }
-    if cut * 2 >= deltas.len() {
-        return None;
-    }
-
-    let mut hot = vec![false; deltas.len()];
-    for &(_, cpu) in &ranked[..cut] {
-        hot[cpu] = true;
-    }
-    Some(hot)
-}
-
-/// Live IRQ-sink tracking riding the 1 s run loop. Each window the handler-time
-/// deltas are split at their widest gap; a CPU above the cut for FLAG_POLLS
-/// windows is published, released after UNFLAG_POLLS below it (a loading screen
-/// must not flap the mask). An unchanged set doubles the interval up to
-/// INTERVAL_MAX; a disagreeing window resets to tick rate. All four are counts.
-/// Nothing is sampled at attach (that measures launch), so the scheduler starts
-/// sink-free.
-struct SinkMonitor {
-    /// Last accepted read; deltas span the full gap between accepted reads,
-    /// so a slower cadence measures a longer, smoother window.
-    prev: Option<Vec<Option<u64>>>,
-    /// The set currently pushed to the scheduler.
-    published: Vec<bool>,
-    /// Consecutive windows each CPU has ranked above the cut.
-    hot_streak: Vec<u32>,
-    /// Consecutive windows each published sink has ranked below the cut.
-    quiet: Vec<u32>,
-    /// Windows since the published set last changed.
-    stable: u32,
-    /// Current sampling interval in run-loop ticks.
-    interval: u32,
-    ticks: u32,
-}
-
-impl SinkMonitor {
-    /// Unchanged windows that earn an interval doubling.
-    const STABLE_POLLS: u32 = 8;
-    /// Sampling never slows past this many ticks: one window of lag before a
-    /// moved sink is seen, then FLAG_POLLS or UNFLAG_POLLS at tick rate.
-    const INTERVAL_MAX: u32 = 4;
-    /// Above-cut windows before a CPU is published.
-    const FLAG_POLLS: u32 = 2;
-    /// Below-cut windows before a published sink is removed.
-    const UNFLAG_POLLS: u32 = 3;
-
-    fn new(nr_cpus: usize) -> Self {
-        Self {
-            prev: None,
-            published: vec![false; nr_cpus],
-            hot_streak: vec![0; nr_cpus],
-            quiet: vec![0; nr_cpus],
-            stable: 0,
-            interval: 1,
-            ticks: 0,
-        }
-    }
-
-    /// One run-loop tick; Some(set) when the published set changed.
-    fn tick(&mut self, nr_cpus: usize) -> Option<Vec<bool>> {
-        self.ticks = self.ticks.wrapping_add(1);
-        if !self.ticks.is_multiple_of(self.interval) {
-            return None;
-        }
-        self.observe(read_irq_ticks(nr_cpus))
-    }
-
-    /// Unknown windows are not consecutive evidence for either direction.
-    /// Keep the last published preference, but restart confidence promptly.
-    fn uncertain(&mut self) {
-        self.hot_streak.fill(0);
-        self.quiet.fill(0);
-        self.stable = 0;
-        self.interval = 1;
-    }
-
-    fn observe(&mut self, sample: Option<Vec<Option<u64>>>) -> Option<Vec<bool>> {
-        let Some(sample) = sample else {
-            self.prev = None;
-            self.uncertain();
-            return None;
-        };
-        let before = self.prev.replace(sample)?;
-        let current = self.prev.as_ref()?;
-        let (present, deltas) = sink_deltas(current, &before);
-        if present.is_empty() {
-            self.uncertain();
-            return None;
-        }
-        let Some(ranked) = sinks_by_widest_gap(&deltas) else {
-            self.uncertain();
-            return None;
-        };
-        let mut hot = vec![false; self.published.len()];
-        for (&cpu, &is_hot) in present.iter().zip(&ranked) {
-            if cpu < hot.len() {
-                hot[cpu] = is_hot;
-            }
-        }
-
-        let mut changed = false;
-        let mut disagree = false;
-        for (cpu, &is_hot) in hot.iter().enumerate() {
-            if present.binary_search(&cpu).is_err() {
-                self.hot_streak[cpu] = 0;
-                self.quiet[cpu] = 0;
-                continue;
-            }
-            disagree |= is_hot != self.published[cpu];
-            if is_hot {
-                self.quiet[cpu] = 0;
-                self.hot_streak[cpu] = (self.hot_streak[cpu] + 1).min(Self::FLAG_POLLS);
-                // The cut wanders under load, so flagged CPUs accrete across polls; bound
-                // the UNION here so the published set stays a strict minority.
-                if !self.published[cpu]
-                    && self.hot_streak[cpu] >= Self::FLAG_POLLS
-                    && (self.published.iter().filter(|h| **h).count() + 1) * 2 < present.len()
-                {
-                    self.published[cpu] = true;
-                    changed = true;
-                }
-            } else {
-                self.hot_streak[cpu] = 0;
-                if self.published[cpu] {
-                    self.quiet[cpu] += 1;
-                    if self.quiet[cpu] >= Self::UNFLAG_POLLS {
-                        self.published[cpu] = false;
-                        self.quiet[cpu] = 0;
-                        changed = true;
-                    }
-                }
-            }
-        }
-
-        if changed {
-            self.stable = 0;
-            self.interval = 1;
-            return Some(self.published.clone());
-        }
-        if disagree {
-            // A rank the published set does not show yet: confirm or
-            // dismiss it at tick rate instead of after the slowed window.
-            self.stable = 0;
-            self.interval = 1;
-            return None;
-        }
-        self.stable += 1;
-        if self.stable >= Self::STABLE_POLLS {
-            self.stable = 0;
-            self.interval = (self.interval * 2).min(Self::INTERVAL_MAX);
-        }
-        None
-    }
 }
 
 /// The tick period from the coarse clock's resolution, which the kernel sets
@@ -1911,6 +1633,7 @@ impl HostShape {
             }
         }
         ro.cake_claim_tries = (die_max / 4).max(bpf_intf::consts_CLAIM_TRIES_MIN);
+        ro.cake_probe_depth = (die_max / 5).clamp(2, 6);
     }
 
     /// Steal order per CPU: same die, then dies with the same cache size, then the rest.
@@ -2297,10 +2020,7 @@ mod tests {
         assert!(skel.progs.cake_cpu_release.autoload());
     }
 
-    use super::{
-        LlcLayout, SinkMonitor, attach_irq_pair, last_cpu_id, sink_deltas, sink_words,
-        sinks_by_widest_gap,
-    };
+    use super::{LlcLayout, attach_irq_pair, last_cpu_id};
 
     // Synthetic CPU layouts, as each core's thread ids.
     fn pairs_at(cores: usize, stride: usize) -> Vec<Vec<usize>> {
@@ -2734,94 +2454,6 @@ mod tests {
         Ok(())
     }
 
-    #[test]
-    fn irq_publication_preserves_sparse_wide_cpu_ids_and_clears_old_bits() {
-        let mut set = vec![false; 257];
-        for cpu in [0, 63, 64, 127, 128, 255, 256] {
-            set[cpu] = true;
-        }
-        assert_eq!(
-            sink_words::<4>(&set),
-            [1 | (1 << 63), 1 | (1 << 63), 1, 1 << 63]
-        );
-        assert_eq!(sink_words::<4>(&[false; 1]), [0; 4]);
-        assert_eq!(sink_words::<4>(&[]), [0; 4]);
-    }
-
-    #[test]
-    fn unknown_irq_windows_break_streaks_without_inventing_quiet() {
-        let mut monitor = SinkMonitor::new(8);
-        monitor.published[0] = true;
-        monitor.hot_streak[1] = 1;
-        monitor.quiet[0] = 2;
-        monitor.stable = 7;
-        monitor.interval = SinkMonitor::INTERVAL_MAX;
-        assert_eq!(monitor.observe(None), None);
-        assert!(monitor.published[0]);
-        assert_eq!(monitor.hot_streak, vec![0; 8]);
-        assert_eq!(monitor.quiet, vec![0; 8]);
-        assert_eq!((monitor.stable, monitor.interval), (0, 1));
-        assert_eq!(monitor.observe(Some(vec![Some(0); 8])), None);
-        // Half-machine split is untrusted, not a second confirming sample.
-        monitor.hot_streak[1] = 1;
-        assert_eq!(
-            monitor.observe(Some(vec![
-                Some(100),
-                Some(100),
-                Some(100),
-                Some(100),
-                Some(0),
-                Some(0),
-                Some(0),
-                Some(0)
-            ])),
-            None
-        );
-        assert_eq!(monitor.hot_streak, vec![0; 8]);
-        assert!(monitor.published[0]);
-    }
-
-    #[test]
-    fn irq_counter_reset_and_missing_cpu_are_unknown_not_zero_load() {
-        assert_eq!(
-            sink_deltas(&[Some(2), Some(5)], &[Some(10), Some(3)]),
-            (vec![1], vec![2])
-        );
-        let mut monitor = SinkMonitor::new(8);
-        monitor.observe(Some(vec![Some(100); 8]));
-        monitor.published[0] = true;
-        monitor.quiet[0] = 2;
-        let mut next = vec![Some(101); 8];
-        next[0] = None;
-        monitor.observe(Some(next));
-        assert!(monitor.published[0]);
-        assert_eq!(monitor.quiet[0], 0);
-    }
-
-    #[test]
-    fn irq_rank_disagreement_resets_the_slowed_interval_before_publication() {
-        let mut monitor = SinkMonitor::new(8);
-        monitor.observe(Some(vec![Some(0); 8]));
-        monitor.published[0] = true;
-        monitor.stable = SinkMonitor::STABLE_POLLS - 1;
-        monitor.interval = SinkMonitor::INTERVAL_MAX;
-        // CPU 1 now carries the load: one window is not yet a publication
-        // (FLAG_POLLS), but the confirmation must come at tick rate.
-        let mut next = vec![Some(1); 8];
-        next[1] = Some(1000);
-        assert_eq!(monitor.observe(Some(next)), None);
-        assert_eq!((monitor.stable, monitor.interval), (0, 1));
-        assert!(monitor.published[0]);
-        assert!(!monitor.published[1]);
-        // An agreeing window keeps the slow-down bookkeeping.
-        monitor.published = vec![false; 8];
-        monitor.published[1] = true;
-        monitor.hot_streak.fill(0);
-        let mut next = vec![Some(2); 8];
-        next[1] = Some(2000);
-        assert_eq!(monitor.observe(Some(next)), None);
-        assert_eq!((monitor.stable, monitor.interval), (1, 1));
-    }
     use std::{cell::RefCell, rc::Rc};
 
     #[test]
@@ -2880,19 +2512,6 @@ mod tests {
     }
 
     #[test]
-    fn offline_possible_ids_are_not_ranked() {
-        // Eight online CPUs at equal handler time and 56 possible-but-
-        // offline ids: ranked as zeros they would make every online CPU a
-        // sink. Absent ids leave the ranking instead.
-        let before: Vec<Option<u64>> = (0..64).map(|c| (c < 8).then_some(100)).collect();
-        let current: Vec<Option<u64>> = (0..64).map(|c| (c < 8).then_some(103)).collect();
-        let (present, deltas) = sink_deltas(&current, &before);
-        assert_eq!(present, (0..8).collect::<Vec<_>>());
-        assert_eq!(deltas, vec![3; 8]);
-        assert_eq!(sinks_by_widest_gap(&deltas).unwrap(), vec![false; 8]);
-    }
-
-    #[test]
     fn llc_layout_counts_domains_above_cpu_63() {
         // 128 CPUs in 16 LLCs of 8: every LLC is a pool, and a CPU above
         // 63 lands in its own LLC's pool, not pool 0.
@@ -2933,43 +2552,6 @@ mod tests {
         assert_eq!(l.word[&3], 0b101);
     }
 
-    fn flagged(hot: &[bool]) -> Vec<usize> {
-        hot.iter()
-            .enumerate()
-            .filter_map(|(cpu, h)| h.then_some(cpu))
-            .collect()
-    }
-
-    #[test]
-    fn bimodal_host_cuts_above_the_gap() {
-        // The development host under load: nvidia on 13, network on 5,
-        // everything else at or under one tick.
-        let deltas = [0, 1, 0, 0, 0, 20, 0, 1, 0, 0, 0, 0, 0, 32, 0, 0];
-        let hot = sinks_by_widest_gap(&deltas).unwrap();
-        assert_eq!(flagged(&hot), vec![5, 13]);
-    }
-
-    #[test]
-    fn flat_distribution_has_no_sinks() {
-        assert_eq!(sinks_by_widest_gap(&[3; 16]).unwrap(), vec![false; 16]);
-        assert_eq!(sinks_by_widest_gap(&[0; 16]).unwrap(), vec![false; 16]);
-    }
-
-    #[test]
-    fn half_machine_cut_is_untrusted() {
-        // Eight equally-loud CPUs is host-wide load, not pinned affinity.
-        let deltas = [50, 50, 50, 50, 50, 50, 50, 50, 0, 0, 0, 0, 0, 0, 0, 0];
-        assert!(sinks_by_widest_gap(&deltas).is_none());
-    }
-
-    #[test]
-    fn lone_loud_cpu_separates_from_quiet_machine() {
-        let mut deltas = [0u64; 16];
-        deltas[13] = 4;
-        let hot = sinks_by_widest_gap(&deltas).unwrap();
-        assert_eq!(flagged(&hot), vec![13]);
-    }
-
     /// The banner must not say native below the release where compat calls the kfunc.
     #[test]
     fn release_version_reads_major_and_minor() {
@@ -2995,6 +2577,7 @@ mod tests {
         assert_eq!(fast.handoff_max_ns, 1_700);
         assert_eq!(fast.slice_floor_ns, 1_504); // 1500 aligned up to 32
         assert_eq!(fast.deep_idle_ns, 4_000);
+        assert_eq!(fast.seat_burst_ns, 74_800);
 
         let slow = super::derive_handoff_timings(
             Some(super::HandoffProbe {
@@ -3010,6 +2593,7 @@ mod tests {
         assert_eq!(slow.handoff_max_ns, 5_500);
         assert_eq!(slow.slice_floor_ns, 2_816);
         assert_eq!(slow.deep_idle_ns, 11_000);
+        assert_eq!(slow.seat_burst_ns, 242_000);
 
         // Inverted/noisy probe falls back to half cross-CPU hop, clamped.
         let inverted = super::derive_handoff_timings(
@@ -3030,12 +2614,14 @@ mod tests {
         assert_eq!(overridden.handoff_max_ns, 2_500);
         assert_eq!(overridden.slice_floor_ns % 32, 0);
         assert_eq!(overridden.deep_idle_ns, 5_000);
+        assert_eq!(overridden.seat_burst_ns, 110_000);
 
         // Total probe failure falls back safely to defaults.
         let fallback = super::derive_handoff_timings(None, None, None);
         assert_eq!(fallback.handoff_max_ns, super::HANDOFF_DEFAULT_NS);
         assert_eq!(fallback.slice_floor_ns, 1_472);
         assert_eq!(fallback.deep_idle_ns, 4_000);
+        assert_eq!(fallback.seat_burst_ns, super::HANDOFF_DEFAULT_NS * 44);
     }
 
     #[test]

@@ -98,7 +98,7 @@ experimental-patches.
 | Wake pool | one shared DSQ per LLC for wakes that no CPU took at once |
 | Virtual runtime | CPU time scaled by nice weight; queues are ordered by it, oldest first |
 | Slice | how long a task may run before the scheduler looks again |
-| Seat | a CPU that a pipeline-stage task, one with a mean burst of 64 us or more, returns to; a preference, not a reservation |
+| Seat | a CPU that a pipeline-stage task, one whose mean burst meets the calibrated seat-burst threshold (64 to 256 us), returns to; a preference, not a reservation |
 
 ### The path of a task
 
@@ -133,8 +133,8 @@ first on hybrid CPUs, the platform core ranking and IRQ load. IRQ load
 counts the measured share, a handler running now and the next tick.
 
 The slice comes from the task's own run time, age and voluntary switches.
-The floor is 1464 ns and the cap is 1.5 ms. Kernel threads placed
-directly get a flat 3 ms.
+The floor is calibrated at startup (512 to 4096 ns) and the cap is 1.5 ms.
+Kernel threads placed directly get a flat 3 ms.
 
 ### Where it is in the source
 
@@ -143,7 +143,7 @@ Each step is a sched_ext callback in
 
 | Callback | The kernel calls it when | Cake |
 |---|---|---|
-| `cake_select_cpu` | a task that may run on more than one CPU wakes | handoff, seat, warm home or idle claim |
+| `cake_select_cpu` | a task that may run on more than one CPU wakes | fixed home, serial handoff, seat retake, warm home or idle claim |
 | `cake_enqueue` | a task becomes runnable and was not placed | picks the route in step 2 |
 | `cake_dispatch` | a CPU's local DSQ is empty | moves work as in step 4 |
 | `cake_yield` | a task calls `sched_yield` | keeps or zeroes the slice |
@@ -218,14 +218,14 @@ Inspect and diagnose:
 | `-V`, `--version` | print the version and binary SHA-256, then exit |
 | `--print-topology` | print the CPU layout and core preferences, then exit |
 | `--inspect-bpf NEW_DIR` | load the BPF, save its instructions, exit without attaching |
-| `-v`, `--verbose` | libbpf output, startup detail, IRQ-sink changes, kernel event counts at exit |
+| `-v`, `--verbose` | libbpf output, startup detail and calibration, kernel event counts at exit |
 
 Testing:
 
 | Flag | Default | Does |
 |---|---|---|
 | `--toggle NAME=0\|1` | | set a toggle; repeatable, the last one wins |
-| `--handoff-ns NS` | `1464` | test a handoff floor from 32 to 750000 ns. This also sets the serial handoff, sub-handoff and deep-idle cutoffs. |
+| `--handoff-ns NS` | auto (`1464` fallback) | override the probed handoff floor (32 to 750000 ns), scaling serial handoff, sub-handoff, deep-idle and seat-burst cutoffs. |
 | `--native-bitops` | auto | require native CTZ/POPCNT; fail without them |
 | `--portable-bitops` | off | force portable CTZ/POPCNT |
 | `--kernel-signals off\|observe\|on` | `off` | patch 4: `observe` counts the signals, `on` also uses them for placement |
@@ -251,7 +251,7 @@ the launch arguments, and the scheduler and kernel logs.
 
 | File | Purpose |
 |---|---|
-| [src/main.rs](./src/main.rs) | loader: flags, host shape to rodata, attach, IRQ-sink monitor |
+| [src/main.rs](./src/main.rs) | loader: flags, startup calibration, host shape to rodata, attach |
 | [src/exit_report.rs](./src/exit_report.rs) | reports after detach: probe census, pool counters, kernel events, signal CSV |
 | [src/core_performance.rs](./src/core_performance.rs) | platform core ranking, read once at start |
 | [src/build_identity.rs](./src/build_identity.rs) | SHA-256 of the running binary, for the start banner and `--version` |
