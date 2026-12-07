@@ -478,6 +478,7 @@ enum {
 	CAKE_HINT_TS_GRAIN	= 4,	/* 16 ns grain; 48 bits wraps every ~52 days */
 	CAKE_HINT_TS_MASK	= (1ULL << 48) - 1,
 	CAKE_NEIGHBOUR_PROBE_DEPTH = 3,
+	CAKE_NEIGHBOUR_PROBE_MAX   = 6,
 };
 
 /* Migration break-even horizon: waiting behind a yielding waker beats migrating under this. */
@@ -486,6 +487,11 @@ const volatile u64 cake_handoff_max_ns		= 1464;
 const volatile u64 cake_slice_floor_ns		= 1472;
 /* Deep C-state exit threshold: only states slower than this count as deep-idle. */
 const volatile u64 cake_deep_idle_ns		= 4000;
+/* Stage/seat burst threshold and its overflow bound, calibrated by the loader. */
+const volatile u64 cake_seat_burst_ns		= SEAT_BURST_MIN_NS;
+const volatile u64 cake_seat_burst_inv		= ~0ULL / SEAT_BURST_MIN_NS;
+/* Neighbours probed for mid-slice compute preemption, scaled with die width. */
+const volatile u32 cake_probe_depth		= CAKE_NEIGHBOUR_PROBE_DEPTH;
 
 /* Mean burst: runtime per voluntary switch, exact to the nanosecond. */
 static __always_inline u64 cake_burst_ns(const struct task_struct *p)
@@ -506,8 +512,8 @@ static __always_inline bool cake_stage(const struct task_struct *p)
 {
 	u64 n = p->nvcsw | 1;
 
-	return n <= (~0ULL / SEAT_BURST_MIN_NS) &&
-	       p->se.sum_exec_runtime >= SEAT_BURST_MIN_NS * n;
+	return n <= cake_seat_burst_inv &&
+	       p->se.sum_exec_runtime >= cake_seat_burst_ns * n;
 }
 
 /* High word of the 128-bit @x * @y, from 32-bit limbs. */
@@ -654,10 +660,11 @@ static __always_inline bool cake_multi_llc(void)
 /* Foreign rescue skips pools with a clear mark: set after the insert (cake_wake_mark_retire). */
 static __always_inline void cake_wake_mark_set(u32 llc)
 {
-	if (!cake_multi_llc())
+	u32 l = llc & (MAX_LLCS - 1);
+
+	if (!cake_multi_llc() || READ_ONCE(cake.pool[l].mark))
 		return;
-	if (!__atomic_exchange_n(&cake.pool[llc & (MAX_LLCS - 1)].mark,
-				 1, __ATOMIC_SEQ_CST))
+	if (!__atomic_exchange_n(&cake.pool[l].mark, 1, __ATOMIC_SEQ_CST))
 		cake_stat_inc(CAKE_SITE_WAKE_MARK_ST);
 }
 
@@ -741,22 +748,160 @@ const volatile u32 cake_smt_shift = CPU_WORD_BITS;
 const volatile u64 cake_smt_left;
 const volatile u64 cake_smt_right;
 
-/* Loader-maintained and live: sink-ness follows device load. The first word is the hot read. */
+/* Event-driven chronic IRQ sink masks; updated on IRQ exit and expired on census rollover. */
 u64 cpu_irq_hot_words[QMASK_WORDS] __attribute__((aligned(STATE_SLOT_BYTES)));
-/* The same set expanded to whole cores by the loader, not on every claim walk. */
 u64 cpu_irq_hot_cores[QMASK_WORDS] __attribute__((aligned(STATE_SLOT_BYTES)));
+u64 cake_irq_ttl_jiffies;
+u64 cake_irq_win_jiffies;
+u64 cake_irq_expire_jiffies;
 
-/* In-handler depth from the handler tracepoints; owner-written, remote reads race benignly. */
+extern const struct kernel_cpustat kernel_cpustat __ksym __weak;
+
+enum {
+	CAKE_IRQ_SAMPLE_MASK	= 127,
+	CAKE_IRQ_WIN_MIN_NS	= 250 * NSEC_PER_MSEC,
+	CAKE_IRQ_TTL_NS		= 2000 * NSEC_PER_MSEC,
+	CAKE_IRQ_ON_SHIFT	= 5,	/* > 1/32 (~3.12 %) IRQ+softirq share flags a sink */
+	CAKE_IRQ_OFF_SHIFT	= 6,	/* <= 1/64 (~1.56 %) clears it */
+};
+
+/* In-handler depth and event-driven sink state; owner-written, remote reads race benignly. */
 struct cake_irq_slot {
 	u32 depth;
-	u8 pad[STATE_SLOT_BYTES - sizeof(u32)];
+	u32 exits;
+	u64 irq_ns;
+	u64 sample_jiffies;
+	u64 hot_jiffies;
+	u8 pad[STATE_SLOT_BYTES - 2 * sizeof(u32) - 3 * sizeof(u64)];
 };
+_Static_assert(sizeof(struct cake_irq_slot) == STATE_SLOT_BYTES,
+	       "cake_irq_slot must keep the slot stride");
 /* One slot per CPU, not per sibling pair: sharing took the sink's line away mid-handler. */
 struct cake_irq_slot cake_irq_live[MAX_CPUS] __attribute__((aligned(STATE_SLOT_BYTES)));
 
 static __always_inline bool cake_cpu_irq_hot(u32 c)
 {
 	return cpu_irq_hot_words[(c & (MAX_CPUS - 1)) >> 6] & (1ULL << (c & 63));
+}
+
+extern const volatile u32 nr_cpu_span;
+extern const volatile u32 nr_cpu_online3;
+
+static __noinline void cake_irq_hot_set(u32 c, bool hot)
+{
+	u32 wi = (c & (MAX_CPUS - 1)) >> 6;
+	u64 bit = 1ULL << (c & 63);
+	s32 sib = cpu_sibling[c & (MAX_CPUS - 1)];
+
+	if (hot) {
+		if (!(READ_ONCE(cpu_irq_hot_words[wi]) & bit)) {
+			/* Keep flagged sinks a strict minority so host-wide IRQ load never flags all cores. */
+			if (nr_cpu_online3) {
+				u32 hot_cnt = 0;
+
+				if (cake_one_word) {
+					hot_cnt = cake_popcnt64(READ_ONCE(cpu_irq_hot_words[0]) | bit);
+				} else {
+					u32 i;
+
+					bpf_for(i, 0, QMASK_WORDS) {
+						u64 w;
+
+						if ((i << 6) >= nr_cpu_span)
+							break;
+						w = READ_ONCE(cpu_irq_hot_words[i & (QMASK_WORDS - 1)]);
+						if (i == wi)
+							w |= bit;
+						hot_cnt += cake_popcnt64(w);
+					}
+				}
+				if (hot_cnt * 6 >= nr_cpu_online3)
+					return;
+			}
+			__atomic_fetch_or(&cpu_irq_hot_words[wi], bit, __ATOMIC_RELAXED);
+		}
+		if (!(READ_ONCE(cpu_irq_hot_cores[wi]) & bit))
+			__atomic_fetch_or(&cpu_irq_hot_cores[wi], bit, __ATOMIC_RELAXED);
+		if (sib >= 0 && (u32)sib < MAX_CPUS) {
+			u32 swi = (u32)sib >> 6;
+			u64 sbit = 1ULL << ((u32)sib & 63);
+
+			if (!(READ_ONCE(cpu_irq_hot_cores[swi]) & sbit))
+				__atomic_fetch_or(&cpu_irq_hot_cores[swi], sbit, __ATOMIC_RELAXED);
+		}
+		return;
+	}
+	if (READ_ONCE(cpu_irq_hot_words[wi]) & bit)
+		__atomic_fetch_and(&cpu_irq_hot_words[wi], ~bit, __ATOMIC_RELAXED);
+	if (sib < 0 || (u32)sib >= MAX_CPUS || !cake_cpu_irq_hot((u32)sib)) {
+		if (READ_ONCE(cpu_irq_hot_cores[wi]) & bit)
+			__atomic_fetch_and(&cpu_irq_hot_cores[wi], ~bit, __ATOMIC_RELAXED);
+		if (sib >= 0 && (u32)sib < MAX_CPUS) {
+			u32 swi = (u32)sib >> 6;
+			u64 sbit = 1ULL << ((u32)sib & 63);
+
+			if (READ_ONCE(cpu_irq_hot_cores[swi]) & sbit)
+				__atomic_fetch_and(&cpu_irq_hot_cores[swi], ~sbit, __ATOMIC_RELAXED);
+		}
+	}
+}
+
+/* Cold: expire any quiet sink on the 256 ms census rollover; zero hot-path cost. */
+static __noinline void cake_irq_expire_cold(void)
+{
+	u64 hot = READ_ONCE(cpu_irq_hot_words[0]);
+	u64 j, ttl = cake_irq_ttl_jiffies;
+	u32 i;
+
+	if (!hot || !ttl)
+		return;
+	j = bpf_jiffies64();
+	for (i = 0; i < CPU_WORD_BITS && hot; i++) {
+		u32 c = cake_ctz64(hot);
+
+		barrier_var(c);
+		c &= CPU_WORD_BITS - 1;
+		if ((s64)(j - READ_ONCE(cake_irq_live[c].hot_jiffies)) > (s64)ttl)
+			cake_irq_hot_set(c, false);
+		hot &= hot - 1;
+	}
+}
+
+/* Cold (wide hosts): expire quiet sinks once per window across all CPU words. */
+static __noinline void cake_irq_expire_wide(void)
+{
+	u64 j, win = cake_irq_win_jiffies, ttl = cake_irq_ttl_jiffies;
+	u32 wi;
+
+	if (!win || !ttl)
+		return;
+	j = bpf_jiffies64();
+	if ((s64)(j - READ_ONCE(cake_irq_expire_jiffies)) < (s64)win)
+		return;
+	WRITE_ONCE(cake_irq_expire_jiffies, j);
+	bpf_for(wi, 0, QMASK_WORDS) {
+		u64 hot;
+		u32 i;
+
+		if ((wi << 6) >= nr_cpu_span)
+			break;
+		hot = READ_ONCE(cpu_irq_hot_words[wi & (QMASK_WORDS - 1)]);
+		if (!hot)
+			continue;
+		bpf_for(i, 0, CPU_WORD_BITS) {
+			u32 c;
+
+			if (!hot)
+				break;
+			c = ((wi & (QMASK_WORDS - 1)) << 6) |
+			    (cake_ctz64(hot) & (CPU_WORD_BITS - 1));
+			barrier_var(c);
+			c &= MAX_CPUS - 1;
+			if ((s64)(j - READ_ONCE(cake_irq_live[c].hot_jiffies)) > (s64)ttl)
+				cake_irq_hot_set(c, false);
+			hot &= hot - 1;
+		}
+	}
 }
 
 /* Bad wake target: chronically loud (the mask) or inside a handler now; each misses the other. */
@@ -801,16 +946,55 @@ static __noinline bool cake_cpu_tick_soon(s32 cpu, u64 now)
 	return next <= now + cake_wake_hop_ns;
 }
 
+/* Sample per-CPU IRQ+softirq share on every 128th outermost exit using jiffies; zero ktime reads. */
+static __noinline void cake_irq_sample_cold(u32 c)
+{
+	struct cake_irq_slot *slot = &cake_irq_live[c & (MAX_CPUS - 1)];
+	const struct kernel_cpustat *kcs;
+	u64 j, dj, el, cur, win = cake_irq_win_jiffies;
+
+	if (!bpf_ksym_exists(&kernel_cpustat) || !win || !cake_tick_ns)
+		return;
+	j = bpf_jiffies64();
+	dj = j - slot->sample_jiffies;
+	if (slot->sample_jiffies && (s64)dj < (s64)win)
+		return;
+	kcs = bpf_this_cpu_ptr(&kernel_cpustat);
+	if (!kcs)
+		return;
+	cur = kcs->cpustat[CPUTIME_IRQ] + kcs->cpustat[CPUTIME_SOFTIRQ];
+	if (slot->sample_jiffies && cur >= slot->irq_ns &&
+	    dj <= 4ULL * cake_irq_ttl_jiffies) {
+		u64 delta = cur - slot->irq_ns;
+		bool was_hot = cake_cpu_irq_hot(c);
+		bool hot;
+
+		el = dj * cake_tick_ns;
+		hot = was_hot ? (delta > (el >> CAKE_IRQ_OFF_SHIFT)) :
+				(delta > (el >> CAKE_IRQ_ON_SHIFT));
+		if (hot) {
+			slot->hot_jiffies = j;
+			cake_irq_hot_set(c, true);
+		} else if (was_hot) {
+			cake_irq_hot_set(c, false);
+		}
+	}
+	slot->sample_jiffies = j;
+	slot->irq_ns = cur;
+}
+
 static __always_inline void cake_irq_edge(bool enter)
 {
 	u32 c = bpf_get_smp_processor_id() & (MAX_CPUS - 1);
-	u32 *d = &cake_irq_live[c].depth;
+	struct cake_irq_slot *slot = &cake_irq_live[c];
 
-	if (enter)
-		(*d)++;
-	else if (*d)
+	if (enter) {
+		slot->depth++;
+	} else if (slot->depth) {
 		/* Attach can land mid-handler: first exit has no entry. */
-		(*d)--;
+		if (!--slot->depth && !(++slot->exits & CAKE_IRQ_SAMPLE_MASK))
+			cake_irq_sample_cold(c);
+	}
 }
 
 SEC("tp_btf/irq_handler_entry")
@@ -1477,7 +1661,7 @@ static __noinline void cake_probe_place(struct task_struct *p, u64 dsq_id,
 	t->kind = kind;
 	if (kind == CAKE_PLACE_HOME_BUSY)
 		return;
-	cake_stat_inc(kind == CAKE_PLACE_SELF ? CAKE_STAT_PL_SELF : CAKE_STAT_PL_LOCAL + kind);
+	cake_stat_bump(kind == CAKE_PLACE_SELF ? CAKE_STAT_PL_SELF : CAKE_STAT_PL_LOCAL + kind);
 }
 
 /* Grant @hc still holds on @tcpu: CAKE_GRANT_VACANT if mid-switch or torn, else what is left. */
@@ -1535,12 +1719,12 @@ static __noinline void cake_probe_run(struct task_struct *p)
 	}
 	t->place_ns = 0;
 	if (wait > 300 * NSEC_PER_USEC)
-		cake_stat_inc(t->kind == CAKE_PLACE_HOME_BUSY ? CAKE_STAT_H3_HOME_BUSY :
-			      t->kind == CAKE_PLACE_SELF ? CAKE_STAT_H3_SELF :
-			      CAKE_STAT_H3_LOCAL + (t->kind & 7));
+		cake_stat_bump(t->kind == CAKE_PLACE_HOME_BUSY ? CAKE_STAT_H3_HOME_BUSY :
+			       t->kind == CAKE_PLACE_SELF ? CAKE_STAT_H3_SELF :
+			       CAKE_STAT_H3_LOCAL + (t->kind & 7));
 	if (wait > 1000 * NSEC_PER_USEC && t->kind != CAKE_PLACE_HOME_BUSY)
-		cake_stat_inc(t->kind == CAKE_PLACE_SELF ? CAKE_STAT_H10_SELF :
-			      CAKE_STAT_H10_LOCAL + (t->kind & 7));
+		cake_stat_bump(t->kind == CAKE_PLACE_SELF ? CAKE_STAT_H10_SELF :
+			       CAKE_STAT_H10_LOCAL + (t->kind & 7));
 }
 
 /* Task storage follows the task across kernel refills of its slice. */
@@ -1705,6 +1889,8 @@ static __noinline void cake_home_sample(struct task_struct *p __arg_trusted, u32
 			HOME_CENSUS_WINDOWS * (nr_cpu_online3 / 3 - cake_popcnt64(cake_smt_right));
 		cake_home_census = 0;
 		cake_home_census_t = now;
+		if (READ_ONCE(cpu_irq_hot_words[0]))
+			cake_irq_expire_cold();
 	}
 	if (ran * HOME_ON_DIV >= el)
 		cake_home_census++;
@@ -2052,6 +2238,21 @@ static __noinline u64 cake_admit_direct(struct task_struct *p __arg_trusted)
 	return slice;
 }
 
+/* Key-only admission for flat-slice kthreads: skips task-age and slice division unless starved. */
+static __noinline void cake_admit_kthread(struct task_struct *p __arg_trusted)
+{
+	u64 depth = 0, lo;
+
+	if (cake_starved(p)) {
+		u64 burst = cake_burst_ns(p);
+
+		if (burst < SLICE_NS)
+			depth = cake_sleeper_dose(SLICE_NS - burst);
+	}
+	lo = cake.frontier.word - SLICE_NS - depth;
+	p->scx.dsq_vtime = lo + cake_delta_clamp(p->scx.dsq_vtime - lo);
+}
+
 /* Home holds a well-served peer: claim here, as enqueue's claim costs two rq-lock switches. */
 static __noinline s32 cake_select_undecided(struct task_struct *p __arg_trusted,
 					    s32 prev_cpu)
@@ -2089,25 +2290,7 @@ s32 BPF_STRUCT_OPS(cake_select_cpu, struct task_struct *p, s32 prev_cpu,
 
 	cake_stat_inc(CAKE_STAT_SELECT);
 
-	/* Serial handoff, no preempt. SYNC collapses pipes; an ISR wake looks like a handoff. */
-	if (!device_wake) {
-		u32 wc = bpf_get_smp_processor_id() & (MAX_CPUS - 1);
-		struct cake_run_slot *wr = &cake.run[wc];
-		u64 h = wr->hint;
-
-		if (!(h & CAKE_HINT_WOKE))
-			wr->hint = h | CAKE_HINT_WOKE;
-
-		if (((h >> CAKE_HINT_CONF_SHIFT) & CAKE_HINT_CONF_MAX) >= CAKE_HINT_CONF_MAX &&
-		    !(wake_flags & CAKE_WAKE_SYNC) &&
-		    cake_serial_try(p, wc, prev_cpu)) {
-			c = (s32)wc;
-			flags = 0;
-			goto place;
-		}
-	}
-
-	/* Return to a fixed home when its occupant can give up the CPU. */
+	/* Return to a fixed home first: keeps owners off the serial handoff path and unhijacked. */
 	if (home >= 0 && cake_allowed(p, home)) {
 		c = home;
 		flags = 0;
@@ -2143,6 +2326,24 @@ s32 BPF_STRUCT_OPS(cake_select_cpu, struct task_struct *p, s32 prev_cpu,
 			}
 		}
 		goto place;
+	}
+
+	/* Serial handoff, no preempt. SYNC collapses pipes; an ISR wake looks like a handoff. */
+	if (!device_wake) {
+		u32 wc = bpf_get_smp_processor_id() & (MAX_CPUS - 1);
+		struct cake_run_slot *wr = &cake.run[wc];
+		u64 h = wr->hint;
+
+		if (!(h & CAKE_HINT_WOKE))
+			wr->hint = h | CAKE_HINT_WOKE;
+
+		if (((h >> CAKE_HINT_CONF_SHIFT) & CAKE_HINT_CONF_MAX) >= CAKE_HINT_CONF_MAX &&
+		    !(wake_flags & CAKE_WAKE_SYNC) &&
+		    cake_serial_try(p, wc, prev_cpu)) {
+			c = (s32)wc;
+			flags = 0;
+			goto place;
+		}
 	}
 
 	/* Serial placement above needs neither groove storage nor stage class. */
@@ -2392,7 +2593,9 @@ static __noinline s32 cake_wake_place(struct task_struct *p __arg_trusted, s32 t
 		u32 pi;
 
 		cake_tried_inc(bpf_get_smp_processor_id(), CAKE_TRIED_PROBE);
-		for (pi = 0; pi < CAKE_NEIGHBOUR_PROBE_DEPTH; pi++) {
+		for (pi = 0; pi < CAKE_NEIGHBOUR_PROBE_MAX; pi++) {
+			if (pi >= cake_probe_depth)
+				break;
 			/* Loader's order, same die first: cpu+1 wraps into the other die. */
 			if (steal_order_live && (u32)tcpu < STEAL_SPAN) {
 				if (pi >= nr_steal_cpus)
@@ -2529,7 +2732,7 @@ void BPF_STRUCT_OPS(cake_enqueue, struct task_struct *p, u64 enq_flags)
 				cake_probe_x(CAKE_SITE_KT_LOCAL_X, tcpu, kcpu);
 		}
 		/* The key only: a kthread's grant is the flat slice. */
-		cake_admit_direct(p);
+		cake_admit_kthread(p);
 		cake_dsq_insert(p, CAKE_DSQ_LOCAL_ON |
 				   (u32)(kcpu >= 0 ? kcpu : tcpu),
 				   SLICE_NS, kflags);
@@ -2671,6 +2874,7 @@ __noinline bool cake_ring_walk(u32 ucpu)
 
 	if (steal_order_live && ucpu < STEAL_SPAN) {
 		u32 row = ucpu;
+		u64 m0 = cake_one_word ? cake.qmask[0] : 0;
 
 		/* LLVM drops the mask after the compare; a global proves the index on its own. */
 		barrier_var(row);
@@ -2682,7 +2886,7 @@ __noinline bool cake_ring_walk(u32 ucpu)
 			if (i >= nr_steal_cpus)
 				break;
 			idx = cpu_steal_order[row * STEAL_SPAN + i];
-			if (!cake_qmark_test(idx))
+			if (cake_one_word ? !(m0 & (1ULL << (idx & 63))) : !cake_qmark_test(idx))
 				continue;
 			/* Across a die, only a head a slice behind the frontier pays the fabric. */
 			if (cake_cross_llc((s32)ucpu, (s32)idx)) {
@@ -2895,9 +3099,13 @@ static __noinline bool cake_dispatch_search(s32 cpu)
 				cake_qmark_publish(ucpu, false);
 		}
 		/* A zero token proves the pool empty; a raised one may be a task not yet run. */
-		if (!own_n && !cake_pool_pending(llc))
-			return cake_dispatch_empty(ucpu, llc, multi);
-		wake_n = (u32)cake_nrq(pool);
+		{
+			bool pend = cake_pool_pending(llc);
+
+			if (!own_n && !pend)
+				return cake_dispatch_empty(ucpu, llc, multi);
+			wake_n = pend ? (u32)cake_nrq(pool) : 0;
+		}
 		if (!(own_n | wake_n))
 			return cake_dispatch_empty(ucpu, llc, multi);
 		/* Test before set: an unconditional store took the shared line every dispatch. */
@@ -3389,9 +3597,15 @@ void BPF_STRUCT_OPS(cake_stopping, struct task_struct *p, bool runnable)
 	}
 	/* Charge residue reads as a pool tag; the kernel's later charges keep a zero slice zero. */
 	p->scx.slice = runnable ? p->scx.slice & ~(u64)CAKE_POOL_TAG_MASK : 0;
-	/* Share sample once per HOME_TICK_MASK + 1 blocks. */
-	if (cake_one_word && !runnable && cpu < CPU_WORD_BITS && !(p->nvcsw & HOME_TICK_MASK))
-		cake_home_sample(p, cpu);
+	/* Share sample once per HOME_TICK_MASK + 1 blocks; wide hosts expire IRQ sinks here. */
+	if (!runnable && !(p->nvcsw & HOME_TICK_MASK)) {
+		if (cake_one_word) {
+			if (cpu < CPU_WORD_BITS)
+				cake_home_sample(p, cpu);
+		} else {
+			cake_irq_expire_wide();
+		}
+	}
 	/* No groove: no reservation. Stage tested last: gates cost a load, it an imul. */
 	if (cake_one_word && !runnable && cpu < CPU_WORD_BITS && cake_stage(p)) {
 		struct cake_groove *gr = cake_groove_of(p);
@@ -3540,9 +3754,12 @@ s32 BPF_STRUCT_OPS_SLEEPABLE(cake_init)
 		return -EINVAL;
 	}
 
-	/* Tick clock for task age: the offset to the precise clock, measured once. */
-	if (cake_tick_ns)
+	/* Tick clock for task age and event-driven IRQ-sink windows, measured once. */
+	if (cake_tick_ns) {
 		cake_jiffies_offset = bpf_ktime_get_ns() - bpf_jiffies64() * cake_tick_ns;
+		cake_irq_ttl_jiffies = (CAKE_IRQ_TTL_NS + cake_tick_ns - 1) / cake_tick_ns;
+		cake_irq_win_jiffies = (CAKE_IRQ_WIN_MIN_NS + cake_tick_ns - 1) / cake_tick_ns;
+	}
 	cake.frontier.stamp = scx_bpf_now();	/* the rate band starts at attach */
 
 	bpf_for(i, 0, nr) {
