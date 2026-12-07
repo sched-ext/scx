@@ -34,7 +34,7 @@ tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt", "parkin
 once_cell = "1"
 plain = "0.2"
 walkdir = "2"
-nvml-wrapper = "0.12"
+nvml-wrapper = "0.13"
 nix = { version = "0.32", features = ["sched"] }
 sysinfo = "0.38"
 
