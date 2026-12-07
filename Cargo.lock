@@ -6003,7 +6003,7 @@ dependencies = [
 
 [[package]]
 name = "scx_stats"
-version = "1.1.5"
+version = "2.0.0"
 dependencies = [
  "anyhow",
  "crossbeam",
@@ -6015,18 +6015,18 @@ dependencies = [
  "serde",
  "serde_json",
  "simple_logger",
- "syn 2.0.119",
+ "syn 3.0.10",
 ]
 
 [[package]]
 name = "scx_stats_derive"
-version = "1.1.5"
+version = "2.0.0"
 dependencies = [
  "proc-macro2",
  "quote",
  "scx_stats",
  "serde_json",
- "syn 2.0.119",
+ "syn 3.0.10",
 ]
 
 [[package]]

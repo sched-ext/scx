@@ -26,7 +26,7 @@ impl StatsKind {
     pub fn new(ty: &Type, paths: &mut BTreeMap<String, Path>) -> syn::Result<Self> {
         match ty {
             Type::Reference(reference) => return Self::new(&reference.elem, paths),
-            Type::Path(TypePath { qself: _, path }) => {
+            Type::Path(TypePath { path, .. }) => {
                 if let Some(ident) = path.get_ident() {
                     match ident.to_string().as_str() {
                         "String" | "str" => return Ok(Self::String),

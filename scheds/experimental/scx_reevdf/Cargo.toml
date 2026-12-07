@@ -13,8 +13,8 @@ libbpf-rs = "=0.27.2"
 log = "0.4"
 scx_rustsched_abi = { path = "../../../rust/scx_rustsched_abi", version = "1.1.5" }
 scx_rustsched_loader = { path = "../../../rust/scx_rustsched_loader", version = "1.1.5" }
-scx_stats = { path = "../../../rust/scx_stats", version = "1.1.5" }
-scx_stats_derive = { path = "../../../rust/scx_stats/scx_stats_derive", version = "1.1.5" }
+scx_stats = { path = "../../../rust/scx_stats", version = "2.0.0" }
+scx_stats_derive = { path = "../../../rust/scx_stats/scx_stats_derive", version = "2.0.0" }
 serde = { version = "1", features = ["derive"] }
 
 [build-dependencies]
