@@ -423,7 +423,10 @@ macro_rules! init_open_skel {
 
             // topo config
             let rodata = skel.maps.rodata_data.as_mut().unwrap();
+            // nr_cpus is an ID span. Keep online membership and count
+            // separate because possible CPU IDs may contain offline holes.
             rodata.topo_config.nr_cpus = *$crate::NR_CPU_IDS as u32;
+            rodata.topo_config.nr_online_cpus = $topo.all_cpus.len() as u32;
             rodata.topo_config.nr_llcs = $topo.all_llcs.clone().keys().len() as u32;
             rodata.topo_config.nr_nodes = $topo.nodes.clone().keys().len() as u32;
             rodata.topo_config.smt_enabled = MaybeUninit::new($topo.smt_enabled);
@@ -516,6 +519,7 @@ macro_rules! init_skel {
         });
 
         for cpu in $topo.all_cpus.values() {
+            $skel.maps.bss_data.as_mut().unwrap().cpu_online[cpu.id] = 1;
             $skel.maps.bss_data.as_mut().unwrap().big_core_ids[cpu.id] =
                 if cpu.core_type == ($crate::CoreType::Big { turbo: true }) {
                     1
@@ -529,8 +533,10 @@ macro_rules! init_skel {
             // Populate energy model data
             $skel.maps.bss_data.as_mut().unwrap().cpu_capacity[cpu.id] =
                 energy_model.cpu_capacity(cpu.id) as u16;
-            $skel.maps.bss_data.as_mut().unwrap().cpu_energy_cost[cpu.id] =
-                energy_model.cpu_energy_cost(cpu.id) as u16;
+            $skel.maps.bss_data.as_mut().unwrap().cpu_energy_cost[cpu.id] = energy_model
+                .cpu_energy_cost(cpu.id)
+                .clamp(1, u16::MAX as u32)
+                as u16;
         }
         for llc in $topo.all_llcs.values() {
             $skel.maps.bss_data.as_mut().unwrap().llc_ids[llc.id] = llc.id as u64;

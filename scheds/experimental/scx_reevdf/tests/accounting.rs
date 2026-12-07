@@ -12,11 +12,43 @@ mod accounting;
 use accounting::{
     ForkGroup, GROUP_MIN_SHARES, GROUP_WEIGHT_SHIFT, MIN_DL_WEIGHT, NEWIDLE_DECAY_NS,
     NICE_0_WEIGHT, Request, UTIL_HALF_LIFE_NS, advance, avg_idle_update, cgroup_load_weight,
-    charge, delay_debt, fork_group_wins, group_shares, join_delta, lag, lag_limit, leave_delta,
-    newidle_cost_update, newidle_sample, newidle_stats_fold, place, prop_weight, reference_at,
-    reference_before_join, round_weight, runnable_update, task_load, time_before, util_est_update,
-    wake_affine_weight, wake_wide,
+    charge, delay_debt, fork_group_wins, group_shares, ineligible_vtime, join_delta, lag,
+    lag_limit, leave_delta, newidle_cost_update, newidle_sample, newidle_stats_fold, place,
+    prop_weight, protect_limit, protect_reweighted, reference_at, reference_before_join,
+    round_weight, runnable_update, task_load, time_before, util_est_update, wake_affine_weight,
+    wake_wide,
 };
+
+#[test]
+fn running_task_turns_ineligible_past_the_others() {
+    // Weights 1024 at 1000 and 2048 at 4000 average 3000. The first stops
+    // being owed service just past the other's vruntime.
+    assert_eq!(ineligible_vtime(3000, 3072, 1000, 1024), 4001);
+    // An over-served task is there already.
+    assert_eq!(ineligible_vtime(3000, 3072, 4000, 2048), 1001);
+    // Charging the running task moves the reference, not the answer.
+    let (moved, _) = charge(1024, 1500, 3072, 0);
+    assert_eq!(ineligible_vtime(3000 + moved, 3072, 2500, 1024), 4001);
+    // One that has left the pack takes nothing out of the reference.
+    assert_eq!(ineligible_vtime(4000, 2048, 1000, 0), 4001);
+    assert_eq!(ineligible_vtime(u64::MAX, 2048, 0, 0), 0);
+}
+
+#[test]
+fn debt_comes_off_the_protection() {
+    assert_eq!(protect_limit(1000, 1200, 500, 1024), 1500);
+    assert_eq!(protect_limit(1400, 1200, 500, 1024), 1700);
+    assert_eq!(protect_limit(1000, 1200, 500, 2048), 1250);
+}
+
+#[test]
+fn protection_follows_a_reweight() {
+    // Around a reference of 3000, halving the weight doubles distances.
+    assert_eq!(protect_reweighted(3400, 2800, 2048, 2600, 1024), 3800);
+    assert_eq!(protect_reweighted(3800, 2600, 1024, 2800, 2048), 3400);
+    // One that is over stays over.
+    assert_eq!(protect_reweighted(3100, 3200, 1024, 3100, 2048), 3050);
+}
 
 #[test]
 fn weighted_deadline() {

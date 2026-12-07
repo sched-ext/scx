@@ -16,21 +16,48 @@
  * A wakeup which does not win the pick can still shorten the current
  * entity's protection. fair.c does this after pick_next_entity() returns a
  * different entity: vprot never moves forward, and is clipped to one minimum
- * competing request beyond the current vruntime.
+ * competing request beyond the current vruntime, or beyond the reference if
+ * the entity is over-served, so that its debt comes off its protection. With
+ * PREEMPT_SHORT a shorter competitor clips it as in set_protect_slice().
  */
 static void update_protect_slice(pack_t *pk, u64 now, u64 wakee_slice,
 				 u64 queued_min_slice)
 {
 	u64 slice = MIN(pk->curr_request, wakee_slice);
-	u64 vprot;
+	u64 vprot, vref;
 
 	if (no_run_to_parity || no_eligibility || !pk->curr_w)
 		return;
 	if (queued_min_slice && queued_min_slice < slice)
 		slice = queued_min_slice;
-	vprot = curr_vruntime_at(pk, now) +
-		slice * NICE_0_WEIGHT / pk->curr_w;
+	vprot = curr_vruntime_at(pk, now);
+	vref = pack_vref_at(pk, now);
+	if (time_before(vref, vprot))
+		vprot = vref;
+	vprot += slice * NICE_0_WEIGHT / pk->curr_w;
+	if (!no_preempt_short && slice != pk->curr_request) {
+		vref = ineligible_vruntime(pk, pk->curr_se);
+		if (time_before(vref, vprot))
+			vprot = vref;
+	}
 	shorten_protect_slice(pk, vprot);
+}
+
+/*
+ * Has the entity running in @pk used up its protection at @now? This is the
+ * test update_curr() makes at every tick to ask for a reschedule:
+ *
+ *	if (resched || !protect_slice(curr))
+ *		resched_curr_lazy(rq);
+ *
+ * The protection never reaches past the deadline, so it covers both halves.
+ * Without RUN_TO_PARITY there is no protection to run out of, and the
+ * request alone ends the run.
+ */
+static bool protect_slice_over(pack_t *pk, u64 now)
+{
+	return !no_run_to_parity && !no_eligibility && pk->curr_w &&
+	       !time_before(curr_vruntime_at(pk, now), pk->curr_vprot);
 }
 
 static void cancel_protect_slice(pack_t *pk, u64 now)

@@ -12,13 +12,23 @@ This document explains how to build the entire project as well as individual sch
 The project defines several Cargo build profiles in the top-level `Cargo.toml`:
 
 - **release**
-  Thin LTO enabled (default for production).
+  Thin LTO across the dependency graph (default for production).
 
 - **release-tiny**
-  Stripped, thin LTO, optimized for small binary size.
+  Optimized for small binary size: `opt-level = "z"`, no LTO, one codegen
+  unit. Uses `panic = "abort"`, so `Drop` does not run after a panic. All
+  symbols are stripped, which makes backtraces much less useful.
 
 - **release-fast**
-  Optimized for compilation speed and native CPU optimizations, no LTO.
+  Optimized code (`opt-level = 3`) with faster compilation: 32 codegen units
+  and local ThinLTO only. Uses `panic = "abort"`. It sets no CPU-specific
+  optimizations; for a build that stays on the build machine, pass
+  `RUSTFLAGS="-C target-cpu=native"`.
+
+- **release-dist**
+  For distribution packages: fat LTO, one codegen unit, line tables for
+  backtraces, nothing stripped, `panic = "unwind"`. Let the distribution's
+  tooling strip the binary and split the debug info into a debug package.
 
 You can select a profile using the `--profile` option, for example:
 
@@ -66,10 +76,10 @@ Each scheduler is its own Cargo package. You can build a single one using:
 cargo build --profile=<profile> -p <scheduler_name>
 ```
 
-Example for **scx_flash** with **release-tiny**:
+Example for **scx_bpfland** with **release-tiny**:
 
 ```bash
-cargo build --profile=release-tiny -p scx_flash
+cargo build --profile=release-tiny -p scx_bpfland
 ```
 
 ---
@@ -78,23 +88,18 @@ cargo build --profile=release-tiny -p scx_flash
 
 | Scheduler name | Example build command |
 |----------------|------------------------|
-| `scx_beerland` | `cargo build --release -p scx_beerland` |
 | `scx_bpfland`  | `cargo build --release -p scx_bpfland` |
 | `scx_cake`     | `cargo build --release -p scx_cake` |
 | `scx_chaos`    | `cargo build --release -p scx_chaos` |
 | `scx_cosmos`   | `cargo build --release -p scx_cosmos` |
 | `scx_eevdf`    | `cargo build --release -p scx_eevdf` |
-| `scx_flash`    | `cargo build --release -p scx_flash` |
 | `scx_flow`     | `cargo build --release -p scx_flow` |
 | `scx_lavd`     | `cargo build --release -p scx_lavd` |
 | `scx_layered`  | `cargo build --release -p scx_layered` |
 | `scx_mitosis`  | `cargo build --release -p scx_mitosis` |
 | `scx_p2dq`     | `cargo build --release -p scx_p2dq` |
 | `scx_pandemonium` | `cargo build --release -p scx_pandemonium` |
-| `scx_rlfifo`   | `cargo build --release -p scx_rlfifo` |
-| `scx_rustland` | `cargo build --release -p scx_rustland` |
 | `scx_rusty`    | `cargo build --release -p scx_rusty` |
-| `scx_tickless` | `cargo build --release -p scx_tickless` |
 
 ---
 
@@ -131,7 +136,7 @@ Some schedulers and tools may also be available directly from [crates.io](https:
 | Crate name   | Install command            |
 |--------------|----------------------------|
 | `scxtop`     | `cargo install scxtop`     |
-| `scx_flash`  | `cargo install scx_flash`  |
+| `scx_bpfland` | `cargo install scx_bpfland` |
 
 This will place the binary in `~/.cargo/bin`, which you should add to your `PATH` if it is not already included.
 
@@ -168,7 +173,7 @@ To verify the correctness of the build, you can run tests:
 - For a specific scheduler:
 
   ```bash
-  cargo test -p scx_flash
+  cargo test -p scx_bpfland
   ```
 
 ---
@@ -212,13 +217,13 @@ rustup target add x86_64-unknown-linux-musl
 - Enable backtraces:
 
   ```bash
-  sudo env RUST_BACKTRACE=1 ./target/debug/scx_flash
+  sudo env RUST_BACKTRACE=1 ./target/debug/scx_bpfland
   ```
 
 - Enable debug logging:
 
   ```bash
-  sudo env RUST_LOG=debug ./target/debug/scx_flash
+  sudo env RUST_LOG=debug ./target/debug/scx_bpfland
   ```
 
 ---
@@ -241,6 +246,6 @@ cargo clean
 - **Make available system-wide**: copy binary to `/usr/local/bin` or add `~/.cargo/bin` to `PATH`
 - **Run tests**: `cargo test`
 - **Cross-compile**: `cargo build --target=<target>`
-- **Profiles available**: `release`, `release-tiny`, `release-fast`
+- **Profiles available**: `release`, `release-tiny`, `release-fast`, `release-dist`
 
 This approach allows you to build and test either the whole project at once or focus on a single scheduler or tool.

@@ -49,12 +49,13 @@ use scx_rustsched::time;
 use scx_rustsched::var::Var;
 
 use crate::{
-    WEIGHT_IDLEPRIO,
+    SCHED_IDLE, WEIGHT_IDLEPRIO,
     accounting::{
         GROUP_WEIGHT_SHIFT, UTIL_HALF_LIFE_NS, cgroup_load_weight, group_shares, prop_weight,
         round_weight,
     },
     ravg::{FRAC_BITS, Ravg, accumulate, read},
+    task_policy,
     taskctx::{self, Context},
 };
 
@@ -109,13 +110,18 @@ scx_rustsched::arena_struct! {
         load_avg_contrib: u64,
         nr_avg_contrib: u64,
         shares_at: u64,
-        /// cpu.max's, see bandwidth.rs.
+        /// cpu.max's, see bandwidth.rs: what the CID holds of the group's
+        /// bandwidth, and the tasks waiting on it on this CID, the backlog
+        /// on a line of its own.
         held_words: Words<2>,
-        _tail: Words<3>,
+        nr_parked: u64,
+        _tail: Words<2>,
+        backlog_words: Words<{ scx_rustsched::dsq::Backlog::WORDS as usize }>,
+        _pad: u64,
     }
 }
 
-const _: () = assert!(<Group as Struct>::SIZE == 512 && <Queue as Struct>::SIZE == 192);
+const _: () = assert!(<Group as Struct>::SIZE == 512 && <Queue as Struct>::SIZE == 256);
 
 scx_rustsched::arena_struct! {
     /// A word of a group's live bitmap.
@@ -389,6 +395,13 @@ pub fn in_idle_group(state: &Context) -> bool {
         queue = parent;
     }
     false
+}
+
+/// Is `task` SCHED_IDLE work, by its policy or by an idle cgroup anywhere
+/// above it? se_is_idle().
+#[inline(always)]
+pub fn sched_idle(task: &Task, state: &Context) -> bool {
+    task_policy(task) == SCHED_IDLE || in_idle_group(state)
 }
 
 /// Take the task out of its group's load, as it leaves its pack.

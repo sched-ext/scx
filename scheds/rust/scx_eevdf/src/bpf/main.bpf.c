@@ -456,7 +456,7 @@ void BPF_STRUCT_OPS(eevdf_enqueue, struct task_struct *p, u64 enq_flags)
 	s32 prev_cid = scx_bpf_task_cid(p), cid;
 	struct grp_hdr __arena *hdr;
 	task_ctx_t *tctx;
-	bool displaced, pressure_migrate, blocked;
+	bool displaced, pressure_migrate, blocked, fork;
 	u64 dl, now, tnow, slice;
 
 	TOUCH_ARENA();
@@ -628,6 +628,8 @@ queue:
 		       pack_vref_place(task_pack(tctx, prev_cid), tnow)))
 		tctx->se.deadline = 0;
 
+	/* The first deadline clears the mark of a new task. */
+	fork = tctx->initial;
 	dl = task_dl(p, tctx);
 
 	/*
@@ -696,7 +698,7 @@ queue:
 	if (!displaced) {
 		bool cancel_protect = false;
 
-		if (queued_cid_should_preempt(prev_cid, p, tctx, dl, tnow,
+		if (queued_cid_should_preempt(prev_cid, p, tctx, dl, fork, tnow,
 					      &cancel_protect) &&
 		    !scx_bpf_dsq_nr_queued(SCX_DSQ_LOCAL_ON | prev_cid)) {
 			if (cancel_protect)
@@ -925,7 +927,7 @@ void BPF_STRUCT_OPS(eevdf_dispatch, s32 cid, struct task_struct *prev)
 			return;
 		/* Nothing to hand over: @prev stays, and no requeue follows. */
 		WRITE_ONCE(cid_ctx(cid)->requeue_pending, 0);
-		keep_charge(prev, cid, tnow);
+		keep_charge(prev, cid, tnow, true);
 		/*
 		 * Unless its cgroup is out of bandwidth: leave the slice ended
 		 * and let the kernel hand it back. SCX_OPS_ENQ_LAST is what

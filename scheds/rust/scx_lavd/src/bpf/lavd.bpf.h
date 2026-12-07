@@ -112,6 +112,8 @@ enum consts_internal {
 	LAVD_CPU_UTIL_THR_FOR_MAX_FREQ	= p2s(80), /* cpu utilization threshold to update max freq */
 	LAVD_CPUPERF_UP_SHIFT		= 6, /* raise in steps of capacity / 64 */
 	LAVD_CPUPERF_DOWN_SHIFT		= 5, /* lower only past a capacity / 32 deadband */
+	LAVD_CPUPERF_BOOST_BAR_SHIFT	= 4, /* boost only above avg + (max - avg) / 16 */
+	LAVD_CPUPERF_BOOST_MIN_RUN_NS	= (150ULL * NSEC_PER_USEC), /* shorter runs end before a boost lands */
 
 	LAVD_CC_REQ_CAPACITY_HEADROOM	= p2s(25), /* 25%: inflate required capacity by 25% to handle sudden spikes */
 	LAVD_CC_PER_CPU_UTIL		= p2s(50), /* 50%: maximum per-CPU utilization */
@@ -130,6 +132,9 @@ enum consts_internal {
 	LAVD_CPDOM_MIG_SHIFT_OL		= 4, /* when over-loaded:   1/2**4 = [-6.25%, +6.25%] */
 	LAVD_CPDOM_MIG_PROB_FT		= (LAVD_SYS_STAT_INTERVAL_NS / LAVD_SLICE_MAX_NS_DFL), /* roughly twice per interval */
 	LAVD_CPU_CONGESTED_THRES	= 1, /* the CPU is congested when one or more tasks are waiting across its DSQs */
+
+	LAVD_LB_NEAR_DIST		= 1,	/* force stealing scans only the nearest distance */
+	LAVD_FORCE_STEAL_BACKOFF_NS	= 1000000ULL,	/* 1 ms */
 
 	LAVD_FUTEX_OP_INVALID		= -1,
 };
@@ -150,7 +155,6 @@ enum consts_flags {
 	LAVD_FLAG_FUTEX_BOOST		= (0x1 << 0), /* futex acquired or not */
 	LAVD_FLAG_NEED_LOCK_BOOST	= (0x1 << 1), /* need to boost lock for deadline calculation */
 	LAVD_FLAG_IS_GREEDY		= (0x1 << 2), /* task's overscheduling ratio compared to its nice priority */
-	LAVD_FLAG_IS_AFFINITIZED	= (0x1 << 3), /* is this task pinned to a subset of all CPUs? */
 	LAVD_FLAG_IS_WAKEUP		= (0x1 << 4), /* is this a wake up? */
 	LAVD_FLAG_IS_SYNC_WAKEUP	= (0x1 << 5), /* is this a sync wake up? */
 	LAVD_FLAG_ON_BIG		= (0x1 << 6), /* can a task run on a big core? */
@@ -226,7 +230,7 @@ struct task_ctx {
 	volatile u32	cpdom_id;		/* chosen compute domain id at ops.enqueue() */
 	volatile u32	suggested_cpu_id;	/* suggested CPU ID at ops.enqueue() and ops.select_cpu() */
 	volatile s32	pinned_cpu_id;		/* pinned CPU id. -ENOENT if not pinned or not runnable. */
-	u32	__pad0;
+	u32	pinned_demand;		/* demand added to cpuperf_pinned */
 	u64	last_running_clk;	/* last time when scheduled in */
 	u64	run_freq;		/* scheduling frequency in a second */
 	u64	wait_freq;		/* waiting frequency in a second */
@@ -293,6 +297,7 @@ struct cpdom_ctx {
 	u16	nr_acpus_temp;			    /* temp for nr_active_cpus */
 	u64	qload_invr;			    /* queued load: sum of task_load_metric() for all queued tasks, tracked atomically */
 	u64	qload_svc_invr;			    /* queued service time: sum of avg_runtime_invr for all queued tasks, tracked atomically */
+	u64	next_steal_probe_clk;		    /* earliest time force stealing may sweep again */
 	u64	load_invr;			    /* domain load for balancing: avg_util_invr_sum + qload_invr */
 	u32	nr_queued_task;			    /* the number of queued tasks in this domain */
 	u32	cur_util_wall_sum;		    /* the sum of CPU utilization in the current interval */
@@ -479,8 +484,15 @@ struct cpu_ctx {
 	volatile u32	cur_util_invr;	/* the scaled CPU utilization of the current interval, which is capacity and frequency invariant. */
 	volatile u32	lat_headroom;	/* latency headroom available to this CPU (inversely related to irq/steal time) */
 	volatile u32	cpuperf_target;	/* performance target computed at the last sys_stat
-					   interval, committed at ops.running() */
-	u32		cpuperf_cur;	/* CPU's current performance target */
+					   interval */
+	volatile u32	cpuperf_floor;	/* demand of the task running here, or 0 */
+	volatile u32	cpuperf_cur;	/* target last sent to the kernel, or
+					   LAVD_CPUPERF_UNSET to force the next commit */
+	volatile u32	cpuperf_pinned;	/* demand sum of the pinned tasks
+					   runnable here */
+	volatile u32	cpuperf_floor_pinned; /* share of cpuperf_pinned that is
+						 the running task's, or 0 */
+	volatile u64	cpuperf_commit_clk; /* when the target was last sent */
 	/*
 	 * Steal utilization: steal_time as a fraction of duration_wall,
 	 * in LAVD_SHIFT fixed-point. cur_* is the current interval value;
@@ -881,6 +893,16 @@ struct dsq_entry {
 			 * not consume this DSQ (sorts last, skipped). */
 };
 
+/* A cpuperf_cur no target can equal, so the next commit always sends. */
+#define LAVD_CPUPERF_UNSET	((u32)-1)
+
+/* When send_cpuperf_target() sends, by caller. */
+enum lavd_cpuperf_send_mode {
+	LAVD_CPUPERF_RISE,	/* a rise, from ops.running()/enqueue() */
+	LAVD_CPUPERF_REFRESH,	/* once per rate limit, from ops.tick() */
+	LAVD_CPUPERF_DECAY,	/* an idle CPU's drop, from sys_stat */
+};
+
 u64 peek_dsq_vtime(u64 dsq_id);
 void sort_dsqs(struct dsq_entry *a, struct dsq_entry *b, struct dsq_entry *c);
 
@@ -996,6 +1018,7 @@ struct pick_ctx {
 	bool a_empty:1;
 	bool o_empty:1;
 	bool is_task_big:1;
+	bool affinitized:1; /* is_affinitized(), set by init_ao_masks() */
 };
 
 

@@ -221,6 +221,9 @@ const volatile u8	mig_delta_pct = 0;
 /* Disable batch-migration load balancer; set via --no-fast-lb. */
 const volatile u8	no_fast_lb = 0;
 
+/* Turn off the force-stealing limits; set via --no-force-steal-limit. */
+const volatile u8	no_force_steal_limit = 0;
+
 /* Disable the proactive overflow-set extension on wake-up;
  * set via --no-ovrflw-extend. */
 const volatile u8	no_ovrflw_extend;
@@ -1102,10 +1105,22 @@ void BPF_STRUCT_OPS(lavd_enqueue, struct task_struct *p, u64 enq_flags)
 	 * migrate_disable) so nr_pinned_tasks drives slice shrinking for
 	 * both cases. The matching decrement in lavd_quiescent() uses the
 	 * same predicate.
+	 *
+	 * The task's demand also adds to @cpu's performance target, since it
+	 * can run nowhere else. Send the rise now rather than when the task
+	 * runs. The kernel holds the rq lock of task_cpu(@p) here, so the
+	 * send is possible only when @cpu is that CPU.
 	 */
 	if (is_effectively_pinned(taskc) && (taskc->pinned_cpu_id == -ENOENT)) {
 		taskc->pinned_cpu_id = cpu;
+		taskc->pinned_demand = READ_ONCE(taskc->util_est);
 		__sync_fetch_and_add(&cpuc->nr_pinned_tasks, 1);
+		__sync_fetch_and_add(&cpuc->cpuperf_pinned,
+				     taskc->pinned_demand);
+		if (cpu == scx_bpf_task_cpu(p)) {
+			send_cpuperf_target(cpuc, scx_bpf_now(),
+					    LAVD_CPUPERF_RISE);
+		}
 	}
 
 	/*
@@ -1171,12 +1186,6 @@ int enqueue_cb(struct task_struct __arg_trusted *p, task_ctx *taskc)
 	}
 
 	/*
-	 * Note that we don't need to calculate p->scx.dsq_vtime again
-	 * since it was already calculated and assigned to p->scx.dsq_vtime
-	 * before the task was throttled.
-	 */
-
-	/*
 	 * Validate the cached CPU choice before dispatch.
 	 *
 	 * sched_setaffinity() on a runnable SCX task runs a four-step
@@ -1236,14 +1245,29 @@ int enqueue_cb(struct task_struct __arg_trusted *p, task_ctx *taskc)
 	 * pinned_cpu_id == -ENOENT guard ensures one increment per
 	 * accounting cycle and defends against the rare sequence where
 	 * a prior non-throttled lavd_enqueue() already set the marker.
+	 *
+	 * The rise of @cpu's performance target is not sent here, since this
+	 * does not run under @cpu's rq lock. It is sent when the task runs.
 	 */
 	if (is_effectively_pinned(taskc) && (taskc->pinned_cpu_id == -ENOENT)) {
 		taskc->pinned_cpu_id = cpu;
+		taskc->pinned_demand = READ_ONCE(taskc->util_est);
 		__sync_fetch_and_add(&cpuc->nr_pinned_tasks, 1);
+		__sync_fetch_and_add(&cpuc->cpuperf_pinned,
+				     taskc->pinned_demand);
 	}
 
 	/*
 	 * Enqueue the task to a DSQ.
+	 *
+	 * Note that we don't need to calculate p->scx.dsq_vtime again. It is
+	 * safe to trust the value, since lavd set it before the task was put
+	 * aside: ops.enqueue() computes it with calc_when_to_run() before
+	 * checking the throttle, and the REENQ path puts the task aside with
+	 * the vtime of its last enqueue, or the one lavd_enable() set if lavd
+	 * has not enqueued it yet. While the task is put aside, nothing else
+	 * writes it: the kernel lets only the scheduler that owns the task
+	 * change its vtime, and moving the task to another cgroup keeps it.
 	 */
 	dsq_id = get_target_dsq_id(p, cpuc, taskc);
 	scx_bpf_dsq_insert_vtime(p, dsq_id, p->scx.slice, p->scx.dsq_vtime, 0);
@@ -1340,7 +1364,6 @@ bool scan_dsq_for_ovflw_ext(u64 dsq_id, s32 cpu,
 			    struct bpf_cpumask *ovrflw)
 {
 	struct task_struct *p;
-	task_ctx *taskc;
 	s32 new_cpu;
 
 	/*
@@ -1406,11 +1429,9 @@ bool scan_dsq_for_ovflw_ext(u64 dsq_id, s32 cpu,
 		 * if the task can run on either active or overflow set,
 		 * try another task.
 		 */
-		taskc = find_task_ctx(p);
-		if(taskc &&
-		(!test_task_flag(taskc, LAVD_FLAG_IS_AFFINITIZED) ||
-		bpf_cpumask_intersects(cast_mask(active), p->cpus_ptr) ||
-		bpf_cpumask_intersects(cast_mask(ovrflw), p->cpus_ptr))) {
+		if (!is_affinitized(p) ||
+		    bpf_cpumask_intersects(cast_mask(active), p->cpus_ptr) ||
+		    bpf_cpumask_intersects(cast_mask(ovrflw), p->cpus_ptr)) {
 			bpf_task_release(p);
 			continue;
 		}
@@ -1441,6 +1462,7 @@ void BPF_STRUCT_OPS(lavd_dispatch, s32 cpu, struct task_struct *prev)
 	struct bpf_cpumask *active, *ovrflw;
 	task_ctx *taskc_prev = NULL;
 	bool try_consume = false;
+	struct cpdom_ctx *cpdomc;
 	struct cpu_ctx *cpuc;
 	int ret;
 
@@ -1537,7 +1559,7 @@ void BPF_STRUCT_OPS(lavd_dispatch, s32 cpu, struct task_struct *prev)
 		 */
 		taskc_prev = get_task_ctx(prev);
 		if (taskc_prev &&
-		    test_task_flag(taskc_prev, LAVD_FLAG_IS_AFFINITIZED) &&
+		    is_affinitized(prev) &&
 		    bpf_cpumask_test_cpu(cpu, prev->cpus_ptr) &&
 		    !bpf_cpumask_intersects(cast_mask(active), prev->cpus_ptr) &&
 		    !bpf_cpumask_intersects(cast_mask(ovrflw), prev->cpus_ptr)) {
@@ -1579,6 +1601,26 @@ void BPF_STRUCT_OPS(lavd_dispatch, s32 cpu, struct task_struct *prev)
 		try_consume = scan_dsq_for_ovflw_ext(
 				cpdom_to_turb_dsq(cpuc->cpdom_id),
 				cpu, cpuc, active, ovrflw);
+	}
+
+	/*
+	 * Only the domain's own CPUs consume its turbulent queue, and other
+	 * domains steal from its steady queue only while one of their CPUs
+	 * dispatches. So when none of this domain's CPUs is in either set,
+	 * tasks queued in it wait for nobody. Extend the overflow set with
+	 * this CPU to drain them.
+	 *
+	 * A single domain needs no check: core compaction keeps the active
+	 * set non-empty, and all of it lies in that domain.
+	 */
+	if (!try_consume && nr_cpdoms > 1 &&
+	    (cpdomc = MEMBER_VPTR(cpdom_ctxs, [cpuc->cpdom_id])) &&
+	    !READ_ONCE(cpdomc->nr_active_cpus) &&
+	    !READ_ONCE(cpdomc->nr_overflow_cpus) &&
+	    (scx_bpf_dsq_nr_queued(cpdom_to_dsq(cpuc->cpdom_id)) ||
+	     scx_bpf_dsq_nr_queued(cpdom_to_turb_dsq(cpuc->cpdom_id)))) {
+		ovrflw_test_and_set(ovrflw, cpu);
+		try_consume = true;
 	}
 
 	bpf_rcu_read_unlock();
@@ -1727,11 +1769,41 @@ void BPF_STRUCT_OPS(lavd_runnable, struct task_struct *p, u64 enq_flags)
 	}
 }
 
+/*
+ * Extra performance target for @taskc while it runs, on top of its demand
+ * @util. On a big.LITTLE machine, a task more performance-critical than
+ * average gets up to its demand again at the system's maximum, so that it
+ * finishes its burst sooner. Other tasks get none.
+ *
+ * Tasks just above the average are left out, and so are tasks whose runs
+ * end before a raised target reaches the clock.
+ */
+static __always_inline
+u32 calc_cpuperf_boost(task_ctx *taskc, u32 util)
+{
+	u32 avg, max, pc;
+
+	if (!have_little_core ||
+	    taskc->avg_runtime_wall < LAVD_CPUPERF_BOOST_MIN_RUN_NS) {
+		return 0;
+	}
+
+	avg = sys_stat.avg_perf_cri;
+	max = sys_stat.max_perf_cri;
+	pc = taskc->perf_cri;
+	if (max <= avg ||
+	    pc <= avg + ((max - avg) >> LAVD_CPUPERF_BOOST_BAR_SHIFT)) {
+		return 0;
+	}
+	return (u64)util * (min(pc, max) - avg) / (max - avg);
+}
+
 void BPF_STRUCT_OPS(lavd_running, struct task_struct *p)
 {
 	struct cpu_ctx *cpuc;
 	task_ctx *taskc;
 	u64 now = scx_bpf_now();
+	u32 util;
 
 	/*
 	 * lavd_running() may run on a CPU other than @p's: the kernel
@@ -1750,18 +1822,6 @@ void BPF_STRUCT_OPS(lavd_running, struct task_struct *p)
 
 	unaccount_queued_load(taskc);
 	unaccount_queued_load_pcpu(taskc);
-
-	/*
-	 * If the sched_ext core directly dispatched a task, calculating the
-	 * task's deadline and time slice was also skipped. In this case, we
-	 * set the deadline to the current logical lock.
-	 *
-	 * Note that this is necessary when the kernel does not support
-	 * SCX_OPS_ENQ_MIGRATION_DISABLED or SCX_OPS_ENQ_MIGRATION_DISABLED
-	 * is not turned on.
-	 */
-	if (p->scx.slice == SCX_SLICE_DFL)
-		scx_bpf_task_set_dsq_vtime(p, READ_ONCE(cur_logical_clk));
 
 	/*
 	 * Calculate the task's time slice here,
@@ -1785,9 +1845,32 @@ void BPF_STRUCT_OPS(lavd_running, struct task_struct *p)
 	clear_cpu_idle_state(cpuc, cpuc->cpu_id);
 
 	/*
-	 * Update this CPU's performance target from its utilization.
+	 * Send this CPU's performance target if it rose above the last one
+	 * sent: @p brought its own demand, or the sys_stat timer computed a
+	 * new one.
+	 *
+	 * The target normally follows this CPU's utilization history. If @p's
+	 * duty cycle is higher, use it instead, since the CPU's utilization
+	 * takes time to catch up with @p's demand. A pinned @p counted here
+	 * is left out of the pinned tasks' average, since its demand is
+	 * already in the floor.
+	 *
+	 * A drop is not sent here, so lowering the frequency lags. While the
+	 * CPU stays busy, ops.tick() sends the drop at the first tick past
+	 * the rate limit. Once the CPU goes idle, no tick runs, so the drop
+	 * waits for the sys_stat timer, up to one interval (10 ms).
+	 *
+	 * A performance-critical @p gets a boost on top of its demand. A
+	 * pinned @p is left out of the pinned average unboosted, so its boost
+	 * applies only while it runs.
 	 */
-	update_cpuperf_target(cpuc);
+	util = READ_ONCE(taskc->util_est);
+	WRITE_ONCE(cpuc->cpuperf_floor,
+		   min(util + calc_cpuperf_boost(taskc, util), LAVD_SCALE));
+	WRITE_ONCE(cpuc->cpuperf_floor_pinned,
+		   (taskc->pinned_cpu_id == cpuc->cpu_id) ?
+		   taskc->pinned_demand : 0);
+	send_cpuperf_target(cpuc, now, LAVD_CPUPERF_RISE);
 
 	/*
 	 * If there is a relevant introspection command with @p, process it.
@@ -1819,6 +1902,20 @@ void BPF_STRUCT_OPS(lavd_tick, struct task_struct *p)
 	}
 
 	now = scx_bpf_now();
+
+	/*
+	 * Resend the performance target once per schedutil rate limit, even
+	 * if it did not change. schedutil silently ignores a request that
+	 * arrives inside its rate limit, and the RT/DL/IRQ utilization it
+	 * adds to the target keeps changing, so a single send is not enough.
+	 * Do it before any early return below. @cpuc is @p's CPU, whose rq
+	 * the kernel holds here.
+	 *
+	 * The resend includes the pinned tasks waiting here, so it also
+	 * delivers a rise that ops.enqueue() could not send.
+	 */
+	send_cpuperf_target(cpuc, now, LAVD_CPUPERF_REFRESH);
+
 	account_task_runtime(p, taskc, cpuc, now, true);
 
 	/*
@@ -1860,6 +1957,14 @@ void BPF_STRUCT_OPS(lavd_stopping, struct task_struct *p, bool runnable)
 	}
 
 	update_stat_for_stopping(p, taskc, cpuc);
+
+	/* @p's demand no longer holds up its CPU's target. */
+	if (READ_ONCE(cpuc->cpuperf_floor)) {
+		WRITE_ONCE(cpuc->cpuperf_floor, 0);
+	}
+	if (READ_ONCE(cpuc->cpuperf_floor_pinned)) {
+		WRITE_ONCE(cpuc->cpuperf_floor_pinned, 0);
+	}
 }
 
 void BPF_STRUCT_OPS(lavd_quiescent, struct task_struct *p, u64 deq_flags)
@@ -1896,9 +2001,13 @@ void BPF_STRUCT_OPS(lavd_quiescent, struct task_struct *p, u64 deq_flags)
 		struct cpu_ctx *cpuc_pinned =
 			get_cpu_ctx_id(taskc->pinned_cpu_id);
 
-		if (cpuc_pinned)
+		if (cpuc_pinned) {
 			__sync_fetch_and_sub(&cpuc_pinned->nr_pinned_tasks, 1);
+			__sync_fetch_and_sub(&cpuc_pinned->cpuperf_pinned,
+					     taskc->pinned_demand);
+		}
 		taskc->pinned_cpu_id = -ENOENT;
+		taskc->pinned_demand = 0;
 	}
 
 	/*
@@ -1952,6 +2061,8 @@ unlock_out:
 	cpuc->prev_task_clk = scx_clock_task(cpu_id);
 	cpuc->prev_pelt_clk = scx_clock_pelt(cpu_id);
 	cpuc->avg_perf_factor = LAVD_SCALE;
+	cpuc->cpuperf_cur = LAVD_CPUPERF_UNSET;
+	cpuc->cpuperf_commit_clk = 0;
 	barrier();
 
 	cpuc->is_online = true;
@@ -2208,6 +2319,37 @@ void BPF_STRUCT_OPS(lavd_enable, struct task_struct *p)
 	}
 
 	taskc->svc_time_iwgt = READ_ONCE(cur_svc_time_iwgt);
+
+	/*
+	 * Overwrite the task's vtime with the current logical clock, so that
+	 * a garbage vtime cannot creep into lavd.
+	 *
+	 * A task can run before lavd enqueues it. While lavd attaches, the
+	 * kernel is in bypass mode and queues runnable tasks by itself
+	 * without calling ops.enqueue(), and a task already on a CPU is
+	 * switched over and reaches ops.running() with no enqueue at all.
+	 * Such a task still holds whatever vtime it had before.
+	 *
+	 * Before v7.2, the kernel keeps dsq_vtime when a task leaves a
+	 * scheduler, so that value comes from the previous scheduler and can
+	 * be close to U64_MAX. advance_cur_logical_clk() then moves the clock
+	 * up to it, where the clock freezes. From v7.2, the kernel resets
+	 * dsq_vtime to 0 instead. That cannot move the clock, but a task
+	 * ordered by it before lavd computes a deadline (e.g., put aside on
+	 * the cpu.max REENQ path and later inserted by enqueue_cb()) would
+	 * run ahead of every queued task.
+	 *
+	 * Note that this cannot be done in ops.init_task(): from v7.1, the
+	 * task is not yet attached to this scheduler there, and
+	 * scx_bpf_task_set_dsq_vtime() does nothing.
+	 *
+	 * This is fine for a task that is not queued by the kernel in bypass
+	 * mode. It goes through ops.enqueue() or a direct dispatch from
+	 * ops.select_cpu(), and both still overwrite its vtime with
+	 * calc_when_to_run(). A task that runs before that cannot move the
+	 * clock with this value, since the clock never goes backward.
+	 */
+	scx_bpf_task_set_dsq_vtime(p, READ_ONCE(cur_logical_clk));
 }
 
 
@@ -2282,6 +2424,7 @@ s32 BPF_STRUCT_OPS_SLEEPABLE(lavd_init_task, struct task_struct *p,
 
 	taskc->suggested_cpu_id = scx_bpf_task_cpu(p);
 	taskc->pinned_cpu_id = -ENOENT;
+	taskc->pinned_demand = 0;
 	WRITE_ONCE(taskc->queued_in_cpdom_id, LAVD_CPDOM_MAX_NR);
 	WRITE_ONCE(taskc->queued_on_cpu_id, -1);
 	taskc->pid = p->pid;
@@ -2587,7 +2730,8 @@ static s32 init_per_cpu_ctx(u64 now)
 		cpuc->prev_task_clk = scx_clock_task(cpu);
 		cpuc->prev_pelt_clk = scx_clock_pelt(cpu);
 		cpuc->avg_perf_factor = LAVD_SCALE;
-		cpuc->cpuperf_cur = SCX_CPUPERF_ONE;
+		cpuc->cpuperf_cur = LAVD_CPUPERF_UNSET;
+		update_cpufreq_rate_limit(cpuc);
 
 		sum_capacity += cpuc->max_capacity;
 
@@ -2831,6 +2975,7 @@ s32 BPF_STRUCT_OPS_SLEEPABLE(lavd_init)
 	err = init_per_cpu_ctx(now);
 	if (err)
 		return err;
+	warn_cpufreq_rate_limit_err();
 
 	/*
 	 * Initialize per-CPU DSQs.

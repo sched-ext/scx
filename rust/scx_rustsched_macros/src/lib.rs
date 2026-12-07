@@ -62,6 +62,14 @@ fn error(message: &str) -> TokenStream {
     format!("compile_error!({message:?});").parse().unwrap()
 }
 
+/// The `plugin::Callback` of `callback`: `SelectCid` for `select_cid`.
+fn variant(callback: &str) -> String {
+    callback
+        .split('_')
+        .map(|word| word[..1].to_ascii_uppercase() + &word[1..])
+        .collect()
+}
+
 /// The value of `key = value` in the attribute's arguments, as source.
 fn argument(arguments: &[TokenTree], key: &str) -> Option<String> {
     let mut index = 0;
@@ -102,6 +110,188 @@ fn parameters(list: TokenStream) -> usize {
     if any { count + 1 } else { 0 }
 }
 
+/// The type of `impl Name { ... }` and the functions of the block, as the
+/// name and how many parameters each has. The errors start after the
+/// attribute's name.
+fn callbacks_of(item: &TokenStream) -> Result<(String, Vec<(String, usize)>), String> {
+    let tokens: Vec<TokenTree> = item.clone().into_iter().collect();
+    // Past the block's own attributes, its documentation among them.
+    let mut start = 0;
+    while let (Some(TokenTree::Punct(hash)), Some(TokenTree::Group(attribute))) =
+        (tokens.get(start), tokens.get(start + 1))
+    {
+        if hash.as_char() != '#' || attribute.delimiter() != Delimiter::Bracket {
+            break;
+        }
+        start += 2;
+    }
+    let [
+        TokenTree::Ident(keyword),
+        TokenTree::Ident(ty),
+        TokenTree::Group(body),
+    ] = &tokens[start..]
+    else {
+        return Err(" goes on `impl Name { ... }`".into());
+    };
+    if keyword.to_string() != "impl" || body.delimiter() != Delimiter::Brace {
+        return Err(" goes on `impl Name { ... }`".into());
+    }
+    // The functions of the block: `fn name(...)`.
+    let body: Vec<TokenTree> = body.stream().into_iter().collect();
+    let mut functions = Vec::new();
+    for window in body.windows(3) {
+        if let [
+            TokenTree::Ident(keyword),
+            TokenTree::Ident(function),
+            TokenTree::Group(list),
+        ] = window
+        {
+            if keyword.to_string() == "fn" && list.delimiter() == Delimiter::Parenthesis {
+                functions.push((function.to_string(), parameters(list.stream())));
+            }
+        }
+    }
+    for (function, _) in &functions {
+        if !CALLBACKS.iter().any(|(callback, ..)| callback == function) {
+            return Err(format!(
+                ": `{function}` is not a callback this attribute knows"
+            ));
+        }
+    }
+    Ok((ty.to_string(), functions))
+}
+
+/// Declare a plugin, an object that replaces callbacks of the scheduler
+/// `host` when that is loaded: see scx_rustsched's `plugin` module.
+///
+/// ```ignore
+/// #[scx_rustsched::plugin(host = my_scheduler::MyScheduler, name = "fifo")]
+/// impl Fifo {
+///     fn enqueue(task: &Task, flags: EnqFlags) { ... }
+/// }
+/// ```
+///
+/// `host` is the type that implements `plugin::Host`, and `name` is what
+/// the plugin's parameters and counters are listed under. The block
+/// defines the callbacks to replace, among those the host offers. The
+/// attribute declares the type the block implements.
+///
+/// `fn init() -> Result<(), Error>` is the plugin's own and replaces
+/// nothing. The loader runs it once, in process context, when the scheduler
+/// is attached, and stops the scheduler if it fails. It is the place to set
+/// up a timer. A plugin with an `init()` needs no callback.
+#[proc_macro_attribute]
+pub fn plugin(arguments: TokenStream, item: TokenStream) -> TokenStream {
+    let arguments: Vec<TokenTree> = arguments.into_iter().collect();
+    for item in split(arguments.iter().cloned().collect()) {
+        match item.first() {
+            Some(TokenTree::Ident(key)) if matches!(key.to_string().as_str(), "host" | "name") => {}
+            Some(key) => {
+                return error(&format!(
+                    "#[plugin]: `{key}` is not an argument this attribute knows"
+                ));
+            }
+            None => {}
+        }
+    }
+    let Some(host) = argument(&arguments, "host") else {
+        return error("#[plugin] needs host = Type");
+    };
+    let Some(name) = argument(&arguments, "name") else {
+        return error("#[plugin] needs name = \"...\"");
+    };
+    let label = name.trim_matches('"');
+    if label.is_empty()
+        || !label
+            .bytes()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'_')
+    {
+        return error("#[plugin]: the name takes lower case letters, digits and `_`");
+    }
+    let (ty, functions) = match callbacks_of(&item) {
+        Ok(found) => found,
+        Err(message) => return error(&format!("#[plugin]{message}")),
+    };
+    if functions.is_empty() {
+        return error("#[plugin]: the block defines no callback and no init()");
+    }
+    let mut output = format!(
+        "pub struct {ty};
+         #[used]
+         #[unsafe(no_mangle)]
+         #[unsafe(link_section = \".scx.plugin\")]
+         pub static SCX_PLUGIN: ::scx_rustsched::plugin::PluginHeader =
+             ::scx_rustsched::plugin::plugin_header::<{host}>({name});\n"
+    );
+    let mut members = String::new();
+    for (callback, count) in &functions {
+        if callback == "init" {
+            if *count != 0 {
+                return error("#[plugin]: init() takes no parameters");
+            }
+            // The kernel refuses BTF of a function with an unnamed
+            // parameter.
+            output += &format!(
+                "#[unsafe(no_mangle)]
+                 #[unsafe(link_section = \"syscall\")]
+                 pub unsafe extern \"C\" fn scx_plugin_init(_context: *const u64) -> i32 {{
+                     ::scx_rustsched::sched::enter();
+                     let result: Result<(), ::scx_rustsched::sched::Error> = {ty}::init();
+                     ::scx_rustsched::sched::Ret::ret(result) as i32
+                 }}\n"
+            );
+            continue;
+        }
+        let (_, member, sleepable) = CALLBACKS
+            .iter()
+            .find(|(name, ..)| name == callback)
+            .expect("callbacks_of() checked the name");
+        let args = (0..*count)
+            .map(|i| format!("::scx_rustsched::sched::Arg::arg(context, {i})"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let section = if *sleepable {
+            "struct_ops.s"
+        } else {
+            "struct_ops"
+        };
+        let program = member.trim_start_matches("r#");
+        let variant = variant(callback);
+        members += &format!("{member}: scx_{callback},\n");
+        output += &format!(
+            "const _: () = assert!(
+                 ::scx_rustsched::plugin::offers::<{host}>(
+                     ::scx_rustsched::plugin::Callback::{variant},
+                 ),
+                 \"the host does not let plugins replace {callback}\",
+             );
+             #[unsafe(no_mangle)]
+             #[unsafe(link_section = \"{section}/{program}\")]
+             pub unsafe extern \"C\" fn scx_{callback}(context: *const u64) -> u64 {{
+                 ::scx_rustsched::sched::enter();
+                 unsafe {{ ::scx_rustsched::sched::Ret::ret({ty}::{callback}({args})) }}
+             }}\n"
+        );
+    }
+    // libbpf derives struct_ops verifier targets from this table. It is
+    // created but never populated or attached; only the host table is.
+    if !members.is_empty() {
+        output += &format!(
+            "::scx_rustsched::ops_map! {{
+                 plugin_ops: sched_ext_ops_cid in \".struct_ops.link\",
+                 name: b\"plugin\", flags: 0, timeout_ms: 0, dump_len: 0,
+                 {{ {members} }}
+             }}\n"
+        );
+    }
+    let mut output: TokenStream = match output.parse() {
+        Ok(output) => output,
+        Err(_) => return error("#[plugin]: could not generate the entry points"),
+    };
+    output.extend(item);
+    output
+}
+
 /// Declare a sched_ext scheduler from the callbacks of an `impl` block.
 ///
 /// ```ignore
@@ -132,8 +322,10 @@ fn parameters(list: TokenStream) -> usize {
 /// `idle_tracking = false` leaves the idle tracking to the scheduler,
 /// which then calls `cid_idle` itself from ops.init(), ops.update_idle()
 /// and ops.dispatch(), where it can skip the re-arm on the paths it knows
-/// leave the CID busy. The attribute declares the type the block
-/// implements.
+/// leave the CID busy. `plugin_host` names the type whose
+/// `plugin::Host` says which callbacks load-time plugins may replace; a
+/// scheduler without it takes none. The attribute declares the type the
+/// block implements.
 #[proc_macro_attribute]
 pub fn scheduler(arguments: TokenStream, item: TokenStream) -> TokenStream {
     let arguments: Vec<TokenTree> = arguments.into_iter().collect();
@@ -151,7 +343,7 @@ pub fn scheduler(arguments: TokenStream, item: TokenStream) -> TokenStream {
         .unwrap_or_else(|| "::scx_rustsched::slots::NoState".into());
     let cid = argument(&arguments, "cid_slot");
     // A misspelt argument would otherwise be dropped without a word.
-    const ARGUMENTS: [&str; 7] = [
+    const ARGUMENTS: [&str; 8] = [
         "name",
         "flags",
         "timeout_ms",
@@ -159,6 +351,7 @@ pub fn scheduler(arguments: TokenStream, item: TokenStream) -> TokenStream {
         "task_slot",
         "cid_slot",
         "idle_tracking",
+        "plugin_host",
     ];
     for item in split(arguments.iter().cloned().collect()) {
         match item.first() {
@@ -177,55 +370,24 @@ pub fn scheduler(arguments: TokenStream, item: TokenStream) -> TokenStream {
         Some(_) => return error("#[scheduler]: idle_tracking is true or false"),
     };
 
-    let tokens: Vec<TokenTree> = item.clone().into_iter().collect();
-    // Past the block's own attributes, its documentation among them.
-    let mut start = 0;
-    while let (Some(TokenTree::Punct(hash)), Some(TokenTree::Group(attribute))) =
-        (tokens.get(start), tokens.get(start + 1))
-    {
-        if hash.as_char() != '#' || attribute.delimiter() != Delimiter::Bracket {
-            break;
-        }
-        start += 2;
-    }
-    let tokens = &tokens[start..];
-    let (Some(TokenTree::Ident(keyword)), Some(TokenTree::Ident(ty)), Some(TokenTree::Group(body))) =
-        (tokens.first(), tokens.get(1), tokens.get(2))
-    else {
-        return error("#[scheduler] goes on `impl Name { ... }`");
+    let (ty, functions) = match callbacks_of(&item) {
+        Ok(found) => found,
+        Err(message) => return error(&format!("#[scheduler]{message}")),
     };
-    if keyword.to_string() != "impl" || body.delimiter() != Delimiter::Brace || tokens.len() != 3 {
-        return error("#[scheduler] goes on `impl Name { ... }`");
-    }
-    let ty = ty.to_string();
-
-    // The functions of the block: `fn name(...)`.
-    let body: Vec<TokenTree> = body.stream().into_iter().collect();
-    let mut functions = Vec::new();
-    for window in body.windows(3) {
-        if let [
-            TokenTree::Ident(keyword),
-            TokenTree::Ident(function),
-            TokenTree::Group(list),
-        ] = window
-        {
-            if keyword.to_string() == "fn" && list.delimiter() == Delimiter::Parenthesis {
-                functions.push((function.to_string(), parameters(list.stream())));
-            }
-        }
-    }
-    for (function, _) in &functions {
-        if !CALLBACKS.iter().any(|(callback, ..)| callback == function) {
-            return error(&format!(
-                "#[scheduler]: `{function}` is not a callback this attribute knows"
-            ));
-        }
-    }
     let defined = |member: &str| functions.iter().find(|(function, _)| function == member);
 
     let mut output = format!("pub struct {ty};\n");
     if let Some(cid) = &cid {
         output += &format!("::scx_rustsched::cid_slot!({cid});\n");
+    }
+    if let Some(host) = argument(&arguments, "plugin_host") {
+        output += &format!(
+            "#[used]
+             #[unsafe(no_mangle)]
+             #[unsafe(link_section = \".scx.host\")]
+             pub static SCX_PLUGIN_HOST: ::scx_rustsched::plugin::PluginHeader =
+                 ::scx_rustsched::plugin::host_header::<{host}>();\n"
+        );
     }
     // The members of the struct_ops map, and the same under the names a
     // kernel from before the cid form gives the cgroup callbacks.

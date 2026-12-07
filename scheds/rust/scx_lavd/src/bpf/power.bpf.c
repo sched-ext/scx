@@ -5,6 +5,7 @@
  */
 
 #include <scx/common.bpf.h>
+#include <scx/percpu.bpf.h>
 #include "intf.h"
 #include "lavd.bpf.h"
 #include "util.bpf.h"
@@ -20,6 +21,7 @@
 bool			have_turbo_core;
 bool			have_little_core;
 const volatile bool	is_smt_active;
+const volatile bool	have_symmetric_cpus; /* same capacity on all CPUs */
 
 /*
  * CPU properties
@@ -107,12 +109,11 @@ __hidden
 void update_effective_capacity(struct cpu_ctx *cpuc)
 {
 	/* WARNING: This should be called after updating cpuc->cur_util. */
-	extern struct cpufreq_policy *cpufreq_cpu_data __ksym;
 	extern const unsigned long hw_pressure __ksym __weak;
 
 	u16 capacity_policy = 0, capacity_observed;
 	unsigned long *p_pressure, pressure = 0;
-	struct cpufreq_policy **base, *policy;
+	struct cpufreq_policy *policy;
 	u32 mfo;
 	int cpu;
 
@@ -120,6 +121,13 @@ void update_effective_capacity(struct cpu_ctx *cpuc)
 	if (!cpuc || cpuc->cpu_id < 0 || cpuc->cpu_id >= nr_cpu_ids)
 		return;
 	cpu = cpuc->cpu_id;
+
+	/* Symmetric SMT CPUs in performance mode keep their max capacity. */
+	if (have_symmetric_cpus && is_smt_active &&
+	    power_mode == LAVD_PM_PERFORMANCE) {
+		cpuc->effective_capacity = cpuc->max_capacity;
+		return;
+	}
 
 	/*
 	 * Calculate the maximum capacity available at the moment which is
@@ -133,14 +141,12 @@ void update_effective_capacity(struct cpu_ctx *cpuc)
 	 */
 	capacity_policy = cpuc->max_capacity;
 
-	if (unlikely((base = (struct cpufreq_policy **)&cpufreq_cpu_data) &&
-	    (bpf_probe_read_kernel(&policy, sizeof(policy), base + cpu) == 0) &&
-	    policy)) {
+	if (unlikely(policy = cpu_cpufreq_policy(cpu))) {
 		u32 cpu_max = BPF_CORE_READ(policy, cpuinfo.max_freq);
 		u32 scaling_max = BPF_CORE_READ(policy, max);
 
 		if (cpu_max > 0 && scaling_max > 0)
-			capacity_policy = (capacity_policy * scaling_max) / cpu_max;
+			capacity_policy = ((u64)capacity_policy * scaling_max) / cpu_max;
 	}
 
 	if (unlikely(&hw_pressure &&
@@ -331,6 +337,47 @@ static int calc_nr_active_cpus(void)
 	return nr_cpu_ids;
 }
 
+/*
+ * Kick an idle CPU of @cpdom_id, a domain with queued tasks and no CPU in
+ * the active or overflow set. Without the kick, no CPU consumes them.
+ *
+ * Such a case can happen in the race below between concurrent ops.enqueue()
+ * and ops.dispatch(). The key reason is that the kernel defers the actual
+ * insert into the DSQ until ops.enqueue() returns. So CPU X finds the queue
+ * empty and goes idle, while CPU E saw X busy and did not kick it.
+ *
+ *   CPU E (enqueuer)                   CPU X (domain D, uncovered)
+ *   ----------------                   ---------------------------
+ *   ops.enqueue(p), targeting X        runs its last task
+ *     pick D's DSQ (insert deferred)
+ *     X's hint clear, no kick
+ *                                      ops.dispatch(): D's DSQs empty
+ *                                      ops.update_idle(true):
+ *                                        set X's hint
+ *                                        D's DSQs empty, no kick
+ *   direct_dispatch(): p in D's DSQ
+ *                                      idle with the hint set
+ *
+ * Nothing else kicks X afterwards. The sys_stat resync kicks only idle CPUs
+ * without the hint, core compaction kicks only CPUs in either set, and
+ * wakeups go to active CPUs, not to an uncovered domain.
+ */
+static void kick_uncovered_cpdom(u64 cpdom_id)
+{
+	struct bpf_cpumask *i_mask;
+	u32 cpu;
+
+	i_mask = MEMBER_VPTR(cpdom_idle_cpumask, [cpdom_id]);
+	if (!i_mask) {
+		return;
+	}
+
+	cpu = bpf_cpumask_first(cast_mask(i_mask));
+	if (cpu < nr_cpu_ids) {
+		scx_bpf_kick_cpu(cpu, SCX_KICK_IDLE);
+	}
+}
+
 __weak
 int do_core_compaction(void)
 {
@@ -468,6 +515,19 @@ int do_core_compaction(void)
 		WRITE_ONCE(cpdomc->nr_acpus_temp, 0);
 		WRITE_ONCE(cpdomc->cap_sum_active_cpus, cpdomc->cap_sum_temp);
 		WRITE_ONCE(cpdomc->cap_sum_temp, 0);
+
+		/*
+		 * A domain no CPU covers can hold a task that every idle CPU
+		 * of it missed. Kick one to drain it (see
+		 * kick_uncovered_cpdom() for the race).
+		 */
+		if (use_cpdom_dsq() &&
+		    nr_cpdoms > 1 && !cpdomc->nr_active_cpus &&
+		    !READ_ONCE(cpdomc->nr_overflow_cpus) &&
+		    (scx_bpf_dsq_nr_queued(cpdom_to_dsq(cpdom_id)) ||
+		     scx_bpf_dsq_nr_queued(cpdom_to_turb_dsq(cpdom_id)))) {
+			kick_uncovered_cpdom(cpdom_id);
+		}
 
 		if (cpdomc->nr_active_cpus)
 			nr_active_cpdoms++;
@@ -839,11 +899,18 @@ static __always_inline u32 scx_only_util(u32 total, u32 steal)
 	return (total > steal) ? (total - steal) : 0;
 }
 
+static __always_inline u64 get_cpufreq_rate_limit_ns(struct cpu_ctx *cpuc);
+
 __hidden
 int calc_cpuperf_target(struct cpu_ctx *cpuc)
 {
 	u32 max_util_wall, max_util_invr, cpuperf_target, cap;
 	u32 step, cur;
+
+	/* Nothing reads the target while schedutil does not govern the CPU. */
+	if (!get_cpufreq_rate_limit_ns(cpuc)) {
+		return 0;
+	}
 
 	/*
 	 * The CPU utilization decides the frequency. The bigger one between
@@ -906,22 +973,288 @@ int calc_cpuperf_target(struct cpu_ctx *cpuc)
 	return 0;
 }
 
-__hidden
-int update_cpuperf_target(struct cpu_ctx *cpuc)
-{
-	u32 cpuperf_target = cpuc->cpuperf_target;
+/*
+ * Per-CPU schedutil rate limit, in nanoseconds, as read by
+ * update_cpufreq_rate_limit(): at least 1 under schedutil, and ops.tick()
+ * resends the performance target once per this interval. 0 means the CPU is
+ * not governed by schedutil, so nothing reads the target and lavd does not
+ * send it.
+ */
+u64 cpufreq_rate_limit_ns[LAVD_CPU_ID_MAX];
 
+/*
+ * Assumptions below that turned out broken, reported once after init by
+ * warn_cpufreq_rate_limit_err().
+ */
+enum {
+	LAVD_CPUFREQ_ERR_KSYM	= 1 << 0, /* per-CPU cpufreq variables unresolved */
+	LAVD_CPUFREQ_ERR_CORE	= 1 << 1, /* cpufreq or schedutil field missing */
+	LAVD_CPUFREQ_ERR_HOOK	= 1 << 2, /* hook does not lead to the policy */
+};
+
+static u32 cpufreq_rate_limit_err;
+
+static __always_inline u64 cpufreq_rate_limit_broken(u32 err)
+{
+	if (!(READ_ONCE(cpufreq_rate_limit_err) & err)) {
+		__sync_fetch_and_or(&cpufreq_rate_limit_err, err);
+	}
+	return 1;
+}
+
+/*
+ * Shadow the schedutil structures omitted when vmlinux.h is generated
+ * without CONFIG_CPU_FREQ_GOV_SCHEDUTIL, along with struct update_util_data
+ * so the shadow definition does not depend on it being in vmlinux.h either.
+ * The ___local suffix matches these against the kernel types at load time.
+ */
+struct update_util_data___local {
+	void *func;
+} __attribute__((preserve_access_index));
+
+struct sugov_policy___local {
+	s64 freq_update_delay_ns;
+} __attribute__((preserve_access_index));
+
+struct sugov_cpu___local {
+	struct update_util_data___local update_util;
+	struct sugov_policy___local *sg_policy;
+} __attribute__((preserve_access_index));
+
+/*
+ * Read the CPU's schedutil rate limit, or 0 if schedutil does not govern it.
+ * This relies on kernel internals:
+ *
+ * - With schedutil built in, cpufreq_cpu_data and cpufreq_update_util_data
+ *   resolve.
+ * - The cpufreq and schedutil fields read below exist.
+ * - schedutil's hook is the update_util member of its struct sugov_cpu,
+ *   whose sg_policy is the policy's governor_data.
+ *
+ * If one breaks, the CPU resends its target at every tick, as if the rate
+ * limit were 1ns, and the broken assumption is recorded for a warning.
+ */
+static u64 read_schedutil_rate_limit_ns(s32 cpu)
+{
 	/*
-	 * Commit the target computed at the last sys_stat interval. This must
-	 * run on the target CPU itself, since schedutil ignores an update made
-	 * from a CPU outside the policy unless the cpufreq driver allows DVFS
-	 * from any CPU.
+	 * schedutil's governor, once a policy's governor has matched it by
+	 * name. There is only one, so later checks compare the pointer.
 	 */
-	if (cpuc->cpuperf_cur != cpuperf_target) {
-		scx_bpf_cpuperf_set(cpuc->cpu_id, cpuperf_target);
-		cpuc->cpuperf_cur = cpuperf_target;
+	static struct cpufreq_governor *schedutil_gov;
+	struct cpufreq_policy *policy;
+	struct update_util_data *hook;
+	struct cpufreq_governor *governor;
+	struct sugov_policy___local *sg_pol;
+	struct sugov_cpu___local *sg_cpu;
+	char name[sizeof("schedutil")];
+	s64 delay_ns;
+
+	/* Without schedutil, nothing reads the target. */
+	if (!bpf_core_type_exists(struct sugov_policy___local)) {
+		return 0;
+	}
+	if (!bpf_ksym_exists(&cpufreq_cpu_data) ||
+	    !bpf_ksym_exists(&cpufreq_update_util_data)) {
+		return cpufreq_rate_limit_broken(LAVD_CPUFREQ_ERR_KSYM);
+	}
+	if (!bpf_core_field_exists(struct cpufreq_policy, governor) ||
+	    !bpf_core_field_exists(struct cpufreq_policy, governor_data) ||
+	    !bpf_core_field_exists(struct cpufreq_governor, name) ||
+	    !bpf_core_field_exists(struct sugov_cpu___local, update_util) ||
+	    !bpf_core_field_exists(struct sugov_cpu___local, sg_policy) ||
+	    !bpf_core_field_exists(struct sugov_policy___local, freq_update_delay_ns)) {
+		return cpufreq_rate_limit_broken(LAVD_CPUFREQ_ERR_CORE);
 	}
 
+	/*
+	 * Whether schedutil governs the CPU is read from the policy, by
+	 * governor name, the same name sysfs shows. A driver that sets the
+	 * policy itself has no governor.
+	 */
+	policy = cpu_cpufreq_policy(cpu);
+	if (!policy) {
+		return 0;
+	}
+	governor = BPF_CORE_READ(policy, governor);
+	if (!governor) {
+		return 0;
+	}
+	if (governor != READ_ONCE(schedutil_gov)) {
+		if (bpf_core_read_str(name, sizeof(name), &governor->name) < 0 ||
+		    bpf_strncmp(name, sizeof(name), "schedutil")) {
+			return 0;
+		}
+		WRITE_ONCE(schedutil_gov, governor);
+	}
+
+	hook = cpu_cpufreq_update_util(cpu);
+	if (!hook) {
+		return 0;
+	}
+	sg_cpu = (void *)hook - bpf_core_field_offset(struct sugov_cpu___local, update_util);
+	sg_pol = BPF_CORE_READ(sg_cpu, sg_policy);
+	if (!sg_pol || (void *)sg_pol != BPF_CORE_READ(policy, governor_data)) {
+		return cpufreq_rate_limit_broken(LAVD_CPUFREQ_ERR_HOOK);
+	}
+
+	delay_ns = BPF_CORE_READ(sg_pol, freq_update_delay_ns);
+	if (delay_ns < 1) {
+		return 1;
+	}
+	return delay_ns;
+}
+
+/*
+ * Read @cpuc's schedutil rate limit into cpufreq_rate_limit_ns[]. This runs
+ * for every CPU at init, and for one CPU per sys_stat interval afterwards.
+ *
+ * While the rate limit is 0, the CPU's target is neither computed nor sent.
+ * When schedutil takes the CPU over, compute the target and void the last
+ * send, so the next ops.running() sends it.
+ */
+__hidden
+int update_cpufreq_rate_limit(struct cpu_ctx *cpuc)
+{
+	u32 cpu = cpuc->cpu_id;
+	u64 old, new;
+
+	if (cpu >= LAVD_CPU_ID_MAX) {
+		return 0;
+	}
+
+	old = READ_ONCE(cpufreq_rate_limit_ns[cpu]);
+	new = read_schedutil_rate_limit_ns(cpu);
+	WRITE_ONCE(cpufreq_rate_limit_ns[cpu], new);
+
+	if (!old && new) {
+		calc_cpuperf_target(cpuc);
+		WRITE_ONCE(cpuc->cpuperf_cur, LAVD_CPUPERF_UNSET);
+	}
+	return 0;
+}
+
+/*
+ * Refresh the rate limit of the next CPU in turn. Neither a governor switch
+ * nor a rate_limit_us write notifies anyone, so the values must be re-read.
+ * They rarely change, and the read misses on cache lines schedutil writes at
+ * every frequency update, so only one CPU is read per sys_stat interval. A
+ * change is picked up within nr_cpu_ids intervals.
+ */
+__hidden
+int update_next_cpufreq_rate_limit(void)
+{
+	static u32 cpufreq_rate_limit_next;
+	u32 cpu = cpufreq_rate_limit_next;
+	struct cpu_ctx *cpuc;
+
+	if (cpu >= nr_cpu_ids) {
+		cpu = 0;
+	}
+	cpufreq_rate_limit_next = cpu + 1;
+
+	cpuc = get_cpu_ctx_id(cpu);
+	if (cpuc) {
+		update_cpufreq_rate_limit(cpuc);
+	}
+	return 0;
+}
+
+/*
+ * Warn about the assumptions found broken while init read every CPU's rate
+ * limit, so a kernel change does not go unnoticed.
+ */
+__hidden
+int warn_cpufreq_rate_limit_err(void)
+{
+	u32 err = READ_ONCE(cpufreq_rate_limit_err);
+
+	if (err) {
+		bpf_printk("scx_lavd: WARNING: cannot read the schedutil rate limit "
+			   "(err=0x%x), resending the CPU performance target at "
+			   "every tick", err);
+	}
+	return 0;
+}
+
+static __always_inline u64 get_cpufreq_rate_limit_ns(struct cpu_ctx *cpuc)
+{
+	u32 cpu = cpuc->cpu_id;
+
+	if (cpu >= LAVD_CPU_ID_MAX) {
+		return 0;
+	}
+	return READ_ONCE(cpufreq_rate_limit_ns[cpu]);
+}
+
+/*
+ * Send @cpuc's performance target: the CPU's target from its utilization
+ * history, or the demand of the tasks that must run here if higher. Those are
+ * the running task plus the average demand of the other pinned tasks runnable
+ * here. schedutil silently drops a request inside its rate limit, so @mode
+ * decides when to send:
+ *
+ * - LAVD_CPUPERF_RISE (ops.running(), or ops.enqueue() of a pinned task):
+ *   only a rise. A drop waits for the next refresh, and an RT/DL task leaving
+ *   the CPU forces no send, since its dequeue already updates schedutil.
+ * - LAVD_CPUPERF_REFRESH (ops.tick()): once per rate limit, changed or not,
+ *   to retry dropped sends and track the RT/DL/IRQ load schedutil adds.
+ * - LAVD_CPUPERF_DECAY (sys_stat timer): an idle CPU's drop, since an idle
+ *   CPU runs neither op.
+ */
+__hidden
+int send_cpuperf_target(struct cpu_ctx *cpuc, u64 now, u32 mode)
+{
+	u64 rate_limit = get_cpufreq_rate_limit_ns(cpuc);
+	u32 step = LAVD_SCALE >> LAVD_CPUPERF_UP_SHIFT;
+	u32 demand, target, cur, nr, sum, own;
+	bool send;
+
+	if (!rate_limit) {
+		return 0;
+	}
+
+	/*
+	 * The pinned sum and count are read apart and may briefly disagree,
+	 * which only skews the target until the next send.
+	 */
+	demand = READ_ONCE(cpuc->cpuperf_floor);
+	nr = READ_ONCE(cpuc->nr_pinned_tasks);
+	sum = READ_ONCE(cpuc->cpuperf_pinned);
+	own = READ_ONCE(cpuc->cpuperf_floor_pinned);
+	if (own && nr) {
+		sum -= min(sum, own);
+		nr--;
+	}
+	if (nr) {
+		demand += sum / nr;
+	}
+
+	target = max(READ_ONCE(cpuc->cpuperf_target),
+		     min(round_up(demand, step), LAVD_SCALE));
+	cur = READ_ONCE(cpuc->cpuperf_cur);
+
+	switch (mode) {
+	case LAVD_CPUPERF_RISE:
+		send = (cur == LAVD_CPUPERF_UNSET) || (target > cur);
+		break;
+	case LAVD_CPUPERF_REFRESH:
+		send = time_delta(now, READ_ONCE(cpuc->cpuperf_commit_clk)) >=
+		       rate_limit;
+		break;
+	case LAVD_CPUPERF_DECAY:
+		send = cpuc->is_online && READ_ONCE(cpuc->idle_start_clk) &&
+		       ((cur == LAVD_CPUPERF_UNSET) || (target < cur));
+		break;
+	default:
+		send = false;
+		break;
+	}
+
+	if (send) {
+		scx_bpf_cpuperf_set(cpuc->cpu_id, target);
+		WRITE_ONCE(cpuc->cpuperf_cur, target);
+		WRITE_ONCE(cpuc->cpuperf_commit_clk, now);
+	}
 	return 0;
 }
 

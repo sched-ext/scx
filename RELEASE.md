@@ -38,6 +38,25 @@ This allows the scx developer to choose what dependencies you're getting, for
 example we might choose to select the same version of scx_utils as the dependency
 instead of an intermediate version from the monorepo.
 
+Build profiles are defined in the workspace's `Cargo.toml`, which is not
+published. A crate built from crates.io, including by `cargo install`, gets
+Cargo's built-in `release` profile, without the thin LTO of the workspace's
+`release`. To get the settings of the workspace's `release-dist` profile,
+set in the build environment:
+
+```
+export CARGO_PROFILE_RELEASE_LTO=fat
+export CARGO_PROFILE_RELEASE_CODEGEN_UNITS=1
+export CARGO_PROFILE_RELEASE_DEBUG=line-tables-only
+export CARGO_PROFILE_RELEASE_STRIP=none
+export CARGO_PROFILE_RELEASE_PANIC=unwind
+```
+
+A debug info flag that the distribution passes in `RUSTFLAGS` comes after
+the profile's and takes precedence over `DEBUG`. `STRIP=none` is what keeps
+that debug info: without it, Cargo strips debug info from a release build
+whose profile does not enable it, and the debug package ends up empty.
+
 ## Cutting a release
 
 This is guidance for sched_ext developers cutting a release. You need a lot of

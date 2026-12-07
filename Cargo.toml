@@ -7,48 +7,43 @@ members = [
     "rust/scx_rustsched_build",
     "rust/scx_rustsched_loader",
     "rust/scx_cargo",
+    "rust/scx_catalog",
     "rust/scx_raw_pmu",
-    "rust/scx_rustland_core",
     "rust/scx_stats",
     "rust/scx_stats/scx_stats_derive",
     "rust/scx_userspace_arena",
     "rust/scx_utils",
-    "scheds/rust/scx_beerland",
     "scheds/rust/scx_bpfland",
     "scheds/rust/scx_cake",
     "scheds/rust/scx_chaos",
     "scheds/rust/scx_cosmos",
     "scheds/rust/scx_eevdf",
-    "scheds/rust/scx_forge",
-    "scheds/rust/scx_flash",
     "scheds/rust/scx_lavd",
     "scheds/rust/scx_layered",
     "scheds/rust/scx_mitosis",
     "scheds/rust/scx_p2dq",
     "scheds/rust/scx_pandemonium",
-    "scheds/rust/scx_rustland",
     "scheds/rust/scx_rusty",
-    "scheds/rust/scx_tickless",
     "scheds/experimental/scx_flow",
     "scheds/experimental/scx_nitosis",
     "scheds/experimental/scx_mavd",
-    "scheds/experimental/scx_rlfifo",
     "scheds/experimental/scx_mlfq",
+    "scheds/experimental/scx_panda",
     "scheds/experimental/scx_reevdf",
     "scheds/experimental/scx_rburst",
     "scheds/experimental/scx_rlocal",
     "scheds/experimental/scx_rvtime",
     "tools/scx_characterize",
+    "tools/scxcli",
     "tools/scxtop",
     "tools/scxtui",
-    "tools/scx_forge_agent",
     "tools/vmlinux_docify",
     "tools/xtask",
 ]
 # The Rust BPF runtime and the BPF side of each scheduler on it are built
 # for a BPF target by the scheduler's build script, each a workspace of its
 # own.
-exclude = ["rust/scx_rustsched", "rust/scx_rustsched_macros", "scheds/experimental/scx_rburst/bpf", "scheds/experimental/scx_rlocal/bpf", "scheds/experimental/scx_rvtime/bpf", "scheds/experimental/scx_reevdf/bpf"]
+exclude = ["rust/scx_rustsched", "rust/scx_rustsched_macros", "scheds/experimental/scx_rburst/bpf", "scheds/experimental/scx_rlocal/bpf", "scheds/experimental/scx_rvtime/bpf", "scheds/experimental/scx_reevdf/bpf", "scheds/experimental/scx_reevdf/plugins/borrowing", "scheds/experimental/scx_reevdf/plugins/heartbeat", "scheds/experimental/scx_reevdf/plugins/virtual_llc"]
 resolver = "3"
 
 [profile.release]
@@ -67,6 +62,20 @@ inherits = "release"
 lto = false
 codegen-units = 32
 panic = "abort"
+
+# For distribution packages: the best code, kept debuggable. Debug info
+# stays in the binary for the distribution's tooling to split into a
+# debug package; strip = "none" also keeps debug info that comes from
+# RUSTFLAGS, which the implicit strip = "debuginfo" of a profile without
+# debug would remove. panic = "unwind" is what release already uses; it
+# is spelled out because Drop must run after a panic.
+[profile.release-dist]
+inherits = "release"
+lto = "fat"
+codegen-units = 1
+debug = "line-tables-only"
+strip = "none"
+panic = "unwind"
 
 [profile.ci]
 inherits = "dev"

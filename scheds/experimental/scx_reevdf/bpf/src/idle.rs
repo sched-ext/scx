@@ -51,6 +51,7 @@ use crate::{
     accounting::{
         ForkGroup, UTIL_HALF_LIFE_NS, fork_group_wins, time_before, wake_affine_weight, wake_wide,
     },
+    api::{Claim, Wakeup},
     cid_idle::{self, ANY_TIER, Kind, Scope},
     cids, load, pack, task,
     taskctx::{self, Context},
@@ -141,7 +142,7 @@ impl Wake {
 /// sibling placement prefers in its place where the threads of a core
 /// rank. Returns the CID claimed, or -1.
 #[inline(always)]
-fn take(task: &Task, cid: Cid) -> OptCid {
+pub(crate) fn take(task: &Task, cid: Cid) -> OptCid {
     if !cid.is_idle() || !cid_idle::allowed_by_mask(task, cid) {
         return OptCid::NONE;
     }
@@ -155,10 +156,12 @@ fn take(task: &Task, cid: Cid) -> OptCid {
 
 /// wake_affine_idle(): an idle waking CID, `this`, means the wakeup came
 /// from interrupt context. Returns `prev` if it is idle too, `this` if
-/// not, and -1 if `this` is not idle and the choice is still open.
+/// not, and -1 if `this` is not idle and the choice is still open. It is also
+/// open without a shared cache, or the interrupts of one node would gather
+/// every task they wake on it.
 #[inline(always)]
 fn wake_affine_idle(this: Cid, prev: Cid) -> OptCid {
-    if !this.is_idle() {
+    if !this.is_idle() || !this.same_idle_llc(prev) {
         return OptCid::NONE;
     }
     if prev.is_idle() {
@@ -228,6 +231,14 @@ pub fn asym_range(cid: Cid) -> u64 {
         return u64::from(node_nr) << 32 | u64::from(node_base);
     }
     u64::from(count) << 32
+}
+
+/// Does select_idle_capacity() replace the LLC scans around `target`?
+#[inline(always)]
+pub(crate) fn capacity_scan(target: Cid) -> bool {
+    tiers::asym_capacity()
+        && (tiers::sched_asym_capacity() || tiers::forced_asym_capacity())
+        && asym_range(target) != 0
 }
 
 /// Does `cid`'s asymmetric capacity domain, `range`, keep shared state of
@@ -300,7 +311,7 @@ fn wake_affine(task: &Task, state: &Context, prev: Cid, wake_flags: WakeFlags, n
         && waker.is_some_and(|waker| !task::exiting(waker));
     // A running CID with nothing queued is nr_running == 1: the waker
     // is about to sleep and hand it over.
-    if sync && dsq::nr_queued(Dsq::Local) == 0 && !this.has_queued() {
+    if sync && !this.is_idle() && dsq::nr_queued(Dsq::Local) == 0 && !this.has_queued() {
         return this;
     }
     if crate::NO_WA_WEIGHT.get() || prev.is_idle() {
@@ -334,7 +345,7 @@ fn wake_affine(task: &Task, state: &Context, prev: Cid, wake_flags: WakeFlags, n
 /// Does the task of `state` fit `cid`'s capacity, fits_capacity()? Always,
 /// unless placement follows capacity.
 #[inline(always)]
-fn task_fits(state: &Context, cid: Cid, now: u64) -> bool {
+pub(crate) fn task_fits(state: &Context, cid: Cid, now: u64) -> bool {
     !tiers::asym_capacity() || fits_capacity(load::task_util(state, now), cid)
 }
 
@@ -1023,6 +1034,8 @@ fn placed(cid: i32) -> Placement {
 }
 
 /// ops.select_cid() for a task with a context, select_task_rq_fair().
+/// `policy` may place a wakeup once its target is known, ahead of
+/// select_idle_sibling(). It returns the CID it claimed.
 #[inline(always)]
 pub fn select_cid(
     task: &Task,
@@ -1030,6 +1043,7 @@ pub fn select_cid(
     prev: Cid,
     wake_flags: WakeFlags,
     now: u64,
+    policy: impl FnOnce(&Wakeup<'_>) -> Option<Claim>,
 ) -> Placement {
     // The kernel leaves a sleeping task's CPU stale when its affinity
     // changes: start from a CID the task may run on.
@@ -1067,6 +1081,10 @@ pub fn select_cid(
     let target = wake_affine(task, state, prev, wake_flags, now);
     if !wake_flags.contains(WakeFlags::TTWU) {
         return Placement::Queued(target.raw());
+    }
+
+    if let Some(claim) = policy(&Wakeup::new(task, state, prev, target, now)) {
+        return Placement::Claimed(claim.cid().raw());
     }
 
     // select_idle_sibling(): the target itself, if idle.
@@ -1108,10 +1126,7 @@ pub fn select_cid(
     // select_idle_capacity(): with an asymmetric capacity domain around
     // the target, fair.c returns what it finds there, or the target,
     // and never runs the scans below.
-    if tiers::asym_capacity()
-        && (tiers::sched_asym_capacity() || tiers::forced_asym_capacity())
-        && asym_range(target) != 0
-    {
+    if capacity_scan(target) {
         let cid = select_idle_capacity(task, target, load::task_util(state, now));
         if cid < 0 {
             return Placement::Queued(target.raw());

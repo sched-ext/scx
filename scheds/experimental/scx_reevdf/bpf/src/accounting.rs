@@ -137,6 +137,41 @@ pub fn leave_delta(reference: u64, sum: u64, vtime: u64, weight: u64) -> u64 {
     vdiv(weight as i64 * distance, sum - weight) as u64
 }
 
+/// The first vruntime at which a running task of `weight`, last folded into
+/// a pack of weight `sum` at `vtime`, is no longer owed service,
+/// ineligible_vruntime(): one past the average of the other members, which
+/// is the reference it would leave behind and does not move as it runs.
+#[inline(always)]
+pub fn ineligible_vtime(reference: u64, sum: u64, vtime: u64, weight: u64) -> u64 {
+    reference
+        .wrapping_add(leave_delta(reference, sum, vtime, weight))
+        .wrapping_add(1)
+}
+
+/// Where the protection of a running task at `vtime` ends for a competitor
+/// asking for `slice`, update_protect_slice(): one such request past where
+/// the task has reached, or past `reference` if it is over-served, so that
+/// its debt comes off its protection.
+#[inline(always)]
+pub fn protect_limit(vtime: u64, reference: u64, slice: u64, weight: u64) -> u64 {
+    let from = if time_before(reference, vtime) {
+        reference
+    } else {
+        vtime
+    };
+    advance(from, slice, weight)
+}
+
+/// The end of a running task's protection, `protect`, as the task goes from
+/// `vtime` at weight `old` to `target` at `weight`, rescale_entity(). fair.c
+/// rescales both around the reference, so the distance between them scales
+/// by the same factor.
+#[inline(always)]
+pub fn protect_reweighted(protect: u64, vtime: u64, old: u64, target: u64, weight: u64) -> u64 {
+    let left = protect.wrapping_sub(vtime) as i64;
+    target.wrapping_add(vdiv(left * old as i64, weight) as u64)
+}
+
 /// The vruntime that leaves a task of `weight` with `lag` once it joins.
 ///
 /// Joining moves the reference toward the task, so the lag is inflated by

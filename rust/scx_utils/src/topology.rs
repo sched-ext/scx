@@ -243,9 +243,6 @@ pub struct Node {
     /// Skip indices to access lower level members easily.
     pub all_cores: BTreeMap<usize, Arc<Core>>,
     pub all_cpus: BTreeMap<usize, Arc<Cpu>>,
-
-    #[cfg(feature = "gpu-topology")]
-    pub gpus: BTreeMap<GpuIndex, Gpu>,
 }
 
 /// Source used to reconstruct scheduler-domain policy.
@@ -276,6 +273,9 @@ const NUMA_RECLAIM_DISTANCE: usize = 30;
 #[derive(Debug)]
 pub struct Topology {
     pub nodes: BTreeMap<usize, Node>,
+    /// Nodes without online CPUs, such as GPU or CXL memory nodes, that
+    /// split_cpuless_nodes() moved out of `nodes`.
+    pub cpuless_nodes: BTreeMap<usize, Node>,
     /// Cpumask all CPUs in the system.
     pub span: Cpumask,
     /// True if SMT is enabled in the system, false otherwise.
@@ -291,6 +291,10 @@ pub struct Topology {
     // reconstructed from these live masks and the same topology inputs used
     // by the kernel. If schedstat is unavailable, topology masks are used.
     sched_domains: OnceLock<Option<BTreeMap<usize, Vec<Cpumask>>>>,
+
+    // GPUs by NUMA node ID, probed on the first gpus() call.
+    #[cfg(feature = "gpu-topology")]
+    gpus: OnceLock<BTreeMap<usize, Vec<Gpu>>>,
 }
 
 impl Topology {
@@ -348,12 +352,15 @@ impl Topology {
 
         Ok(Topology {
             nodes,
+            cpuless_nodes: BTreeMap::new(),
             span,
             smt_enabled: is_smt_active().unwrap_or(false),
             all_llcs: topo_llcs,
             all_cores: topo_cores,
             all_cpus: topo_cpus,
             sched_domains: OnceLock::new(),
+            #[cfg(feature = "gpu-topology")]
+            gpus: OnceLock::new(),
         })
     }
 
@@ -428,16 +435,31 @@ impl Topology {
         Self::with_virt_llcs(nr_cores_per_vllc)
     }
 
-    /// Get a vec of all GPUs on the hosts.
+    /// Move nodes without online CPUs from `nodes` to `cpuless_nodes`, so
+    /// that schedulers sizing per-node state from `nodes` only see nodes
+    /// that can run tasks.
+    pub fn split_cpuless_nodes(&mut self) {
+        let (cpu_nodes, cpuless_nodes) = std::mem::take(&mut self.nodes)
+            .into_iter()
+            .partition(|(_, node)| !node.all_cpus.is_empty());
+        self.nodes = cpu_nodes;
+        self.cpuless_nodes.extend(cpuless_nodes);
+    }
+
+    /// Get all GPUs on the nodes of this topology, keyed by `GpuIndex`.
+    ///
+    /// GPUs are probed on the first call and cached. Probing initializes
+    /// NVML, which can wake a runtime-suspended dGPU, so only call this
+    /// when GPU information is needed.
     #[cfg(feature = "gpu-topology")]
     pub fn gpus(&self) -> BTreeMap<GpuIndex, &Gpu> {
-        let mut gpus = BTreeMap::new();
-        for node in self.nodes.values() {
-            for (idx, gpu) in &node.gpus {
-                gpus.insert(*idx, gpu);
-            }
-        }
-        gpus
+        self.gpus
+            .get_or_init(create_gpus)
+            .iter()
+            .filter(|(node_id, _)| self.nodes.contains_key(*node_id))
+            .flat_map(|(_, gpus)| gpus)
+            .map(|gpu| (gpu.index, gpu))
+            .collect()
     }
 
     /// Returns whether the Topology has a hybrid architecture of big and little cores.
@@ -743,8 +765,9 @@ fn smallest_full_capacity_span(domains: &[Cpumask], capacities: &BTreeMap<usize,
  ******************************************************/
 /// TopoCtx is a helper struct used to build a topology.
 struct TopoCtx {
-    /// Mapping of NUMA node core ids
-    node_core_kernel_ids: BTreeMap<(usize, usize, usize), usize>,
+    /// Mapping of (NUMA node, lowest CPU in core_cpus_list) to internal core IDs.
+    /// The CPU ID is used if core_cpus_list is unavailable.
+    node_core_kernel_ids: BTreeMap<(usize, usize), usize>,
     /// Mapping of NUMA node LLC ids
     node_llc_kernel_ids: BTreeMap<(usize, usize, usize), usize>,
     /// Mapping of L2 ids
@@ -768,7 +791,7 @@ impl TopoCtx {
     }
 }
 
-fn cpus_online() -> Result<Cpumask> {
+pub(crate) fn cpus_online() -> Result<Cpumask> {
     let path = format!("{}/sys/devices/system/cpu/online", *ROOT_PREFIX);
     let online = std::fs::read_to_string(path)?;
     Cpumask::from_cpulist(&online)
@@ -852,6 +875,17 @@ fn create_insert_cpu(
     let package_id = read_from_file(&top_path.join("physical_package_id"))?;
     let cluster_id = read_from_file(&top_path.join("cluster_id"))?;
 
+    // Using cluster_id would resolve ARM64 core_id collisions across clusters,
+    // but on x86 it reflects L2 cache sharing rather than the kernel's SMT
+    // group (and can split SMT siblings under certain hypervisors). Key by the
+    // lowest CPU in the kernel's SMT sibling mask (core_cpus_list) instead,
+    // falling back to the CPU ID if the mask is missing.
+    let core_key = read_from_file::<String>(&top_path.join("core_cpus_list"))
+        .ok()
+        .and_then(|cpulist| read_cpulist(&cpulist).ok())
+        .and_then(|cpus| cpus.into_iter().min())
+        .unwrap_or(id);
+
     // Evaluate L2, L3 and LLC cache IDs.
     //
     // Use ID 0 if we fail to detect the cache hierarchy. This seems to happen on certain SKUs, so
@@ -922,7 +956,7 @@ fn create_insert_cpu(
     let num_cores = topo_ctx.node_core_kernel_ids.len();
     let core_id = topo_ctx
         .node_core_kernel_ids
-        .entry((node.id, package_id, core_kernel_id))
+        .entry((node.id, core_key))
         .or_insert(num_cores);
 
     let core = llc_mut.cores.entry(*core_id).or_insert(Arc::new(Core {
@@ -1234,21 +1268,9 @@ fn create_default_node(
         distance: vec![],
         llcs: BTreeMap::new(),
         span: Cpumask::new(),
-        #[cfg(feature = "gpu-topology")]
-        gpus: BTreeMap::new(),
         all_cores: BTreeMap::new(),
         all_cpus: BTreeMap::new(),
     };
-
-    #[cfg(feature = "gpu-topology")]
-    {
-        let system_gpus = create_gpus();
-        if let Some(gpus) = system_gpus.get(&0) {
-            for gpu in gpus {
-                node.gpus.insert(gpu.index, gpu.clone());
-            }
-        }
-    }
 
     let path = format!("{}/sys/devices/system/cpu", *ROOT_PREFIX);
     if !Path::new(&path).exists() {
@@ -1277,9 +1299,6 @@ fn create_numa_nodes(
 ) -> Result<BTreeMap<usize, Node>> {
     let mut nodes = BTreeMap::<usize, Node>::new();
     let mut next_virt_llc_id = 0;
-
-    #[cfg(feature = "gpu-topology")]
-    let system_gpus = create_gpus();
 
     let path = format!("{}/sys/devices/system/node/node*", *ROOT_PREFIX);
     let numa_paths = glob(&path)?;
@@ -1316,19 +1335,7 @@ fn create_numa_nodes(
 
             all_cores: BTreeMap::new(),
             all_cpus: BTreeMap::new(),
-
-            #[cfg(feature = "gpu-topology")]
-            gpus: BTreeMap::new(),
         };
-
-        #[cfg(feature = "gpu-topology")]
-        {
-            if let Some(gpus) = system_gpus.get(&node_id) {
-                for gpu in gpus {
-                    node.gpus.insert(gpu.index, gpu.clone());
-                }
-            }
-        }
 
         let cpu_pattern = numa_path.join("cpu[0-9]*");
         let cpu_paths = glob(cpu_pattern.to_string_lossy().as_ref())?;
@@ -1465,8 +1472,6 @@ pub mod testutils {
             span,
             all_cores: BTreeMap::new(), // filled by instantiate()
             all_cpus: BTreeMap::new(),  // filled by instantiate()
-            #[cfg(feature = "gpu-topology")]
-            gpus: BTreeMap::new(),
         }
     }
 
