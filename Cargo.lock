@@ -3319,6 +3319,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "itertools"
+version = "0.15.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "8b4baf93f58d4425749ca49a51c50ebab072c5df6994d08fed93541c331481dc"
+dependencies = [
+ "either",
+]
+
+[[package]]
 name = "itoa"
 version = "1.0.19"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4238,9 +4247,9 @@ checksum = "6aa2c4e539b869820a2b82e1aef6ff40aa85e65decdd5185e83fb4b1249cd00f"
 
 [[package]]
 name = "nvml-wrapper"
-version = "0.12.1"
+version = "0.13.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f049ae562349fefb8e837eb15443da1e7c6dcbd8a11f52a228f92220c2e5c85e"
+checksum = "d164abbde0b3c03edb9edb9cb8d31a7f5b79015c692b7c771f6e0840e9106b9f"
 dependencies = [
  "bitflags 2.13.2",
  "libloading",
@@ -4252,9 +4261,9 @@ dependencies = [
 
 [[package]]
 name = "nvml-wrapper-sys"
-version = "0.9.1"
+version = "0.10.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6b4d594420fcda43b1c2c4bd44d48974aa3c7a9ab2cbf10dc18e35265767bf0b"
+checksum = "5d2079f4c9b6d2170bfb71c6355734ead6c47da75c179847395c31f9f2f66ede"
 dependencies = [
  "libloading",
 ]
@@ -5383,9 +5392,9 @@ checksum = "cf54715a573b99ac80df0bc206da022bcd442c974952c7b9720069370852e21f"
 
 [[package]]
 name = "ruzstd"
-version = "0.8.3"
+version = "0.9.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a7c1c839d570d835527c9a5e4db7cb2198683a988cb9d7293fc8674e6bd58fc8"
+checksum = "69e4ce4a039f42bf25920b95667e4d789e98749ab11bbb8d2c2936f788421bb5"
 dependencies = [
  "twox-hash",
 ]
@@ -5568,7 +5577,7 @@ dependencies = [
  "libbpf-rs 0.27.2",
  "libc",
  "log",
- "nix 0.31.4",
+ "nix 0.32.0",
  "scx_arena",
  "scx_cargo",
  "scx_p2dq",
@@ -5668,10 +5677,10 @@ dependencies = [
  "ctrlc",
  "gpoint",
  "hex",
- "itertools 0.14.0",
+ "itertools 0.15.0",
  "libbpf-rs 0.27.2",
  "libc",
- "nix 0.31.4",
+ "nix 0.32.0",
  "plain",
  "scx_arena",
  "scx_cargo",
@@ -5701,7 +5710,7 @@ dependencies = [
  "lazy_static",
  "libbpf-rs 0.27.2",
  "libc",
- "nix 0.31.4",
+ "nix 0.32.0",
  "nvml-wrapper",
  "once_cell",
  "plain",
@@ -5733,10 +5742,10 @@ dependencies = [
  "ctrlc",
  "gpoint",
  "hex",
- "itertools 0.14.0",
+ "itertools 0.15.0",
  "libbpf-rs 0.27.2",
  "libc",
- "nix 0.31.4",
+ "nix 0.32.0",
  "plain",
  "scx_arena",
  "scx_cargo",
@@ -5763,7 +5772,7 @@ dependencies = [
  "lazy_static",
  "libbpf-rs 0.27.2",
  "libc",
- "nix 0.31.4",
+ "nix 0.32.0",
  "regex",
  "scx_cargo",
  "scx_stats",
@@ -5809,7 +5818,7 @@ dependencies = [
  "lazy_static",
  "libbpf-rs 0.27.2",
  "libc",
- "nix 0.31.4",
+ "nix 0.32.0",
  "scx_arena",
  "scx_cargo",
  "scx_stats",
@@ -6045,7 +6054,7 @@ dependencies = [
  "libbpf-rs 0.27.2",
  "libc",
  "log",
- "nix 0.31.4",
+ "nix 0.32.0",
  "num",
  "nvml-wrapper",
  "nvml-wrapper-sys",
@@ -6091,7 +6100,7 @@ dependencies = [
  "libc",
  "log",
  "log-panics",
- "nix 0.31.4",
+ "nix 0.32.0",
  "num-format",
  "perfetto_protos",
  "plain",
