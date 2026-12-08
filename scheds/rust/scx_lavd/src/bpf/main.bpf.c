@@ -923,6 +923,7 @@ s32 BPF_STRUCT_OPS(lavd_select_cpu, struct task_struct *p, s32 prev_cpu,
 			    (cgroup_throttled(p, ictx.taskc, false) == -EAGAIN))
 				goto out;
 			scx_bpf_task_set_dsq_vtime(p, calc_when_to_run(p, ictx.taskc));
+			reset_task_flag(ictx.taskc, LAVD_FLAG_SLICE_CALCULATED);
 			scx_bpf_task_set_slice(p, LAVD_SLICE_MAX_NS_DFL);
 			account_queued_load(ictx.taskc, cpuc->cpdom_id);
 			account_queued_load_pcpu(ictx.taskc,
@@ -1031,6 +1032,7 @@ void BPF_STRUCT_OPS(lavd_enqueue, struct task_struct *p, u64 enq_flags)
 		reset_task_flag(taskc, LAVD_FLAG_IS_WAKEUP);
 
 	scx_bpf_task_set_dsq_vtime(p, calc_when_to_run(p, taskc));
+	reset_task_flag(taskc, LAVD_FLAG_SLICE_CALCULATED);
 	scx_bpf_task_set_slice(p, LAVD_SLICE_MIN_NS_DFL);
 
 	/*
@@ -1269,6 +1271,7 @@ int enqueue_cb(struct task_struct __arg_trusted *p, task_ctx *taskc)
 	 * writes it: the kernel lets only the scheduler that owns the task
 	 * change its vtime, and moving the task to another cgroup keeps it.
 	 */
+	reset_task_flag(taskc, LAVD_FLAG_SLICE_CALCULATED);
 	dsq_id = get_target_dsq_id(p, cpuc, taskc);
 	scx_bpf_dsq_insert_vtime(p, dsq_id, p->scx.slice, p->scx.dsq_vtime, 0);
 	account_queued_load(taskc, cpuc->cpdom_id);
@@ -1341,6 +1344,7 @@ void consume_prev(struct task_struct *prev, task_ctx *taskc_prev, struct cpu_ctx
 	 * Refill the time slice.
 	 */
 	scx_bpf_task_set_slice(prev, calc_time_slice(taskc_prev, cpuc));
+	set_task_flag(taskc_prev, LAVD_FLAG_SLICE_CALCULATED);
 
 	/*
 	 * Reset prev task's lock and futex boost count
@@ -1824,10 +1828,15 @@ void BPF_STRUCT_OPS(lavd_running, struct task_struct *p)
 	unaccount_queued_load_pcpu(taskc);
 
 	/*
-	 * Calculate the task's time slice here,
-	 * as it depends on the system load.
+	 * Calculate a new slice after enqueue. A higher-priority class can
+	 * preempt and resume this task without a new enqueue, or bounce it
+	 * through SCX_ENQ_REENQ. Keep the kernel's remaining slice in both
+	 * cases, so repeated RT/DL preemption cannot prevent it from expiring.
 	 */
-	scx_bpf_task_set_slice(p, calc_time_slice(taskc, cpuc));
+	if (!test_task_flag(taskc, LAVD_FLAG_SLICE_CALCULATED)) {
+		scx_bpf_task_set_slice(p, calc_time_slice(taskc, cpuc));
+		set_task_flag(taskc, LAVD_FLAG_SLICE_CALCULATED);
+	}
 
 	/*
 	 * Update the current logical clock.
@@ -2429,6 +2438,7 @@ s32 BPF_STRUCT_OPS_SLEEPABLE(lavd_init_task, struct task_struct *p,
 	WRITE_ONCE(taskc->queued_on_cpu_id, -1);
 	taskc->pid = p->pid;
 	taskc->cgrp_id = args->cgroup->kn->id;
+	reset_task_flag(taskc, LAVD_FLAG_SLICE_CALCULATED);
 
 	/* Per-CPU warmth is task+CPU private -- never inherit it. */
 	taskc->cpu_heat = 0;
