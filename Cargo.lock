@@ -6043,7 +6043,6 @@ dependencies = [
  "serde",
  "sscanf",
  "tar",
- "tracing",
  "zbus",
 ]
 
