@@ -315,13 +315,13 @@ impl<'a> App<'a> {
 
         let mut stats_client = StatsClient::new();
         let stats_socket_path = config.stats_socket_path();
-        if !stats_socket_path.is_empty() {
-            stats_client = stats_client.set_path(stats_socket_path);
+        if let Some(path) = stats_socket_path {
+            stats_client = stats_client.set_path(path);
         }
         stats_client = stats_client.connect(None).unwrap_or_else(|_| {
             let mut client = StatsClient::new();
-            if !stats_socket_path.is_empty() {
-                client = client.set_path(stats_socket_path);
+            if let Some(path) = stats_socket_path {
+                client = client.set_path(path);
             }
             client
         });
@@ -583,14 +583,14 @@ impl<'a> App<'a> {
 
         let mut stats_client = StatsClient::new();
         let stats_socket_path = config.stats_socket_path();
-        if !stats_socket_path.is_empty() {
-            stats_client = stats_client.set_path(stats_socket_path);
+        if let Some(path) = stats_socket_path {
+            stats_client = stats_client.set_path(path);
         }
         // In non-BPF mode, stats client connection may fail, so we handle it gracefully
         stats_client = stats_client.connect(None).unwrap_or_else(|_| {
             let mut client = StatsClient::new();
-            if !stats_socket_path.is_empty() {
-                client = client.set_path(stats_socket_path);
+            if let Some(path) = stats_socket_path {
+                client = client.set_path(path);
             }
             client
         });
@@ -1113,9 +1113,10 @@ impl<'a> App<'a> {
 
     /// Reloads stats client
     fn reload_stats_client(&mut self) -> Result<()> {
-        let stats_socket_path = self.config.stats_socket_path();
         let mut new_client = StatsClient::new();
-        new_client = new_client.set_path(stats_socket_path);
+        if let Some(path) = self.config.stats_socket_path() {
+            new_client = new_client.set_path(path);
+        }
         new_client = new_client.connect(None)?;
         if let Some(client_ref) = &self.stats_client {
             let mut client = client_ref.blocking_lock();

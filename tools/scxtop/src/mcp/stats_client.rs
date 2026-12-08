@@ -10,18 +10,14 @@ use serde_json::Value as JsonValue;
 use std::sync::Arc;
 use std::sync::RwLock;
 
-/// Default path for scheduler stats socket
-const DEFAULT_STATS_SOCKET_PATH: &str = "/var/run/scx/root/stats";
-
 /// Thread-safe wrapper for stats client
 pub struct SharedStatsClient {
     inner: Arc<RwLock<Option<StatsClient>>>,
-    socket_path: String,
+    socket_path: Option<String>,
 }
 
 impl SharedStatsClient {
     pub fn new(socket_path: Option<String>) -> Self {
-        let socket_path = socket_path.unwrap_or_else(|| DEFAULT_STATS_SOCKET_PATH.to_string());
         Self {
             inner: Arc::new(RwLock::new(None)),
             socket_path,
@@ -30,12 +26,17 @@ impl SharedStatsClient {
 
     /// Try to connect to the scheduler's stats socket
     pub fn connect(&self) -> Result<()> {
-        let client = StatsClient::new()
-            .set_path(&self.socket_path)
-            .connect(None)?;
+        let mut client = StatsClient::new();
+        if let Some(path) = &self.socket_path {
+            client = client.set_path(path);
+        }
+        let client = client.connect(None)?;
         let mut inner = self.inner.write().unwrap();
         *inner = Some(client);
-        debug!("Connected to stats socket at {}", self.socket_path);
+        debug!(
+            "Connected to stats socket at {}",
+            self.socket_path.as_deref().unwrap_or("<default>")
+        );
         Ok(())
     }
 
