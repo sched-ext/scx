@@ -33,7 +33,7 @@ tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt", "parking_lot", "tracing-log"] }
 once_cell = "1"
 plain = "0.2"
-walkdir = "2"
+walkdir = "3"
 nvml-wrapper = "0.13"
 nix = { version = "0.32", features = ["sched"] }
 sysinfo = "0.38"
