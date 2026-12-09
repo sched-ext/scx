@@ -177,6 +177,16 @@ struct Opts {
     #[clap(short = 'f', long, action = clap::ArgAction::SetTrue)]
     disable_cpufreq: bool,
 
+    /// cpufreq headroom percentage for proportional frequency scaling.
+    ///
+    /// Applied as: freq = util * (cluster_capacity/max) * (headroom/100).
+    /// 100 = no headroom (exact proportional tracking).
+    /// 110 = 1.10x headroom (default, closer to EEVDF on heterogeneous SoCs).
+    /// 125 = 1.25x headroom (schedutil default, good for symmetric SoCs).
+    /// Higher values reduce frequency lag at the cost of more power.
+    #[clap(long, default_value = "110", value_parser = clap::value_parser!(u64).range(100..=200))]
+    cpufreq_headroom_pct: u64,
+
     /// Enable flat idle CPU scanning.
     ///
     /// This option can help reducing some overhead when trying to allocate idle CPUs and it can be
@@ -599,6 +609,14 @@ impl<'a> Scheduler<'a> {
         rodata.slice_ns = opts.slice_us * 1000;
         rodata.slice_lag = opts.slice_lag_us * 1000;
         rodata.cpufreq_enabled = !opts.disable_cpufreq;
+        rodata.cpufreq_headroom_pct = opts.cpufreq_headroom_pct;
+        if opts.cpufreq_headroom_pct != 110 {
+            info!(
+                "cpufreq headroom: {}% ({}x)",
+                opts.cpufreq_headroom_pct,
+                opts.cpufreq_headroom_pct as f64 / 100.0
+            );
+        }
         rodata.flat_idle_scan = opts.flat_idle_scan;
         rodata.smt_enabled = smt_enabled;
         rodata.numa_enabled = numa_enabled;

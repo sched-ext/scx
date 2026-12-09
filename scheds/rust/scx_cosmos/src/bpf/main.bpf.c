@@ -98,6 +98,15 @@ const volatile bool all_cpus_same_capacity = false;
 const volatile bool cpufreq_enabled = true;
 
 /*
+ * cpufreq headroom percentage (100 = no headroom, 125 = 1.25x like schedutil).
+ * Applied as: freq = util * cap/max * headroom/100
+ * Default 110 (1.10x) — lower than schedutil's 1.25x, closer to EEVDF on
+ * heterogeneous SoCs where medium cluster frequency should stay low.
+ * Tunable via --cpufreq-headroom-pct CLI flag.
+ */
+const volatile u64 cpufreq_headroom_pct = 110;
+
+/*
  * Enable NUMA optimizations.
  */
 const volatile bool numa_enabled;
@@ -457,6 +466,7 @@ static void update_cpufreq(s32 cpu)
 {
 	struct cpu_ctx *cctx;
 	u64 perf_lvl;
+	u64 cap, headroom;
 
 	if (!cpufreq_enabled)
 		return;
@@ -466,14 +476,35 @@ static void update_cpufreq(s32 cpu)
 		return;
 
 	/*
-	 * Apply target performance level to the cpufreq governor.
+	 * Proportional frequency tracking with tunable headroom.
+	 *
+	 * Formula: freq = util * (cap / SCX_CPUPERF_ONE) * (headroom / 100)
+	 *
+	 * headroom_pct=100: no headroom (exact proportional)
+	 * headroom_pct=110: 1.10x (default, closer to EEVDF on hetero SoCs)
+	 * headroom_pct=125: 1.25x (schedutil default, good for symmetric SoCs)
+	 *
+	 * Inline bounds check: is_cpu_valid() is defined later in this file.
 	 */
-	if (cctx->perf_lvl >= CPUFREQ_HIGH_THRESH)
-		perf_lvl = SCX_CPUPERF_ONE;
-	else if (cctx->perf_lvl <= CPUFREQ_LOW_THRESH)
-		perf_lvl = SCX_CPUPERF_ONE / 2;
-	else
-		perf_lvl = cctx->perf_lvl;
+	if (cpu < 0 || (u64)cpu >= MIN(nr_cpu_ids, MAX_CPUS))
+		return;
+	cap = cpu_capacity[cpu];
+	if (cap == 0)
+		cap = SCX_CPUPERF_ONE;
+
+	headroom = cpufreq_headroom_pct;
+	if (headroom < 100)
+		headroom = 100;
+	if (headroom > 200)
+		headroom = 200;
+
+	/* Proportional with headroom: util * cap/max * headroom/100 */
+	perf_lvl = (cctx->perf_lvl * cap) / SCX_CPUPERF_ONE;
+	perf_lvl = MIN((perf_lvl * headroom) / 100, SCX_CPUPERF_ONE);
+
+	/* Minimum floor: never go below 1/16 of max to avoid stalls */
+	if (perf_lvl < SCX_CPUPERF_ONE / 16)
+		perf_lvl = SCX_CPUPERF_ONE / 16;
 
 	scx_bpf_cpuperf_set(cpu, perf_lvl);
 }
