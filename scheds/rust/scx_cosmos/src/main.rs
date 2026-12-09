@@ -629,19 +629,50 @@ impl<'a> Scheduler<'a> {
             rodata.preferred_cpus[i] = cpu.id as u64;
         }
         rodata.all_cpus_same_capacity = cpus.iter().all(|cpu| cpu.cpu_capacity == max_cap);
-        if opts.preferred_idle_scan {
+        let capacities: std::collections::HashSet<u64> = cpus
+            .iter()
+            .map(|c| c.cpu_capacity as u64)
+            .collect();
+        let is_hetero = capacities.len() > 1;
+        let use_preferred = opts.preferred_idle_scan || (!opts.flat_idle_scan && is_hetero);
+        if use_preferred {
             info!(
                 "Preferred CPUs: {:?}",
                 &rodata.preferred_cpus[0..cpus.len()]
             );
         }
-        rodata.preferred_idle_scan = opts.preferred_idle_scan;
+        if is_hetero {
+            if !opts.preferred_idle_scan && !opts.flat_idle_scan {
+                info!(
+                    "Heterogeneous topology detected ({} distinct CPU capacity levels):                      auto-enabling preferred-idle-scan",
+                    capacities.len()
+                );
+            }
+        } else {
+            info!(
+                "Detected homogeneous topology ({} CPUs, all capacity={}):                  heterogeneous cluster policies disabled",
+                cpus.len(),
+                cpus.first().map(|c| c.cpu_capacity).unwrap_or(0)
+            );
+        }
+        rodata.preferred_idle_scan = use_preferred;
 
         // Define the primary scheduling domain.
         let primary_cpus = if let Some(ref domain) = opts.primary_domain {
             match parse_cpu_list(domain) {
                 Ok(cpus) => cpus,
                 Err(e) => bail!("Error parsing primary domain: {}", e),
+            }
+        } else if is_hetero {
+            match get_primary_cpus(Powermode::Powersave) {
+                Ok(cpus) if !cpus.is_empty() => {
+                    info!(
+                        "Heterogeneous topology: auto-selecting powersave cluster                          as primary domain (CPUs {:?}) to pack tasks like EEVDF.                          Override with -m performance or -m all",
+                        cpus
+                    );
+                    cpus
+                }
+                _ => (0..*NR_CPU_IDS).collect(),
             }
         } else {
             (0..*NR_CPU_IDS).collect()
