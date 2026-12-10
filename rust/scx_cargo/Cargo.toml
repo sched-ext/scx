@@ -24,7 +24,10 @@ bindgen = ">=0.69"
 [build-dependencies]
 ruzstd = "0.9"
 tar = "0.4"
-walkdir = "3"
+# Held at 3.0.0: 3.1.0 calls statx and falls back to the older call only on
+# ENOSYS and EPERM, so under a seccomp profile that answers statx with EACCES
+# a walk loses entries. Back to "3" once the fallback handles EACCES.
+walkdir = "=3.0.0"
 tempfile = "3"
 
 [dev-dependencies]

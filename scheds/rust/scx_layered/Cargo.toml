@@ -32,7 +32,10 @@ tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt", "parking_lot", "tracing-log"] }
 once_cell = "1"
 plain = "0.2"
-walkdir = "3"
+# Held at 3.0.0: 3.1.0 calls statx and falls back to the older call only on
+# ENOSYS and EPERM, so under a seccomp profile that answers statx with EACCES
+# a walk loses entries. Back to "3" once the fallback handles EACCES.
+walkdir = "=3.0.0"
 nvml-wrapper = "0.13"
 nix = { version = "0.32", features = ["sched"] }
 sysinfo = "0.38"
