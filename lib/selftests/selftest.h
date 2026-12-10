@@ -26,6 +26,7 @@ enum scx_selftest_id {
 	SCX_SELFTEST_ID_RBTREE			= 5,
 	SCX_SELFTEST_ID_TOPOLOGY		= 6,
 	SCX_SELFTEST_ID_WALT			= 7,
+	SCX_SELFTEST_ID_LOAD			= 8,
 };
 
 #define SCX_SELFTEST(func, ...)		\
@@ -58,6 +59,7 @@ int scx_selftest_minheap(void);
 int scx_selftest_rbtree(void);
 int scx_selftest_topology(void);
 int scx_selftest_walt(void);
+int scx_selftest_load(void);
 
 #ifndef __BPF__
 

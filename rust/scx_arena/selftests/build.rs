@@ -19,6 +19,7 @@ fn main() {
         .add_source("src/bpf/lib/sdt_alloc.bpf.c")
         .add_source("src/bpf/lib/sdt_task.bpf.c")
         .add_source("src/bpf/lib/topology.bpf.c")
+        .add_source("src/bpf/lib/ravg.bpf.c")
         .add_source("src/bpf/lib/walt.bpf.c")
         .add_source("src/bpf/lib/selftests/selftest.bpf.c")
         .add_source("src/bpf/lib/selftests/st_arena_topology_timer.bpf.c")
@@ -31,6 +32,7 @@ fn main() {
         .add_source("src/bpf/lib/selftests/st_rbtree.bpf.c")
         .add_source("src/bpf/lib/selftests/st_topology.bpf.c")
         .add_source("src/bpf/lib/selftests/st_walt.bpf.c")
+        .add_source("src/bpf/lib/selftests/st_load.bpf.c")
         .compile_link_gen()
         .unwrap();
 }

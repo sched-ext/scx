@@ -51,6 +51,9 @@ int arena_selftest(void)
 	SELFTEST_RUN(SCX_SELFTEST_ID_WALT,
 		     scx_selftest_walt,
 		     "scx_selftest_walt");
+	SELFTEST_RUN(SCX_SELFTEST_ID_LOAD,
+		     scx_selftest_load,
+		     "scx_selftest_load");
 
 	bpf_printk("Selftests successful.");
 
