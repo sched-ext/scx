@@ -301,6 +301,21 @@ struct Opts {
     #[clap(long = "no-freq-scaling", action = clap::ArgAction::SetTrue)]
     no_freq_scaling: bool,
 
+    /// Estimate utilization with windowed load tracking (WALT) instead of
+    /// the exponentially decayed average. Experimental.
+    #[clap(long = "walt", action = clap::ArgAction::SetTrue)]
+    walt: bool,
+
+    /// Window length for --walt, in microseconds. 0 derives it from the
+    /// decay half-life, as 2 * half_life / WALT_HIST_SIZE.
+    #[clap(long = "walt-window-us", default_value = "0")]
+    walt_window_us: u64,
+
+    /// Reduction policy for --walt: 0 recent, 1 max, 2 average,
+    /// 3 max of recent and average.
+    #[clap(long = "walt-policy", default_value = "3")]
+    walt_policy: u32,
+
     /// Enable stats monitoring with the specified interval.
     #[clap(long)]
     stats: Option<f64>,
@@ -797,6 +812,13 @@ impl<'a> Scheduler<'a> {
         rodata.lat_load_target_pct = opts.lat_load_target_pct;
         rodata.mig_delta_pct = opts.mig_delta_pct;
         rodata.warm_cpu_ns = opts.warm_cpu_us * 1000;
+        rodata.load_use_walt = opts.walt;
+        // Leave load_window_ns at the default the BPF side derives from the
+        // decay half-life unless the user asked for a specific window.
+        if opts.walt_window_us > 0 {
+            rodata.load_window_ns = (opts.walt_window_us * 1000) as u32;
+        }
+        rodata.load_walt_policy = opts.walt_policy;
         rodata.lb_low_util_wall = ((opts.lb_low_util_pct as u64) << 10) / 100;
         rodata.lb_local_dsq_util_wall = ((opts.lb_local_dsq_util_pct as u64) << 10) / 100;
         rodata.xmig_min_gain_ns = opts.xmig_min_gain_us * 1000;
