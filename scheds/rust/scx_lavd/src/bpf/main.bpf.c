@@ -210,6 +210,14 @@ static u64		cur_svc_time_iwgt;
 /*
  * The minimum and maximum of time slice
  */
+/*
+ * Utilization tracking. The half-life is what LAVD has always used; the
+ * window is the equivalent horizon under the windowed backend,
+ * 2 * half_life / WALT_HIST_SIZE. Userspace overrides both.
+ */
+LOAD_DEFINE_GLOBALS(LAVD_RAVG_HALFLIFE_NS,
+		    LAVD_RAVG_HALFLIFE_NS * 2 / WALT_HIST_SIZE);
+
 const volatile u64	slice_min_ns = LAVD_SLICE_MIN_NS_DFL;
 const volatile u64	slice_max_ns = LAVD_SLICE_MAX_NS_DFL;
 
@@ -406,8 +414,8 @@ static void update_stat_for_running(struct task_struct *p,
 	u64 task_clk = 0, pelt_clk = 0;
 	struct cpu_ctx *prev_cpuc;
 
-	/* mark the task as running in the duty-cycle ravg */
-	ravg_accumulate_arena(&taskc->avg_util_ravg, LAVD_SCALE, now, LAVD_RAVG_HALFLIFE_NS);
+	/* mark the task as running in the duty-cycle tracker */
+	load_set_running_arena(&taskc->avg_util, true, now);
 
 	/*
 	 * Since this is the start of a new schedule for @p, we update run
@@ -479,13 +487,10 @@ static void update_stat_for_running(struct task_struct *p,
 	taskc->last_measured_pelt_clk = pelt_clk;
 
 	/*
-	 * Mark this CPU as busy in the duty-cycle ravg.
+	 * Mark this CPU as busy in the duty-cycle tracker.
 	 */
-	ravg_accumulate(&cpuc->avg_util_ravg, LAVD_SCALE,
-			now, LAVD_RAVG_HALFLIFE_NS);
-	cpuc->util_est = (u32)(ravg_read(&cpuc->avg_util_ravg,
-				now, LAVD_RAVG_HALFLIFE_NS) >>
-				RAVG_FRAC_BITS);
+	load_set_running(&cpuc->avg_util, true, now);
+	cpuc->util_est = load_read(&cpuc->avg_util, now);
 
 	/*
 	 * Reset task's lock and futex boost count
@@ -630,12 +635,10 @@ static void update_stat_for_stopping(struct task_struct *p,
 					   taskc->acc_runtime_invr);
 
 	/*
-	 * Mark this CPU as idle in the duty-cycle ravg.
+	 * Mark this CPU as idle in the duty-cycle tracker.
 	 */
-	ravg_accumulate(&cpuc->avg_util_ravg, 0, now,
-			LAVD_RAVG_HALFLIFE_NS);
-	cpuc->util_est = (u32)(ravg_read(&cpuc->avg_util_ravg, now,
-				  LAVD_RAVG_HALFLIFE_NS) >> RAVG_FRAC_BITS);
+	load_set_running(&cpuc->avg_util, false, now);
+	cpuc->util_est = load_read(&cpuc->avg_util, now);
 
 	/*
 	 * Account for how much of the slice was used for this instance.
@@ -2018,11 +2021,10 @@ void BPF_STRUCT_OPS(lavd_quiescent, struct task_struct *p, u64 deq_flags)
 	if (!(deq_flags & SCX_DEQ_SLEEP))
 		return;
 
-	/* mark the task as sleeping in the duty-cycle ravg */
+	/* mark the task as sleeping in the duty-cycle tracker */
 	now = scx_bpf_now();
-	ravg_accumulate_arena(&taskc->avg_util_ravg, 0, now, LAVD_RAVG_HALFLIFE_NS);
-	taskc->util_est = (u32)(ravg_read_arena(&taskc->avg_util_ravg, now,
-						LAVD_RAVG_HALFLIFE_NS) >> RAVG_FRAC_BITS);
+	load_set_running_arena(&taskc->avg_util, false, now);
+	taskc->util_est = load_read_arena(&taskc->avg_util, now);
 
 	/*
 	 * When a task @p goes to sleep, its associated wait_freq is updated.
