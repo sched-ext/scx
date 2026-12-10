@@ -548,6 +548,7 @@ impl<'a> Scheduler<'a> {
             let ops = skel.struct_ops.mitosis_mut();
             ops.exit_task = std::ptr::null_mut();
             ops.cgroup_set_bandwidth = std::ptr::null_mut();
+            ops.dequeue = std::ptr::null_mut();
             for prog in [
                 &mut skel.progs.arena_init,
                 &mut skel.progs.arena_alloc_mask,
@@ -587,6 +588,15 @@ impl<'a> Scheduler<'a> {
         )?;
 
         let mut skel = scx_ops_load!(skel, mitosis, uei).context("loading BPF skeleton")?;
+
+        let out = skel
+            .progs
+            .mitosis_set_root_tgid
+            .test_run(ProgramInput::default())
+            .context("running mitosis_set_root_tgid")?;
+        if out.return_value != 0 {
+            bail!("mitosis_set_root_tgid returned {}", out.return_value as i32);
+        }
 
         let arenalib = if enable_cgroup_bw {
             Some(ArenaLib::setup(
