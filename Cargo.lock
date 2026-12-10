@@ -5616,7 +5616,6 @@ dependencies = [
  "libbpf-rs 0.27.2",
  "log",
  "nvml-wrapper",
- "nvml-wrapper-sys",
  "scx_cargo",
  "scx_stats",
  "scx_stats_derive",
@@ -5669,18 +5668,15 @@ name = "scx_lavd"
 version = "1.1.5"
 dependencies = [
  "anyhow",
- "bitvec",
  "clap",
  "clap-num",
  "clap_main",
  "crossbeam",
  "ctrlc",
  "gpoint",
- "hex",
  "itertools 0.15.0",
  "libbpf-rs 0.27.2",
  "libc",
- "nix 0.32.0",
  "plain",
  "scx_arena",
  "scx_cargo",
@@ -5688,7 +5684,6 @@ dependencies = [
  "scx_stats_derive",
  "scx_utils",
  "serde",
- "static_assertions",
  "tracing",
  "tracing-subscriber",
 ]
@@ -5698,7 +5693,6 @@ name = "scx_layered"
 version = "1.1.5"
 dependencies = [
  "anyhow",
- "bitvec",
  "chrono",
  "clap",
  "clap_main",
@@ -5734,18 +5728,15 @@ name = "scx_mavd"
 version = "1.1.5"
 dependencies = [
  "anyhow",
- "bitvec",
  "clap",
  "clap-num",
  "clap_main",
  "crossbeam",
  "ctrlc",
  "gpoint",
- "hex",
  "itertools 0.15.0",
  "libbpf-rs 0.27.2",
  "libc",
- "nix 0.32.0",
  "plain",
  "scx_arena",
  "scx_cargo",
@@ -5753,7 +5744,6 @@ dependencies = [
  "scx_stats_derive",
  "scx_utils",
  "serde",
- "static_assertions",
  "tracing",
  "tracing-subscriber",
 ]
@@ -5763,13 +5753,10 @@ name = "scx_mitosis"
 version = "1.1.5"
 dependencies = [
  "anyhow",
- "bitvec",
  "clap",
- "crossbeam",
  "ctrlc",
  "inotify",
  "ktstr",
- "lazy_static",
  "libbpf-rs 0.27.2",
  "libc",
  "nix 0.32.0",
@@ -5809,15 +5796,11 @@ name = "scx_nitosis"
 version = "1.1.5"
 dependencies = [
  "anyhow",
- "bitvec",
  "clap",
- "crossbeam",
  "ctrlc",
  "inotify",
  "ktstr",
- "lazy_static",
  "libbpf-rs 0.27.2",
- "libc",
  "nix 0.32.0",
  "scx_arena",
  "scx_cargo",
@@ -5836,21 +5819,18 @@ name = "scx_p2dq"
 version = "1.1.5"
 dependencies = [
  "anyhow",
- "chrono",
  "clap",
  "clap_main",
  "crossbeam",
  "ctrlc",
  "lazy_static",
  "libbpf-rs 0.27.2",
- "libc",
  "scx_arena",
  "scx_cargo",
  "scx_stats",
  "scx_stats_derive",
  "scx_utils",
  "serde",
- "static_assertions",
  "tracing",
  "tracing-subscriber",
 ]
@@ -5877,7 +5857,6 @@ dependencies = [
  "ctrlc",
  "libbpf-rs 0.27.2",
  "libc",
- "regex",
  "scx_cargo",
  "scx_utils",
 ]
@@ -5893,7 +5872,6 @@ dependencies = [
  "regex",
  "serde",
  "serde_json",
- "tempfile",
 ]
 
 [[package]]
@@ -6009,7 +5987,6 @@ dependencies = [
  "crossbeam",
  "libc",
  "log",
- "proc-macro2",
  "quote",
  "scx_stats_derive",
  "serde",
@@ -6050,7 +6027,6 @@ dependencies = [
  "glob",
  "hex",
  "lazy_static",
- "libbpf-cargo 0.27.2",
  "libbpf-rs 0.27.2",
  "libc",
  "log",
@@ -6059,18 +6035,12 @@ dependencies = [
  "nvml-wrapper",
  "nvml-wrapper-sys",
  "paste",
- "regex",
  "ruzstd",
  "scx_cargo",
  "scx_stats",
  "serde",
  "sscanf",
  "tar",
- "tempfile",
- "tracing",
- "tracing-subscriber",
- "version-compare",
- "walkdir 2.5.1",
  "zbus",
 ]
 
