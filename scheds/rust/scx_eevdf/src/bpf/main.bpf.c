@@ -90,6 +90,13 @@ char _license[] SEC("license") = "GPL";
 /*
  * Enable cpufreq integration.
  */
+/*
+ * Utilization tracking. The half-life is what this scheduler has always
+ * used; the window is the equivalent horizon under the windowed backend,
+ * 2 * half_life / WALT_HIST_SIZE. Userspace overrides both.
+ */
+LOAD_DEFINE_GLOBALS(UTIL_HALF_LIFE_NS, UTIL_HALF_LIFE_NS * 2 / WALT_HIST_SIZE);
+
 const volatile bool cpufreq_enabled = true;
 
 /*

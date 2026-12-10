@@ -20,6 +20,7 @@
 #include <lib/cid_topology.h>
 #include <lib/cid_idle.h>
 #include <lib/edq.h>
+#include <lib/load.h>
 #include <lib/ravg.h>
 #include <lib/sdt_alloc.h>
 #include "intf.h"
@@ -176,7 +177,7 @@ struct task_ctx {
 	u64 last_run_at;
 	u64 charged;		/* se.sum_exec_runtime at the last charge, see task_run_delta() */
 	u64 last_stop_at;
-	struct ravg_data run_avg;	/* fraction of wall time spent running */
+	struct load_tracker run_avg;	/* fraction of wall time spent running */
 	u64 util_est;		/* what the last activation used */
 	u64 runnable_at;	/* when the last wakeup made the task runnable */
 	u64 runnable_est;	/* fraction of wall time runnable, see task_runnable_update() */
@@ -341,7 +342,7 @@ struct core_sched_state {
 };
 
 struct cid_ctx {
-	struct ravg_data run_avg;	/* fraction of wall time spent running */
+	struct load_tracker run_avg;	/* fraction of wall time spent running */
 	u64 perf_period;	/* PELT period cpufreq was last told in, plus one, see update_cpufreq() */
 	struct ravg_data load_avg;	/* weight of what is runnable here, see cid_load() */
 	u64 fork_place_at;	/* last fork selection in this core, at core_base */
