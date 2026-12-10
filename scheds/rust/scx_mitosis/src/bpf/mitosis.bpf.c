@@ -30,6 +30,9 @@
 #include "dsq.bpf.h"
 #include "slice_shrinking.bpf.h"
 #include "llc_aware.bpf.h"
+#include "cgroup_bw.bpf.h"
+
+#include <lib/cgroup.h>
 
 char _license[] SEC("license") = "GPL";
 
@@ -51,6 +54,7 @@ const volatile bool reject_multicpu_pinning = false;
 const volatile bool enable_borrowing = false;
 const volatile bool use_lockless_peek = false;
 const volatile bool dynamic_affinity_cpu_selection = false;
+const volatile bool enable_cgroup_bw = false;
 
 /*
  * Global arrays for LLC topology, populated by userspace before load.
@@ -904,7 +908,7 @@ static __always_inline u64 cap_vtime_debt(u64 vtime, u64 basis_vtime)
 	return vtime;
 }
 
-void BPF_STRUCT_OPS(mitosis_enqueue, struct task_struct *p, u64 enq_flags)
+static __always_inline void mitosis_enqueue_impl(struct task_struct *p, u64 enq_flags)
 {
 	struct cpu_ctx *cctx;
 	struct task_ctx *tctx;
@@ -1061,6 +1065,29 @@ void BPF_STRUCT_OPS(mitosis_enqueue, struct task_struct *p, u64 enq_flags)
 	/* Kick the CPU if needed */
 	if ((!__COMPAT_is_enq_cpu_selected(enq_flags) || (enq_flags & SCX_ENQ_LAST)) && cpu >= 0)
 		scx_bpf_kick_cpu(cpu, SCX_KICK_IDLE);
+}
+
+void BPF_STRUCT_OPS(mitosis_enqueue, struct task_struct *p, u64 enq_flags)
+{
+	mitosis_enqueue_impl(p, enq_flags);
+}
+
+/*
+ * REGISTER_SCX_CGROUP_BW_ENQUEUE_CB() assumes the scheduler's arena task type is
+ * named task_ctx, which Mitosis already uses for its task storage, so the
+ * replenishment callback is defined by hand.
+ */
+__hidden int scx_cgroup_bw_enqueue_cb(u64 ctx)
+{
+	mitosis_bw_task_ctx *bw = (mitosis_bw_task_ctx *)ctx;
+	struct task_struct *p = bpf_task_from_pid(bw->pid);
+
+	if (p) {
+		mitosis_enqueue_impl(p, 0);
+		bpf_task_release(p);
+	}
+
+	return 0;
 }
 
 static __always_inline bool pinned_dsq_overdue(struct cpu_ctx *cctx)
@@ -1626,22 +1653,63 @@ static int init_cgrp_ctx_with_ancestors(struct cgroup *cgrp)
 	return init_cgrp_ctx(cgrp);
 }
 
-s32 BPF_STRUCT_OPS(mitosis_cgroup_init, struct cgroup *cgrp, struct scx_cgroup_init_args *args)
+/*
+ * Cell management tracks cgroups through tracepoints. The SCX cgroup callbacks
+ * only feed cpu.max enforcement.
+ */
+s32 BPF_STRUCT_OPS_SLEEPABLE(mitosis_cgroup_init, struct cgroup *cgrp, struct scx_cgroup_init_args *args)
 {
-	// Cell management uses tracepoint cgroup tracking.
-	return 0;
+	int ret;
+
+	if (!enable_cgroup_bw)
+		return 0;
+
+	ret = scx_cgroup_bw_init(cgrp, args);
+	if (ret)
+		scx_bpf_error("scx_cgroup_bw_init failed for cgid %llu: %d", cgrp->kn->id, ret);
+	return ret;
 }
 
 void BPF_STRUCT_OPS(mitosis_cgroup_exit, struct cgroup *cgrp)
 {
-	// Cell management uses tracepoint cgroup tracking.
-	return;
+	int ret;
+
+	if (!enable_cgroup_bw)
+		return;
+
+	ret = scx_cgroup_bw_exit(cgrp);
+	if (ret)
+		scx_bpf_error("scx_cgroup_bw_exit failed for cgid %llu: %d", cgrp->kn->id, ret);
 }
 
 void BPF_STRUCT_OPS(mitosis_cgroup_move, struct task_struct *p, struct cgroup *from, struct cgroup *to)
 {
-	// Cell management uses tracepoint cgroup tracking.
-	return;
+	struct mitosis_bw_task_ctx *bw_tctx;
+	int ret;
+
+	if (!enable_cgroup_bw)
+		return;
+
+	if (!(bw_tctx = mitosis_bw_task_ctx_lookup(p))) {
+		scx_bpf_error("mitosis_bw_task_ctx_lookup failed for pid %d", p->pid);
+		return;
+	}
+
+	ret = scx_cgroup_bw_move(p, (u64)bw_tctx, from, to);
+	if (ret)
+		scx_bpf_error("scx_cgroup_bw_move failed for pid %d: %d", p->pid, ret);
+}
+
+void BPF_STRUCT_OPS(mitosis_cgroup_set_bandwidth, struct cgroup *cgrp, u64 period_us, u64 quota_us, u64 burst_us)
+{
+	int ret;
+
+	if (!enable_cgroup_bw)
+		return;
+
+	ret = scx_cgroup_bw_set(cgrp, period_us, quota_us, burst_us);
+	if (ret)
+		scx_bpf_error("scx_cgroup_bw_set failed for cgid %llu: %d", cgrp->kn->id, ret);
 }
 
 /* Tracepoints provide cgroup lifecycle tracking for cell management. */
@@ -1744,6 +1812,13 @@ s32 BPF_STRUCT_OPS_SLEEPABLE(mitosis_init_task, struct task_struct *p, struct sc
 	struct cgroup *cgrp __free(cgroup) = NULL;
 	int ret;
 
+	if (enable_cgroup_bw) {
+		if (!mitosis_bw_task_ctx_create(p)) {
+			scx_bpf_error("mitosis_bw_task_ctx_create");
+			return -ENOMEM;
+		}
+	}
+
 	/*
 	 * Get the task's actual default-hierarchy cgroup and ensure its hierarchy
 	 * has storage before assigning the task to a cell.
@@ -1768,6 +1843,28 @@ s32 BPF_STRUCT_OPS_SLEEPABLE(mitosis_init_task, struct task_struct *p, struct sc
 	}
 
 	return 0;
+}
+
+void BPF_STRUCT_OPS(mitosis_exit_task, struct task_struct *p, struct scx_exit_task_args *args)
+{
+	struct mitosis_bw_task_ctx *bw_tctx;
+	int ret;
+
+	if (!enable_cgroup_bw)
+		return;
+
+	if (!(bw_tctx = mitosis_bw_task_ctx_lookup(p))) {
+		scx_bpf_error("mitosis_bw_task_ctx_lookup failed for pid %d", p->pid);
+		return;
+	}
+
+	ret = scx_cgroup_bw_cancel((u64)bw_tctx, SCX_CGROUP_BW_CANCEL_DROP);
+	if (ret) {
+		scx_bpf_error("scx_cgroup_bw_cancel failed for pid %d: %d", p->pid, ret);
+		return;
+	}
+
+	mitosis_bw_task_ctx_free(p);
 }
 
 __hidden void dump_cpumask_word(s32 word, const struct cpumask *cpumask)
@@ -2096,6 +2193,11 @@ s32 BPF_STRUCT_OPS_SLEEPABLE(mitosis_init)
 
 		cell->in_use = true;
 		cell->subcells[0].in_use = 1;
+	}
+
+	if (enable_cgroup_bw) {
+		struct scx_cgroup_bw_config config = {};
+		return scx_cgroup_bw_lib_init(&config);
 	}
 
 	return 0;
@@ -2550,9 +2652,11 @@ SCX_OPS_DEFINE(mitosis,
 	       .quiescent		= (void *)mitosis_quiescent,
 	       .set_cpumask		= (void *)mitosis_set_cpumask,
 	       .init_task		= (void *)mitosis_init_task,
+	       .exit_task		= (void *)mitosis_exit_task,
 	       .cgroup_init		= (void *)mitosis_cgroup_init,
 	       .cgroup_exit		= (void *)mitosis_cgroup_exit,
 	       .cgroup_move		= (void *)mitosis_cgroup_move,
+	       .cgroup_set_bandwidth	= (void *)mitosis_cgroup_set_bandwidth,
 	       .dump 			= (void *)mitosis_dump,
 	       .dump_task		= (void *)mitosis_dump_task,
 	       .init			= (void *)mitosis_init,

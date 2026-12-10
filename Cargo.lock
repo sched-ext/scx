@@ -5761,6 +5761,7 @@ dependencies = [
  "libc",
  "nix 0.32.0",
  "regex",
+ "scx_arena",
  "scx_cargo",
  "scx_stats",
  "scx_stats_derive",
