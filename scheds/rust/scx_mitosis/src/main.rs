@@ -37,10 +37,14 @@ use clap::Parser;
 use libbpf_rs::MapCore as _;
 use libbpf_rs::OpenObject;
 use libbpf_rs::ProgramInput;
+use libbpf_rs::skel::OpenSkel;
+use libbpf_rs::skel::Skel;
 use nix::sys::epoll::{Epoll, EpollCreateFlags, EpollEvent, EpollFlags, EpollTimeout};
 use nix::sys::eventfd::EventFd;
+use scx_arena::ArenaLib;
 use scx_stats::prelude::*;
 use scx_utils::Cpumask;
+use scx_utils::NR_CPU_IDS;
 use scx_utils::NR_CPUS_POSSIBLE;
 use scx_utils::Topology;
 use scx_utils::TopologyArgs;
@@ -251,6 +255,9 @@ struct Opts {
     #[clap(flatten, next_help_heading = "Topology Options")]
     topology: TopologyArgs,
 
+    #[clap(long, action = clap::ArgAction::SetTrue)]
+    enable_cgroup_bw: bool,
+
     #[clap(flatten, next_help_heading = "Libbpf Options")]
     pub libbpf: LibbpfOpts,
 }
@@ -314,6 +321,8 @@ enum CellSource {
 
 struct Scheduler<'a> {
     skel: BpfSkel<'a>,
+    /// Keeps the arena helper daemons alive while cpu.max enforcement is on.
+    _arenalib: Option<ArenaLib>,
     monitor_interval: Duration,
     cells: HashMap<u32, Cell>,
     // These are the per-cell cstats.
@@ -421,6 +430,12 @@ impl Display for DistributionStats {
     }
 }
 
+fn host_cpu_controller_enabled() -> Result<bool> {
+    let path = "/sys/fs/cgroup/cgroup.subtree_control";
+    let controllers = std::fs::read_to_string(path).with_context(|| format!("reading {path}"))?;
+    Ok(controllers.split_whitespace().any(|c| c == "cpu"))
+}
+
 impl<'a> Scheduler<'a> {
     fn validate_args(opts: &Opts) -> Result<()> {
         if opts.cell_parent_cgroup.is_some() && opts.cell_config.is_some() {
@@ -432,11 +447,26 @@ impl<'a> Scheduler<'a> {
         if !opts.cell_exclude.is_empty() && opts.cell_parent_cgroup.is_none() {
             bail!("--cell-exclude requires --cell-parent-cgroup");
         }
+
         Ok(())
     }
 
     fn init(opts: &Opts, open_object: &'a mut MaybeUninit<OpenObject>) -> Result<Self> {
         Self::validate_args(opts).context("validating scheduler options")?;
+
+        // Without the cpu controller there is no cpu.max to enforce.
+        let enable_cgroup_bw = opts.enable_cgroup_bw
+            && match host_cpu_controller_enabled() {
+                Ok(true) => true,
+                Ok(false) => {
+                    warn!("Ignoring --enable-cgroup-bw: the cpu controller is not enabled");
+                    false
+                }
+                Err(e) => {
+                    warn!("Ignoring --enable-cgroup-bw: {e:#}");
+                    false
+                }
+            };
 
         let topology = Topology::with_args(&opts.topology).context("detecting system topology")?;
 
@@ -496,6 +526,9 @@ impl<'a> Scheduler<'a> {
         rodata.enable_borrowing = opts.enable_borrowing;
         rodata.use_lockless_peek = opts.use_lockless_peek;
 
+        // For cgroup bw
+        rodata.nr_cpu_ids = *NR_CPU_IDS as u32;
+
         match *compat::SCX_OPS_ALLOW_QUEUED_WAKEUP {
             0 => info!("Kernel does not support queued wakeup optimization."),
             v => skel.struct_ops.mitosis_mut().flags |= v,
@@ -506,7 +539,41 @@ impl<'a> Scheduler<'a> {
             .apply(&mut skel)
             .context("mitosis_topology.apply")?;
 
-        let skel = scx_ops_load!(skel, mitosis, uei).context("loading BPF skeleton")?;
+        let cgroup_bw =
+            scx_utils::setup_cgroup_bw(skel.open_object_mut(), "mitosis_cgroup_set_bandwidth")?;
+        let enable_cgroup_bw =
+            enable_cgroup_bw && cgroup_bw != scx_utils::CgroupBwSupport::Unsupported;
+
+        let rodata = skel
+            .maps
+            .rodata_data
+            .as_mut()
+            .expect("BUG: rodata_data missing after skel open");
+        rodata.enable_cgroup_bw = enable_cgroup_bw;
+        // Mitosis keeps the kernel's built-in idle tracking, so replenishment
+        // can wake dispatch through it.
+        rodata.bw_kick_builtin_idle = true;
+        let bw_task_ctx_size = rodata.mitosis_bw_task_ctx_size as usize;
+        let (bw_nr_cgrp_max, bw_tree_height_max) = (rodata.nr_cgrp_max, rodata.tree_height_max);
+        scx_utils::resize_cgroup_bw(
+            skel.open_object_mut(),
+            bw_nr_cgrp_max,
+            bw_tree_height_max,
+            nr_llc,
+        )?;
+
+        let mut skel = scx_ops_load!(skel, mitosis, uei).context("loading BPF skeleton")?;
+
+        let arenalib = if enable_cgroup_bw {
+            Some(ArenaLib::setup(
+                skel.object_mut(),
+                bw_task_ctx_size,
+                0,
+                *NR_CPU_IDS,
+            )?)
+        } else {
+            None
+        };
 
         let stats_server = StatsServer::new(stats::server_data())
             .launch()
@@ -574,6 +641,7 @@ impl<'a> Scheduler<'a> {
 
         Ok(Self {
             skel,
+            _arenalib: arenalib,
             monitor_interval: Duration::from_secs(opts.monitor_interval_s),
             cells: HashMap::new(),
             prev_cell_stats: [[0; NR_CSTATS]; MAX_CELLS],

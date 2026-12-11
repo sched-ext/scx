@@ -30,6 +30,9 @@
 #include "dsq.bpf.h"
 #include "slice_shrinking.bpf.h"
 #include "llc_aware.bpf.h"
+#include "cgroup_bw.bpf.h"
+
+#include <lib/cgroup.h>
 
 char _license[] SEC("license") = "GPL";
 
@@ -51,6 +54,7 @@ const volatile bool reject_multicpu_pinning = false;
 const volatile bool enable_borrowing = false;
 const volatile bool use_lockless_peek = false;
 const volatile bool dynamic_affinity_cpu_selection = false;
+const volatile bool enable_cgroup_bw = false;
 
 /*
  * Global arrays for LLC topology, populated by userspace before load.
@@ -68,6 +72,7 @@ u32 applied_cpuset_seq;
 struct cell_config cell_config;
 
 private(root_cgrp) struct cgroup __kptr *root_cgrp;
+u32 mitosis_root_tgid;
 
 UEI_DEFINE(uei);
 
@@ -177,6 +182,11 @@ static inline struct task_ctx *lookup_task_ctx(struct task_struct *p)
 
 	scx_bpf_error("task_ctx lookup failed");
 	return NULL;
+}
+
+static __always_inline bool is_scheduler_task(struct task_struct *p)
+{
+	return (u32)p->tgid == mitosis_root_tgid;
 }
 
 struct {
@@ -807,6 +817,9 @@ s32 BPF_STRUCT_OPS(mitosis_select_cpu, struct task_struct *p, s32 prev_cpu, u64 
 	s32 cpu;
 	struct cpu_ctx *cctx;
 	struct task_ctx *tctx;
+	struct bpf_cpumask *task_cpumask;
+	struct mitosis_bw_task_ctx *bw_tctx;
+	int throttled;
 
 	if (!(cctx = lookup_cpu_ctx(-1)) || !(tctx = lookup_task_ctx(p)))
 		return prev_cpu;
@@ -816,6 +829,38 @@ s32 BPF_STRUCT_OPS(mitosis_select_cpu, struct task_struct *p, s32 prev_cpu, u64 
 
 	if (!tctx->all_cell_cpus_allowed) {
 		cstat_inc(CSTAT_AFFN_VIOL, tctx->cell, cctx);
+	}
+
+	task_cpumask = tctx->cpumask;
+	if (!task_cpumask) {
+		scx_bpf_error("tctx->cpumask should never be NULL");
+		return prev_cpu;
+	}
+
+	if (enable_cgroup_bw && !is_scheduler_task(p)) {
+		if (!(bw_tctx = mitosis_bw_task_ctx_lookup(p))) {
+			scx_bpf_error("mitosis_bw_task_ctx_lookup failed for pid %d", p->pid);
+			return prev_cpu;
+		}
+
+		throttled = scx_cgroup_bw_throttled(p, (u64)bw_tctx);
+		if (throttled == -EAGAIN) {
+			/*
+			 * A throttled task is put aside in enqueue, so don't claim an
+			 * idle CPU for it here. Keep it on a CPU it may run on.
+			 */
+			if (bpf_cpumask_test_cpu(prev_cpu, cast_mask(task_cpumask)))
+				return prev_cpu;
+			cpu = bpf_cpumask_any_distribute(cast_mask(task_cpumask));
+			return cpu < nr_possible_cpus ? cpu : prev_cpu;
+		}
+		if (throttled) {
+			scx_bpf_error("scx_cgroup_bw_throttled failed for pid %d: %d", p->pid, throttled);
+			return prev_cpu;
+		}
+	}
+
+	if (!tctx->all_cell_cpus_allowed) {
 		bool idle_cpu_cleared = false;
 
 		if (bpf_cpumask_weight(p->cpus_ptr) == 1) {
@@ -847,16 +892,12 @@ s32 BPF_STRUCT_OPS(mitosis_select_cpu, struct task_struct *p, s32 prev_cpu, u64 
 	if ((cpu = try_pick_idle_cpu(p, prev_cpu, cctx, tctx, false)) >= 0)
 		return cpu;
 
-	if (!tctx->cpumask) {
-		scx_bpf_error("tctx->cpumask should never be NULL");
-		return prev_cpu;
-	}
 	/*
 	 * All else failed, send it to the prev cpu (if that's valid), otherwise any
 	 * valid cpu.
 	 */
-	if (!bpf_cpumask_test_cpu(prev_cpu, cast_mask(tctx->cpumask)) && tctx->cpumask)
-		cpu = bpf_cpumask_any_distribute(cast_mask(tctx->cpumask));
+	if (!bpf_cpumask_test_cpu(prev_cpu, cast_mask(task_cpumask)))
+		cpu = bpf_cpumask_any_distribute(cast_mask(task_cpumask));
 	else
 		cpu = prev_cpu;
 
@@ -904,7 +945,7 @@ static __always_inline u64 cap_vtime_debt(u64 vtime, u64 basis_vtime)
 	return vtime;
 }
 
-void BPF_STRUCT_OPS(mitosis_enqueue, struct task_struct *p, u64 enq_flags)
+static __always_inline void mitosis_enqueue_impl(struct task_struct *p, u64 enq_flags, bool maybe_throttle)
 {
 	struct cpu_ctx *cctx;
 	struct task_ctx *tctx;
@@ -913,6 +954,8 @@ void BPF_STRUCT_OPS(mitosis_enqueue, struct task_struct *p, u64 enq_flags)
 	u64 vtime;
 	s32 cpu = -1;
 	u64 basis_vtime;
+	struct mitosis_bw_task_ctx *bw_tctx;
+	int throttled;
 
 	if (!(tctx = lookup_task_ctx(p)) || !(cctx = lookup_cpu_ctx(-1)))
 		return;
@@ -925,6 +968,32 @@ void BPF_STRUCT_OPS(mitosis_enqueue, struct task_struct *p, u64 enq_flags)
 	 * carries the flag, since only stopping() clears it.
 	 */
 	tctx->borrowed = false;
+
+	/*
+	 * Tasks re-enqueued by the bandwidth library after replenishment skip the
+	 * throttle check; checking again from that callback exceeds the BPF stack.
+	 */
+	if (enable_cgroup_bw && maybe_throttle && !is_scheduler_task(p)) {
+		if (!(bw_tctx = mitosis_bw_task_ctx_lookup(p))) {
+			scx_bpf_error("mitosis_bw_task_ctx_lookup failed for pid %d", p->pid);
+			return;
+		}
+
+		throttled = scx_cgroup_bw_throttled(p, (u64)bw_tctx);
+		if (throttled == -EAGAIN) {
+			if (!scx_cgroup_bw_is_task_throttled((u64)bw_tctx)) {
+				throttled = scx_cgroup_bw_put_aside(p, (u64)bw_tctx, p->scx.dsq_vtime);
+				if (throttled)
+					scx_bpf_error("scx_cgroup_bw_put_aside failed for pid %d: %d", p->pid,
+						      throttled);
+			}
+			return;
+		}
+		if (throttled) {
+			scx_bpf_error("scx_cgroup_bw_throttled failed for pid %d: %d", p->pid, throttled);
+			return;
+		}
+	}
 
 	/*
 	 * CPU -> subcell mappings can change between enqueue() and stopping().
@@ -1063,6 +1132,29 @@ void BPF_STRUCT_OPS(mitosis_enqueue, struct task_struct *p, u64 enq_flags)
 		scx_bpf_kick_cpu(cpu, SCX_KICK_IDLE);
 }
 
+void BPF_STRUCT_OPS(mitosis_enqueue, struct task_struct *p, u64 enq_flags)
+{
+	mitosis_enqueue_impl(p, enq_flags, true);
+}
+
+/*
+ * REGISTER_SCX_CGROUP_BW_ENQUEUE_CB() assumes the scheduler's arena task type is
+ * named task_ctx, which Mitosis already uses for its task storage, so the
+ * replenishment callback is defined by hand.
+ */
+__hidden int scx_cgroup_bw_enqueue_cb(u64 ctx)
+{
+	mitosis_bw_task_ctx *bw = (mitosis_bw_task_ctx *)ctx;
+	struct task_struct *p = bpf_task_from_pid(bw->pid);
+
+	if (p) {
+		mitosis_enqueue_impl(p, 0, false);
+		bpf_task_release(p);
+	}
+
+	return 0;
+}
+
 static __always_inline bool pinned_dsq_overdue(struct cpu_ctx *cctx)
 {
 	u64 since = READ_ONCE(cctx->pinned_waiting_since);
@@ -1166,7 +1258,11 @@ static __always_inline int account_task_running(s32 cpu, struct cpu_ctx *cctx, s
 	return 0;
 }
 
-void BPF_STRUCT_OPS(mitosis_dispatch, s32 cpu, struct task_struct *prev)
+/*
+ * Kept out of line so that the cpu.max reenqueue in mitosis_dispatch() does not
+ * push the combined BPF stack frame over the verifier's limit.
+ */
+static __noinline void mitosis_dispatch_impl(s32 cpu, struct task_struct *prev)
 {
 	struct cpu_ctx *cctx;
 	u32 cell;
@@ -1275,6 +1371,27 @@ void BPF_STRUCT_OPS(mitosis_dispatch, s32 cpu, struct task_struct *prev)
 				 */
 				if (account_task_running(cpu, cctx, tctx, scx_clock_task(cpu), false) < 0)
 					return;
+
+				/*
+				 * stopping() does not run while prev keeps the cpu, so
+				 * bill cpu.max here too. A throttled prev is not
+				 * extended; the SCX_ENQ_LAST enqueue then puts it aside.
+				 */
+				if (enable_cgroup_bw && !is_scheduler_task(prev)) {
+					struct mitosis_bw_task_ctx *bw_tctx;
+
+					if (!(bw_tctx = mitosis_bw_task_ctx_lookup(prev))) {
+						scx_bpf_error("mitosis_bw_task_ctx_lookup failed for pid %d",
+							      prev->pid);
+						return;
+					}
+					if (mitosis_bw_charge(NULL, bw_tctx, scx_bpf_now())) {
+						scx_bpf_error("cpu.max charge failed for pid %d", prev->pid);
+						return;
+					}
+					if (scx_cgroup_bw_throttled(NULL, (u64)bw_tctx) == -EAGAIN)
+						return;
+				}
 				scx_bpf_task_set_slice(prev, slice_ns);
 			}
 		}
@@ -1304,6 +1421,20 @@ void BPF_STRUCT_OPS(mitosis_dispatch, s32 cpu, struct task_struct *prev)
 		if (subcell)
 			subcell_llc_nr_queued_dec(subcell, llc);
 	}
+}
+
+void BPF_STRUCT_OPS(mitosis_dispatch, s32 cpu, struct task_struct *prev)
+{
+	int bw_err;
+
+	if (enable_cgroup_bw) {
+		if ((bw_err = scx_cgroup_bw_reenqueue())) {
+			scx_bpf_error("scx_cgroup_bw_reenqueue failed: %d", bw_err);
+			return;
+		}
+	}
+
+	mitosis_dispatch_impl(cpu, prev);
 }
 
 /*
@@ -1408,6 +1539,16 @@ void BPF_STRUCT_OPS(mitosis_running, struct task_struct *p)
 		return;
 	/* Record the running slice start time. */
 	tctx->started_running_at = now;
+
+	if (enable_cgroup_bw && !is_scheduler_task(p)) {
+		struct mitosis_bw_task_ctx *bw_tctx;
+
+		if (!(bw_tctx = mitosis_bw_task_ctx_lookup(p))) {
+			scx_bpf_error("mitosis_bw_task_ctx_lookup failed for pid %d", p->pid);
+			return;
+		}
+		bw_tctx->charged_at = now;
+	}
 	tctx->running_accounted_at = scx_clock_task(scx_bpf_task_cpu(p));
 
 	/* Shrink our slice if a pinned task is queued on this CPU's DSQ. */
@@ -1452,6 +1593,8 @@ void BPF_STRUCT_OPS(mitosis_stopping, struct task_struct *p, bool runnable)
 	u32 cidx;
 	u32 subcell_idx;
 	s32 packed_subcell;
+	struct mitosis_bw_task_ctx *bw_tctx;
+	int bw_err;
 
 	if (!(cctx = lookup_cpu_ctx(scx_bpf_task_cpu(p))) || !(tctx = lookup_task_ctx(p)))
 		return;
@@ -1481,6 +1624,20 @@ void BPF_STRUCT_OPS(mitosis_stopping, struct task_struct *p, bool runnable)
 	tctx->started_running_at = now;
 
 	update_task_runtime_ewma(tctx, used);
+
+	if (enable_cgroup_bw && !is_scheduler_task(p)) {
+		if (!(bw_tctx = mitosis_bw_task_ctx_lookup(p))) {
+			scx_bpf_error("mitosis_bw_task_ctx_lookup failed for pid %d", p->pid);
+			return;
+		}
+
+		/* Bill wall-clock runtime, not weighted vtime, against cpu.max. */
+		bw_err = mitosis_bw_charge(p, bw_tctx, now);
+		if (bw_err) {
+			scx_bpf_error("scx_cgroup_bw_consume failed for pid %d: %d", p->pid, bw_err);
+			return;
+		}
+	}
 
 	/* scale the execution time by the inverse of the weight and charge */
 	if (p->scx.weight == 0) {
@@ -1626,22 +1783,63 @@ static int init_cgrp_ctx_with_ancestors(struct cgroup *cgrp)
 	return init_cgrp_ctx(cgrp);
 }
 
-s32 BPF_STRUCT_OPS(mitosis_cgroup_init, struct cgroup *cgrp, struct scx_cgroup_init_args *args)
+/*
+ * Cell management tracks cgroups through tracepoints. The SCX cgroup callbacks
+ * only feed cpu.max enforcement.
+ */
+s32 BPF_STRUCT_OPS_SLEEPABLE(mitosis_cgroup_init, struct cgroup *cgrp, struct scx_cgroup_init_args *args)
 {
-	// Cell management uses tracepoint cgroup tracking.
-	return 0;
+	int ret;
+
+	if (!enable_cgroup_bw)
+		return 0;
+
+	ret = scx_cgroup_bw_init(cgrp, args);
+	if (ret)
+		scx_bpf_error("scx_cgroup_bw_init failed for cgid %llu: %d", cgrp->kn->id, ret);
+	return ret;
 }
 
 void BPF_STRUCT_OPS(mitosis_cgroup_exit, struct cgroup *cgrp)
 {
-	// Cell management uses tracepoint cgroup tracking.
-	return;
+	int ret;
+
+	if (!enable_cgroup_bw)
+		return;
+
+	ret = scx_cgroup_bw_exit(cgrp);
+	if (ret)
+		scx_bpf_error("scx_cgroup_bw_exit failed for cgid %llu: %d", cgrp->kn->id, ret);
 }
 
 void BPF_STRUCT_OPS(mitosis_cgroup_move, struct task_struct *p, struct cgroup *from, struct cgroup *to)
 {
-	// Cell management uses tracepoint cgroup tracking.
-	return;
+	struct mitosis_bw_task_ctx *bw_tctx;
+	int ret;
+
+	if (!enable_cgroup_bw)
+		return;
+
+	if (!(bw_tctx = mitosis_bw_task_ctx_lookup(p))) {
+		scx_bpf_error("mitosis_bw_task_ctx_lookup failed for pid %d", p->pid);
+		return;
+	}
+
+	ret = scx_cgroup_bw_move(p, (u64)bw_tctx, from, to);
+	if (ret)
+		scx_bpf_error("scx_cgroup_bw_move failed for pid %d: %d", p->pid, ret);
+}
+
+void BPF_STRUCT_OPS(mitosis_cgroup_set_bandwidth, struct cgroup *cgrp, u64 period_us, u64 quota_us, u64 burst_us)
+{
+	int ret;
+
+	if (!enable_cgroup_bw)
+		return;
+
+	ret = scx_cgroup_bw_set(cgrp, period_us, quota_us, burst_us);
+	if (ret)
+		scx_bpf_error("scx_cgroup_bw_set failed for cgid %llu: %d", cgrp->kn->id, ret);
 }
 
 /* Tracepoints provide cgroup lifecycle tracking for cell management. */
@@ -1744,6 +1942,13 @@ s32 BPF_STRUCT_OPS_SLEEPABLE(mitosis_init_task, struct task_struct *p, struct sc
 	struct cgroup *cgrp __free(cgroup) = NULL;
 	int ret;
 
+	if (enable_cgroup_bw) {
+		if (!mitosis_bw_task_ctx_create(p)) {
+			scx_bpf_error("mitosis_bw_task_ctx_create");
+			return -ENOMEM;
+		}
+	}
+
 	/*
 	 * Get the task's actual default-hierarchy cgroup and ensure its hierarchy
 	 * has storage before assigning the task to a cell.
@@ -1768,6 +1973,46 @@ s32 BPF_STRUCT_OPS_SLEEPABLE(mitosis_init_task, struct task_struct *p, struct sc
 	}
 
 	return 0;
+}
+
+/*
+ * A task put aside by cpu.max can still be dequeued, e.g. by an affinity
+ * change. Unlink it so the following enqueue starts from a clean state.
+ */
+void BPF_STRUCT_OPS(mitosis_dequeue, struct task_struct *p, u64 deq_flags)
+{
+	struct mitosis_bw_task_ctx *bw_tctx;
+
+	if (!enable_cgroup_bw || is_scheduler_task(p))
+		return;
+
+	if (!(bw_tctx = mitosis_bw_task_ctx_lookup(p)))
+		return;
+
+	if (scx_cgroup_bw_is_task_throttled((u64)bw_tctx))
+		scx_cgroup_bw_cancel((u64)bw_tctx, SCX_CGROUP_BW_CANCEL_UNLINK);
+}
+
+void BPF_STRUCT_OPS(mitosis_exit_task, struct task_struct *p, struct scx_exit_task_args *args)
+{
+	struct mitosis_bw_task_ctx *bw_tctx;
+	int ret;
+
+	if (!enable_cgroup_bw)
+		return;
+
+	if (!(bw_tctx = mitosis_bw_task_ctx_lookup(p))) {
+		scx_bpf_error("mitosis_bw_task_ctx_lookup failed for pid %d", p->pid);
+		return;
+	}
+
+	ret = scx_cgroup_bw_cancel((u64)bw_tctx, SCX_CGROUP_BW_CANCEL_DROP);
+	if (ret) {
+		scx_bpf_error("scx_cgroup_bw_cancel failed for pid %d: %d", p->pid, ret);
+		return;
+	}
+
+	mitosis_bw_task_ctx_free(p);
 }
 
 __hidden void dump_cpumask_word(s32 word, const struct cpumask *cpumask)
@@ -2096,6 +2341,12 @@ s32 BPF_STRUCT_OPS_SLEEPABLE(mitosis_init)
 
 		cell->in_use = true;
 		cell->subcells[0].in_use = 1;
+	}
+
+	mitosis_root_tgid = (u32)(bpf_get_current_pid_tgid() >> 32);
+	if (enable_cgroup_bw) {
+		struct scx_cgroup_bw_config config = {};
+		return scx_cgroup_bw_lib_init(&config);
 	}
 
 	return 0;
@@ -2550,9 +2801,12 @@ SCX_OPS_DEFINE(mitosis,
 	       .quiescent		= (void *)mitosis_quiescent,
 	       .set_cpumask		= (void *)mitosis_set_cpumask,
 	       .init_task		= (void *)mitosis_init_task,
+	       .dequeue		= (void *)mitosis_dequeue,
+	       .exit_task		= (void *)mitosis_exit_task,
 	       .cgroup_init		= (void *)mitosis_cgroup_init,
 	       .cgroup_exit		= (void *)mitosis_cgroup_exit,
 	       .cgroup_move		= (void *)mitosis_cgroup_move,
+	       .cgroup_set_bandwidth	= (void *)mitosis_cgroup_set_bandwidth,
 	       .dump 			= (void *)mitosis_dump,
 	       .dump_task		= (void *)mitosis_dump_task,
 	       .init			= (void *)mitosis_init,
