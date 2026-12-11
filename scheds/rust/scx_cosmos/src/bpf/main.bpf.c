@@ -328,7 +328,6 @@ struct task_ctx *try_lookup_task_ctx(const struct task_struct *p)
 struct cpu_ctx {
 	u64 last_update;
 	u64 perf_lvl;
-	u64 perf_events;
 	u64 busy_avg;
 	u64 busy_eval_at;
 	u64 acc_utime;
@@ -352,15 +351,10 @@ struct cpu_ctx *try_lookup_cpu_ctx(s32 cpu)
 	return bpf_map_lookup_percpu_elem(&cpu_ctx_stor, &idx, cpu);
 }
 
-static void update_counters(struct task_struct *p, struct task_ctx *tctx, s32 cpu)
+static void update_counters(struct task_struct *p, struct task_ctx *tctx)
 {
-	struct cpu_ctx *cctx;
 	u64 delta = 0;
 	u64 sticky_delta = 0;
-
-	cctx = try_lookup_cpu_ctx(cpu);
-	if (cctx)
-		cctx->perf_events += delta;
 
 	if (perf_config) {
 		scx_pmu_read(p, perf_config, &delta, true);
@@ -1662,7 +1656,7 @@ void BPF_STRUCT_OPS(cosmos_stopping, struct task_struct *p, bool runnable)
 	/* Update task's performance counters */
 	if (perf_config || perf_sticky) {
 		scx_pmu_event_stop(p);
-		update_counters(p, tctx, cpu);
+		update_counters(p, tctx);
 	}
 
 	/*
@@ -1823,7 +1817,6 @@ s32 BPF_STRUCT_OPS_SLEEPABLE(cosmos_init)
 	u64 now = bpf_ktime_get_ns();
 	int err;
 	int cpu;
-	struct cpu_ctx *cctx;
 
 	nr_cpu_ids = scx_bpf_nr_cpu_ids();
 
@@ -1872,13 +1865,6 @@ s32 BPF_STRUCT_OPS_SLEEPABLE(cosmos_init)
 			scx_bpf_error("failed to create shared DSQ: %d", err);
 			return err;
 		}
-	}
-
-	bpf_for(cpu, 0, nr_cpu_ids) {
-		cctx = try_lookup_cpu_ctx(cpu);
-		if (!cctx)
-			continue;
-		cctx->perf_events = 0;
 	}
 
 	if (perf_config) {
