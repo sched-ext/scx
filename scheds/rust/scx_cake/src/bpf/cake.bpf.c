@@ -2338,7 +2338,7 @@ s32 BPF_STRUCT_OPS(cake_select_cpu, struct task_struct *p, s32 prev_cpu,
 			wr->hint = h | CAKE_HINT_WOKE;
 
 		if (((h >> CAKE_HINT_CONF_SHIFT) & CAKE_HINT_CONF_MAX) >= CAKE_HINT_CONF_MAX &&
-		    !(wake_flags & CAKE_WAKE_SYNC) &&
+		    (!(wake_flags & CAKE_WAKE_SYNC) || (p->flags & PF_IO_WORKER)) &&
 		    cake_serial_try(p, wc, prev_cpu)) {
 			c = (s32)wc;
 			flags = 0;
@@ -2373,33 +2373,38 @@ s32 BPF_STRUCT_OPS(cake_select_cpu, struct task_struct *p, s32 prev_cpu,
 	/* One whole-core snapshot for home test and warm claim; the atomic claim decides. */
 	if (cake_one_word)
 		cores = cake_core_word();
-	if (cake_one_word && prev_cpu >= 0 &&
-	    (!(wake_flags & CAKE_WAKE_SYNC) || stage) &&
-	    cake_core_busy(cores, prev_cpu)) {
-		/* PROBE: the exile a one-word host could not count. */
-		if (stage)
-			cake_stat_inc(CAKE_STAT_HD_COREBUSY);
-		goto skip_home;
-	}
-	/* Another task's held seat is not this task's home. */
-	seat_blocked = prev_cpu >= 0 &&
-		       cake_seat_blocks(prev_cpu, p, CAKE_SITE_LEAK_HOME);
-	if (cake_tog_probe && stage && prev_cpu >= 0 && !seat_blocked)
-		cake_stat_inc(CAKE_SITE_STAGE_PROBE);
-	/* Warm home, not on a contended core; a stage keeps it on SYNC: L1 beats the waker's. */
-	if ((!(wake_flags & CAKE_WAKE_SYNC) || stage) &&
-	    prev_cpu >= 0 && !seat_blocked) {
-		if (cake_starved_turn(p) && !cake_subhandoff(p))
-			home_decline = CAKE_STAT_HD_STARVED;
-		/* The thread, not the core: a sibling pays less than a cold home. */
-		else if (cake_cpu_irq_bad(prev_cpu))
-			home_decline = CAKE_STAT_HD_IRQ;
-		else if (!cake_allowed(p, prev_cpu))
-			home_decline = CAKE_STAT_HD_AFF;
-		else {
-			home_askable = true;
-			home_decline = !cake_one_word && cake_core_contended(prev_cpu) ?
-				CAKE_STAT_HD_CONTENDED : CAKE_STAT_HD_NOTIDLE;
+	{
+		bool keep_sync = stage || (p->flags & PF_IO_WORKER);
+
+		if (cake_one_word && prev_cpu >= 0 &&
+		    (!(wake_flags & CAKE_WAKE_SYNC) || keep_sync) &&
+		    cake_core_busy(cores, prev_cpu) &&
+		    (stage || !((p->flags & PF_IO_WORKER) || cake_subhandoff(p)))) {
+			/* PROBE: the exile a one-word host could not count. */
+			if (stage)
+				cake_stat_inc(CAKE_STAT_HD_COREBUSY);
+			goto skip_home;
+		}
+		/* Another task's held seat is not this task's home. */
+		seat_blocked = prev_cpu >= 0 &&
+			       cake_seat_blocks(prev_cpu, p, CAKE_SITE_LEAK_HOME);
+		if (cake_tog_probe && stage && prev_cpu >= 0 && !seat_blocked)
+			cake_stat_inc(CAKE_SITE_STAGE_PROBE);
+		/* Warm home, not on a contended core; stages and io_uring workers keep it on SYNC. */
+		if ((!(wake_flags & CAKE_WAKE_SYNC) || keep_sync) &&
+		    prev_cpu >= 0 && !seat_blocked) {
+			if (cake_starved_turn(p) && !cake_subhandoff(p))
+				home_decline = CAKE_STAT_HD_STARVED;
+			/* The thread, not the core: a sibling pays less than a cold home. */
+			else if (cake_cpu_irq_bad(prev_cpu))
+				home_decline = CAKE_STAT_HD_IRQ;
+			else if (!cake_allowed(p, prev_cpu))
+				home_decline = CAKE_STAT_HD_AFF;
+			else {
+				home_askable = true;
+				home_decline = !cake_one_word && cake_core_contended(prev_cpu) ?
+					CAKE_STAT_HD_CONTENDED : CAKE_STAT_HD_NOTIDLE;
+			}
 		}
 	}
 	if (home_askable && home_decline != CAKE_STAT_HD_CONTENDED &&

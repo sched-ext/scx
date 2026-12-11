@@ -13,7 +13,7 @@ Inputs: task behaviour, idle CPUs and topology. Games are never identified by na
 | CPU | a logical CPU; SMT siblings share one core |
 | LLC | last-level cache shared by a group of CPUs (an AMD CCD) |
 | One-word host | every present CPU ID is below 64, so one 64-bit word holds a CPU set |
-| Handoff floor | startup-calibrated migration break-even (`cross - same` ping-pong probe, 512–12,000 ns; fallback 1,464 ns): a run this short "woke someone and got out of the way" |
+| Handoff floor | startup-calibrated wake-then-block quantum (`2 x (same + cross)` ping-pong probe, 1,024–12,000 ns; fallback 1,464 ns): a run this short "woke someone and got out of the way" |
 | Seat | one-word hosts: the CPU a stage task last blocked on. Others avoid it while it sits idle; once something else runs there, the stage may take it back |
 | IRQ-busy | an IRQ sink, inside a handler now, or IRQ-hot on a patched kernel ([signals](#interrupt-aware-placement)) |
 
@@ -30,8 +30,8 @@ mean burst = `sum_exec_runtime / nvcsw`.
 |---|---|---|
 | Starved | mean wait > mean burst | never preempted on wake; deeper wake key |
 | Turn-starved | mean wait > 2 x mean burst | takes the wake path; may leave its home |
-| Stage | mean burst >= calibrated seat burst (`44 x handoff_max`, clamped 64–256 us) | earns a seat; keeps its home on SYNC wakes; may move to the preferred LLC |
-| Sub-handoff | mean burst < handoff floor | keeps its warm home even when turn-starved |
+| Stage | mean burst >= calibrated seat burst (`100 x cross_median`, clamped 64–256 us) | earns a seat; keeps its home on SYNC wakes; may move to the preferred LLC |
+| Sub-handoff | mean burst < handoff floor | keeps its warm home even when turn-starved or when its SMT sibling is busy |
 
 ---
 
@@ -67,9 +67,9 @@ flowchart LR
 | Step | Rule |
 |---|---|
 | Fixed home | An owner returns to its allowed home first, keeping it off the serial handoff path. When a higher scheduling class already occupies it, Cake tries another allowed idle CPU, preferring the same LLC. If the claim fails, normal enqueue handles the wake. |
-| Serial handoff | queue behind the waker on its CPU, no preempt, when: the wakee is not a stage; that CPU's last 3 runs each woke a task and blocked within the handoff floor; the waker is within one handoff of its mean burst end; that CPU's own and local queues are empty; >= 3/4 of its LLC is idle; it is not IRQ-busy; the wake is not `WAKE_SYNC` or a device wake (patched kernel). `ops.running` verifies the placement wait and drops confidence if it exceeds 2x `handoff_max` |
+| Serial handoff | queue behind the waker on its CPU, no preempt, when: the wakee is not a stage; that CPU's last 3 runs each woke a task and blocked within the handoff floor; the waker is within one handoff of its mean burst end; that CPU's own and local queues are empty; >= 3/4 of its LLC is idle; it is not IRQ-busy; the wake is not `WAKE_SYNC` (except `PF_IO_WORKER`) or a device wake (patched kernel). `ops.running` verifies the placement wait and drops confidence if it exceeds 2x `handoff_max` |
 | Seat retake | a stage task takes its seat back from a queued, unpinned, non-stage task with PREEMPT (enqueue reroutes that task); only once something else ran there, never on an IRQ-busy CPU |
-| Warm home | the previous CPU, if idle. Skipped for: a SYNC wake that is not a stage; a core not fully idle (one-word hosts); another task's held seat; turn-starved and not sub-handoff; IRQ-busy; a contended core (wide hosts) |
+| Warm home | the previous CPU, if idle. Skipped for: a SYNC wake that is neither a stage nor `PF_IO_WORKER`; a core not fully idle (one-word hosts, except `PF_IO_WORKER` and sub-handoff tasks); another task's held seat; turn-starved and not sub-handoff; IRQ-busy; a contended core (wide hosts) |
 | Idle claim | one-word hosts, inside one LLC: the task's, or the waker's for a non-stage task on a multi-LLC host; a stage off the preferred LLC moves there when a whole core is free. The starting CPU first if it is a whole idle core, no seat and no IRQ sink, then up to `claim_tries` picks by: big cores (hybrid), then whole idle core, then not a seat, then no IRQ sink on the core, not in deep idle, then platform rank, then lowest ID |
 | Undecided | the previous CPU runs a task that is not starved, and the wakee is neither a kernel thread nor turn-starved: claim a clean idle CPU (below). Otherwise enqueue routes it |
 

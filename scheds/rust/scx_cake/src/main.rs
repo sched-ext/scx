@@ -428,7 +428,7 @@ struct HandoffTimings {
 }
 
 const HANDOFF_DEFAULT_NS: u64 = 1_464;
-const HANDOFF_MIN_NS: u64 = 512;
+const HANDOFF_MIN_NS: u64 = 1_024;
 const HANDOFF_MAX_NS: u64 = 12_000;
 const SLICE_FLOOR_MIN_NS: u64 = 512;
 const SLICE_FLOOR_MAX_NS: u64 = 4_096;
@@ -437,7 +437,7 @@ const SEAT_BURST_FLOOR_NS: u64 = bpf_intf::consts_SEAT_BURST_MIN_NS as u64;
 const SEAT_BURST_CEIL_NS: u64 = 256_000;
 
 /// Derive decoupled BPF timing constants from same-CPU and cross-CPU wake probes.
-/// Waiting behind a waker beats migrating iff remaining runtime < (cross - same).
+/// A wake-then-block quantum covers the local wake/block path plus one cross-CPU hop.
 fn derive_handoff_timings(
     same: Option<HandoffProbe>,
     cross: Option<HandoffProbe>,
@@ -446,13 +446,14 @@ fn derive_handoff_timings(
     let handoff_max_ns = if let Some(ns) = handoff_override {
         ns
     } else if let (Some(s), Some(x)) = (same, cross) {
-        if x.median > s.median {
-            (x.median - s.median).clamp(HANDOFF_MIN_NS, HANDOFF_MAX_NS)
-        } else {
-            (x.median / 2).clamp(HANDOFF_MIN_NS, HANDOFF_MAX_NS)
-        }
+        s.median
+            .saturating_add(x.median)
+            .saturating_mul(2)
+            .clamp(HANDOFF_MIN_NS, HANDOFF_MAX_NS)
     } else if let Some(x) = cross {
-        (x.median / 2).clamp(HANDOFF_MIN_NS, HANDOFF_MAX_NS)
+        x.median
+            .saturating_mul(3)
+            .clamp(HANDOFF_MIN_NS, HANDOFF_MAX_NS)
     } else {
         HANDOFF_DEFAULT_NS
     };
@@ -463,8 +464,9 @@ fn derive_handoff_timings(
         .clamp(SLICE_FLOOR_MIN_NS, SLICE_FLOOR_MAX_NS);
     let slice_floor_ns = (raw_floor + tag_align - 1) & !(tag_align - 1);
     let deep_idle_ns = handoff_max_ns.saturating_mul(2).max(DEEP_IDLE_MIN_NS);
-    let seat_burst_ns = handoff_max_ns
-        .saturating_mul(44)
+    let seat_basis = cross.map_or(handoff_max_ns / 2, |x| x.median);
+    let seat_burst_ns = seat_basis
+        .saturating_mul(100)
         .clamp(SEAT_BURST_FLOOR_NS, SEAT_BURST_CEIL_NS);
 
     HandoffTimings {
@@ -2565,19 +2567,35 @@ mod tests {
     fn handoff_timings_scale_with_migration_overhead() {
         let fast = super::derive_handoff_timings(
             Some(super::HandoffProbe {
-                median: 1_500,
-                p99: 3_000,
+                median: 505,
+                p99: 644,
             }),
             Some(super::HandoffProbe {
-                median: 3_200,
-                p99: 6_500,
+                median: 552,
+                p99: 700,
             }),
             None,
         );
-        assert_eq!(fast.handoff_max_ns, 1_700);
-        assert_eq!(fast.slice_floor_ns, 1_504); // 1500 aligned up to 32
-        assert_eq!(fast.deep_idle_ns, 4_000);
-        assert_eq!(fast.seat_burst_ns, 74_800);
+        assert_eq!(fast.handoff_max_ns, 2_114);
+        assert_eq!(fast.slice_floor_ns, 512);
+        assert_eq!(fast.deep_idle_ns, 4_228);
+        assert_eq!(fast.seat_burst_ns, 64_000);
+
+        let mid = super::derive_handoff_timings(
+            Some(super::HandoffProbe {
+                median: 1_000,
+                p99: 2_000,
+            }),
+            Some(super::HandoffProbe {
+                median: 1_500,
+                p99: 3_000,
+            }),
+            None,
+        );
+        assert_eq!(mid.handoff_max_ns, 5_000);
+        assert_eq!(mid.slice_floor_ns, 1_024); // 1000 aligned up to 32
+        assert_eq!(mid.deep_idle_ns, 10_000);
+        assert_eq!(mid.seat_burst_ns, 150_000);
 
         let slow = super::derive_handoff_timings(
             Some(super::HandoffProbe {
@@ -2590,38 +2608,24 @@ mod tests {
             }),
             None,
         );
-        assert_eq!(slow.handoff_max_ns, 5_500);
+        assert_eq!(slow.handoff_max_ns, 12_000);
         assert_eq!(slow.slice_floor_ns, 2_816);
-        assert_eq!(slow.deep_idle_ns, 11_000);
-        assert_eq!(slow.seat_burst_ns, 242_000);
-
-        // Inverted/noisy probe falls back to half cross-CPU hop, clamped.
-        let inverted = super::derive_handoff_timings(
-            Some(super::HandoffProbe {
-                median: 3_000,
-                p99: 5_000,
-            }),
-            Some(super::HandoffProbe {
-                median: 2_600,
-                p99: 5_000,
-            }),
-            None,
-        );
-        assert_eq!(inverted.handoff_max_ns, 1_300);
+        assert_eq!(slow.deep_idle_ns, 24_000);
+        assert_eq!(slow.seat_burst_ns, 256_000);
 
         // Policy override sets handoff_max_ns without breaking slice floor alignment.
         let overridden = super::derive_handoff_timings(None, None, Some(2_500));
         assert_eq!(overridden.handoff_max_ns, 2_500);
         assert_eq!(overridden.slice_floor_ns % 32, 0);
         assert_eq!(overridden.deep_idle_ns, 5_000);
-        assert_eq!(overridden.seat_burst_ns, 110_000);
+        assert_eq!(overridden.seat_burst_ns, 125_000);
 
         // Total probe failure falls back safely to defaults.
         let fallback = super::derive_handoff_timings(None, None, None);
         assert_eq!(fallback.handoff_max_ns, super::HANDOFF_DEFAULT_NS);
         assert_eq!(fallback.slice_floor_ns, 1_472);
         assert_eq!(fallback.deep_idle_ns, 4_000);
-        assert_eq!(fallback.seat_burst_ns, super::HANDOFF_DEFAULT_NS * 44);
+        assert_eq!(fallback.seat_burst_ns, 73_200);
     }
 
     #[test]
