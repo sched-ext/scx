@@ -17,7 +17,7 @@
  */
 static void util_set_running(task_ctx_t *tctx, bool running, u64 now)
 {
-	ravg_accumulate_arena(&tctx->run_avg, running, now, UTIL_HALF_LIFE_NS);
+	load_set_running_arena(&tctx->run_avg, running, now);
 }
 
 /*
@@ -32,7 +32,7 @@ static void util_set_running(task_ctx_t *tctx, bool running, u64 now)
  */
 static u64 task_util(task_ctx_t *tctx, u64 now)
 {
-	u64 util = ravg_read_arena(&tctx->run_avg, now, UTIL_HALF_LIFE_NS) >> UTIL_SHIFT;
+	u64 util = load_read_arena(&tctx->run_avg, now);
 
 	return MAX(util, tctx->util_est);
 }
@@ -54,7 +54,7 @@ static u64 task_util(task_ctx_t *tctx, u64 now)
  */
 static void util_est_update(task_ctx_t *tctx, u64 now)
 {
-	u64 dequeued = ravg_read_arena(&tctx->run_avg, now, UTIL_HALF_LIFE_NS) >> UTIL_SHIFT;
+	u64 dequeued = load_read_arena(&tctx->run_avg, now);
 
 	if (tctx->util_est <= dequeued)
 		tctx->util_est = dequeued;
@@ -75,7 +75,7 @@ static void cid_util_set_running(s32 cid, bool running, u64 now)
 	 */
 	if (!cid_valid(cid))
 		return;
-	ravg_accumulate_arena(&cid_ctx(cid)->run_avg, running, now, UTIL_HALF_LIFE_NS);
+	load_set_running_arena(&cid_ctx(cid)->run_avg, running, now);
 }
 
 /*
@@ -84,7 +84,7 @@ static void cid_util_set_running(s32 cid, bool running, u64 now)
  */
 static u64 cid_util(s32 cid, u64 now)
 {
-	return ravg_read_arena(&cid_ctx(cid)->run_avg, now, UTIL_HALF_LIFE_NS) >> UTIL_SHIFT;
+	return load_read_arena(&cid_ctx(cid)->run_avg, now);
 }
 
 /*

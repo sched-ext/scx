@@ -29,6 +29,7 @@ fn main() {
         .add_source("src/bpf/lib/sdt_task.bpf.c")
         .add_source("src/bpf/lib/topology.bpf.c")
         .add_source("src/bpf/lib/ravg.bpf.c")
+        .add_source("src/bpf/lib/walt.bpf.c")
         .compile_link_gen()
         .unwrap();
 }

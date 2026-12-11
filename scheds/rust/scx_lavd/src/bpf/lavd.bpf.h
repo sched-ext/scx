@@ -8,6 +8,7 @@
 
 #include <scx/common.bpf.h>
 #include <bpf_arena_common.bpf.h>
+#include <lib/load.h>
 #include <lib/ravg.h>
 #include <lib/sdt_task.h>
 #include <lib/atq.h>
@@ -265,8 +266,8 @@ struct task_ctx {
 
 	/* --- cacheline 5 boundary (320 bytes): ravg/util read-mostly group --- */
 	u32	util_est __attribute__((aligned(CACHELINE_SIZE)));
-					/* Estimated task util using ravg duty cycle */
-	struct ravg_data avg_util_ravg;	/* Running average of task utilization using ravg */
+					/* Estimated task util, 0..LOAD_SCALE */
+	struct load_tracker avg_util;	/* Task utilization, see <lib/load.h> */
 	char	waker_comm[TASK_COMM_LEN + 1]; /* last waker's comm */
 
 	/* --- per-CPU warmth (cache/TLB state) --- */
@@ -578,8 +579,8 @@ struct cpu_ctx {
 	struct bpf_cpumask __kptr *temp_mask;	/* scratch: general-purpose */
 
 	struct ravg_data avg_irq_steal_ravg;	/* Running average of IRQ steal utilization using ravg */
-	struct ravg_data avg_util_ravg;	/* Running average of CPU utilization using ravg */
-	volatile u32	util_est;	/* Estimated CPU utilization from ravg tracking */
+	struct load_tracker avg_util;	/* CPU utilization, see <lib/load.h> */
+	volatile u32	util_est;	/* Estimated CPU utilization, 0..LOAD_SCALE */
 
 	/* --- cacheline 7 boundary (448 bytes): cross-CPU write-heavy accumulator --- */
 	/*
@@ -868,7 +869,7 @@ bool warm_cpu_wait_ok(task_ctx *taskc, s32 cpu, u64 now)
 
 /*
  * Return the task's load contribution for queued load tracking.
- * Uses RAVG util_est: [0, 1024], 128ms half-life, tracks duty cycle.
+ * Uses util_est: [0, LOAD_SCALE], duty cycle from <lib/load.h>.
  * Updated in lavd_runnable/lavd_quiescent — active under sched_ext.
  *
  * Note: kernel PELT p->se.avg.util_avg is NOT updated when sched_ext

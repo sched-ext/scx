@@ -65,6 +65,8 @@ enum SelfTestId {
     SCX_SELFTEST_ID_MINHEAP = 4,
     SCX_SELFTEST_ID_RBTREE = 5,
     SCX_SELFTEST_ID_TOPOLOGY = 6,
+    SCX_SELFTEST_ID_WALT = 7,
+    SCX_SELFTEST_ID_LOAD = 8,
 }
 
 fn available_tests() -> String {
@@ -82,6 +84,8 @@ const TEST_CASES: &[(&str, u32)] = &[
     ("minheap", SelfTestId::SCX_SELFTEST_ID_MINHEAP as u32),
     ("rbtree", SelfTestId::SCX_SELFTEST_ID_RBTREE as u32),
     ("topology", SelfTestId::SCX_SELFTEST_ID_TOPOLOGY as u32),
+    ("walt", SelfTestId::SCX_SELFTEST_ID_WALT as u32),
+    ("load", SelfTestId::SCX_SELFTEST_ID_LOAD as u32),
 ];
 
 #[derive(Debug, Parser)]
