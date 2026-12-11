@@ -145,6 +145,7 @@ void BPF_STRUCT_OPS(flow_enqueue, struct task_struct *p, u64 enq_flags)
 	pinned = flow_is_pinned(p);
 	llc = flow_llc_of(cpu);
 	deadline = flow_score_task(p, t);
+	flow_note_queued(t, flow_now());
 	/* ops.running() cuts the slice to size, see slice.bpf.h. */
 	slice = FLOW_SLICE_BOOST_MAX_NS;
 

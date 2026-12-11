@@ -19,10 +19,14 @@
  * ends every slice on time instead, whatever the tick rate, see
  * flow_time_slice().
  *
- * When the CPUs differ in capacity, CPU time counts as the work it got
- * done, see flow_work_on(), and flow_time_on() turns work back into the
- * time that a given CPU takes for it. A slice is time, so a burst is
- * turned into the time of the CPU it runs on before it sizes a slice.
+ * CPU time counts as the work it got done, see flow_work_on(): the time,
+ * scaled by the capacity of the CPU and by the share of its highest clock
+ * it ran at. A burst then has the same length on a slow core, under a
+ * power saving governor or a thermal cap as at full speed, and a game
+ * thread is not taken for a hog because its CPU clocked down. Bursts,
+ * charges, deadlines and the hog tests all go by work. flow_time_on()
+ * turns work back into the time that a given CPU takes for it, since a
+ * slice and the budget are time: they bound how long others wait.
  *
  * Copyright (c) 2026 Galih Tama <galpt@v.recipes>
  */
@@ -32,32 +36,60 @@
 #include "maps.bpf.h"
 
 /*
- * @ns of CPU time on @cpu, counted as the time the fastest CPU would take
- * for the same work. A task on a slow core is then charged for the work it
- * got done, rather than for the time the core took to do it.
+ * The work that @cpu gets done per nanosecond, where SCX_CPUPERF_ONE is the
+ * fastest CPU at its highest clock. The kernel works out the clock share
+ * from the cycle counters at every tick, so both ends of a run shorter
+ * than a tick mostly read the same value. A run is charged at the value
+ * read when it stops: an average of both ends would take two reads and be
+ * no closer for a run over several ticks. Kernels without
+ * scx_bpf_cpuperf_cur() count the capacity alone. FLOW_SPEED_MIN keeps a
+ * CPU that barely runs from turning a little work into a huge time.
+ */
+static __always_inline u64 flow_speed(s32 cpu)
+{
+	u64 perf = SCX_CPUPERF_ONE;
+
+	if (bpf_ksym_exists(scx_bpf_cpuperf_cur))
+		perf = scx_bpf_cpuperf_cur(cpu);
+	perf = flow_min(perf, SCX_CPUPERF_ONE);
+	return flow_max(flow_capacity(cpu) * perf / SCX_CPUPERF_ONE, FLOW_SPEED_MIN);
+}
+
+/*
+ * @ns of CPU time on @cpu, counted as the time the fastest CPU at its
+ * highest clock would take for the same work. A task on a slow or clocked
+ * down core is then charged for the work it got done, rather than for the
+ * time the core took to do it. Times too long to scale without overflow
+ * are left as they are, which no run comes close to.
  */
 static __always_inline u64 flow_work_on(s32 cpu, u64 ns)
 {
-	if (!flow_hybrid || !flow_cpu_valid(cpu))
+	if (!flow_cpu_valid(cpu) || ns > FLOW_SCALE_NS_MAX)
 		return ns;
-	return ns * flow_capacity(cpu) / SCX_CPUPERF_ONE;
+	return ns * flow_speed(cpu) / SCX_CPUPERF_ONE;
 }
 
 /* flow_work_on() for the CPU that @p last ran on. */
 static __always_inline u64 flow_work_of(const struct task_struct *p, u64 ns)
 {
-	return flow_hybrid ? flow_work_on(scx_bpf_task_cpu(p), ns) : ns;
+	return flow_work_on(scx_bpf_task_cpu(p), ns);
 }
 
 /* The CPU time that @cpu takes for @work, counted as by flow_work_on(). */
 static __always_inline u64 flow_time_on(s32 cpu, u64 work)
 {
-	u32 cap;
-
-	if (!flow_hybrid || !flow_cpu_valid(cpu))
+	if (!flow_cpu_valid(cpu) || work > FLOW_SCALE_NS_MAX)
 		return work;
-	cap = flow_capacity(cpu);
-	return cap ? work * SCX_CPUPERF_ONE / cap : work;
+	return work * SCX_CPUPERF_ONE / flow_speed(cpu);
+}
+
+/*
+ * A task that has run for @acc of work since it woke up computes without
+ * a break once that is more than a boosted slice.
+ */
+static __always_inline bool flow_long_burst(u64 acc)
+{
+	return acc >= FLOW_SLICE_BOOST_MAX_NS;
 }
 
 /*

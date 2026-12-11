@@ -4,18 +4,17 @@
  *
  * Userspace fills in the topology tables before the program is loaded, so
  * the hot paths look up the LLC, NUMA node and core group of a CPU with a
- * plain array access. The tables also carry the online CPUs, the L3 size
- * of each LLC and, when the CPUs differ in capacity, the capacity of each
- * CPU. Each CPU publishes what it is running in its own cache line for the
- * preemption and statistics code to read. With --helicoprion, each cgroup
- * also keeps its weight and busy task counts here, and the system keeps
- * the totals and whether the cgroups compete for the CPUs. Each CPU also
- * has a timer that ends slices on time, see slice.bpf.h. The
- * averages that the policy reads are defined in ewma.bpf.h, which
- * also holds the state they keep in the task, in the system statistics and
- * in the state of a CPU. Small helpers at the end of the file read and
- * change this state, so the policy code names what it wants instead of
- * the fields that hold it.
+ * plain array access. The tables also carry the online CPUs, the L3 size of
+ * each LLC and the capacity of each CPU. Each CPU publishes what it is
+ * running in its own cache line for the preemption and statistics code to
+ * read. With --helicoprion, each cgroup also keeps its weight and busy task
+ * counts here, and the system keeps the totals and whether the cgroups
+ * compete for the CPUs. Each CPU also has a timer that ends slices on time,
+ * see slice.bpf.h. The averages that the policy reads are defined in
+ * ewma.bpf.h, which also holds the state they keep in the task, in the
+ * system statistics and in the state of a CPU. Small helpers at the end of
+ * the file read and change this state, so the policy code names what it
+ * wants instead of the fields that hold it.
  *
  * Copyright (c) 2026 Galih Tama <galpt@v.recipes>
  */
@@ -118,6 +117,20 @@ enum flow_tunables {
 	FLOW_SYNC_SCORE_MIN		= 6,
 	FLOW_SYNC_SCORE_MAX		= 8,
 
+	/*
+	 * The shortest wait a queued task is allowed, see
+	 * flow_allowed_wait(). A running task gives way to one due before it
+	 * once it had a minimum slice, at the next tick, so a shorter wait
+	 * would count the normal turnover of a busy CPU as a miss.
+	 */
+	FLOW_WAIT_MIN_NS		= 2 * FLOW_SLICE_MIN_NS,
+
+	/*
+	 * How long before a latency critical task is due its LLC looks at
+	 * whether it still waits, about what an IPI and a switch take.
+	 */
+	FLOW_DUE_LEAD_NS		= 50000,	/* 50 us */
+
 	/* How often a task that keeps taking over CPUs is scored again. */
 	FLOW_RESCORE_NS			= 1000000,	/* 1 ms */
 
@@ -157,6 +170,13 @@ enum flow_task_flags {
 
 #define FLOW_CPUPERF_IDLE	(SCX_CPUPERF_ONE / 2)
 
+/*
+ * The least work a CPU is taken to get done per nanosecond, see
+ * flow_speed(), and the longest time that is scaled to work and back.
+ */
+#define FLOW_SPEED_MIN		(SCX_CPUPERF_ONE / 16)
+#define FLOW_SCALE_NS_MAX	(1ULL << 52)
+
 #include "ewma.bpf.h"
 
 /* How a task is charged while cgroups compete, see flow_refresh_cgrp(). */
@@ -181,6 +201,7 @@ struct flow_task_ctx {
 	u32	flags;			/* FLOW_FLAG_* */
 	s32	pinned_cpu;		/* CPU whose nr_pinned counts this task */
 	u32	sync_score;		/* how reliably it sleeps after waking others */
+	u64	due_clk;		/* when it should run, 0 once it ran */
 	u64	score_clk;		/* when last scored at a CPU hand-off */
 	struct flow_cgrp_share	cgrp;	/* charge while cgroups compete */
 	s32	last_waker;		/* pid of the task that last woke it up */
@@ -263,9 +284,10 @@ const volatile u32 flow_llc_kb[FLOW_MAX_LLCS];
 
 /*
  * Set when the CPUs differ in capacity, as on hybrid processors, see
- * capacity.rs. flow_cpu_cap then holds the capacity of each CPU, where the
- * fastest has SCX_CPUPERF_ONE. Every path that looks at capacities checks
- * flow_hybrid first, so the verifier drops them on other machines.
+ * capacity.rs. flow_cpu_cap holds the capacity of each CPU, where the
+ * fastest has SCX_CPUPERF_ONE, and every CPU has that when they are alike.
+ * Placement by capacity checks flow_hybrid first, so the verifier drops it
+ * on other machines.
  */
 const volatile bool flow_hybrid;
 const volatile u32 flow_cpu_cap[FLOW_MAX_CPUS];
@@ -345,6 +367,22 @@ struct {
 	__type(value, struct flow_timer);
 } stat_timer SEC(".maps");
 
+/*
+ * One timer per LLC that goes off when a latency critical task waiting
+ * there is about to be due, see preempt.bpf.h.
+ */
+struct flow_due_timer {
+	struct bpf_timer timer;
+	u64	armed_clk;		/* when it goes off, 0 if unset */
+};
+
+struct {
+	__uint(type, BPF_MAP_TYPE_ARRAY);
+	__uint(max_entries, FLOW_MAX_LLCS);
+	__type(key, u32);
+	__type(value, struct flow_due_timer);
+} due_timer SEC(".maps");
+
 /* One timer per CPU that ends slices on time, see slice.bpf.h. */
 struct {
 	__uint(type, BPF_MAP_TYPE_ARRAY);
@@ -369,7 +407,7 @@ static __always_inline bool flow_cpu_valid(s32 cpu)
 	return cpu >= 0 && (u32)cpu < flow_nr_cpus && (u32)cpu < FLOW_MAX_CPUS;
 }
 
-/* With flow_hybrid: the capacity of @cpu, SCX_CPUPERF_ONE for the fastest. */
+/* The capacity of @cpu, SCX_CPUPERF_ONE for the fastest. */
 static __always_inline u32 flow_capacity(s32 cpu)
 {
 	return flow_cpu_cap[cpu];
@@ -696,6 +734,29 @@ static __always_inline u64 flow_take_yield_credit(struct flow_task_ctx *t, u64 n
 
 	t->yield_ns = used + credit;
 	return credit;
+}
+
+/*
+ * The wall clock time by which @t, queued for a CPU, should run, see
+ * flow_allowed_wait(). Zero when it went straight to an idle CPU, and
+ * once it ran, so that each wait is checked once.
+ */
+static __always_inline u64 flow_due(const struct flow_task_ctx *t)
+{
+	return t->due_clk;
+}
+
+static __always_inline void flow_set_due(struct flow_task_ctx *t, u64 clk)
+{
+	t->due_clk = clk;
+}
+
+static __always_inline u64 flow_take_due(struct flow_task_ctx *t)
+{
+	u64 clk = t->due_clk;
+
+	t->due_clk = 0;
+	return clk;
 }
 
 /* The virtual time of @t. */

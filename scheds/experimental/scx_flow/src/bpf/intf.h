@@ -31,6 +31,8 @@ enum flow_stat_idx {
 	FLOW_STAT_KEEP,		/* previous task kept running with a new slice */
 	FLOW_STAT_PREEMPTED,	/* task stopped while still runnable */
 	FLOW_STAT_GAVE_WAY,	/* sched_yield() let a waiting task run */
+	FLOW_STAT_MISSED_CRIT,	/* critical task ran after its due time */
+	FLOW_STAT_MISSED_OTHER,	/* other task ran after its due time */
 	FLOW_NR_STATS,
 };
 

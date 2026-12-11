@@ -12,12 +12,12 @@
  * it, see flow_yield().
  *
  * Runtime is charged when a task stops running, from the CPU time that the
- * kernel accounted for the run, as the work done in it when the CPUs differ
- * in capacity, see fair.bpf.h. With --helicoprion, it is charged when the
- * task wakes up or is queued again, from the same count. At every tick, a
- * task that already had a minimum slice gives up the CPU when a waiting
- * task is due before it, see preempt.bpf.h. With --helicoprion, the cgroup
- * callbacks keep the weight of each cgroup for that charge.
+ * kernel accounted for the run, as the work done in it, see slice.bpf.h.
+ * With --helicoprion, it is charged when the task wakes up or is queued
+ * again, from the same count. At every tick, a task that already had a
+ * minimum slice gives up the CPU when a waiting task is due before it, see
+ * preempt.bpf.h. With --helicoprion, the cgroup callbacks keep the weight
+ * of each cgroup for that charge.
  *
  * A busy CPU asks for its highest performance level when a task starts
  * and refreshes the request every tick, because the cpufreq governor
@@ -52,14 +52,14 @@ static bool flow_steal(s32 cpu, u32 llc, bool same_node)
 }
 
 /*
- * A task that computed for longer than a boosted slice without sleeping
- * does not move the system virtual time, so it cannot drag the clock away
- * from the tasks that run in short bursts. While cgroups compete it does,
- * so that the cgroup factors can tell such tasks apart.
+ * A task that computes without a break, see flow_long_burst(), does not
+ * move the system virtual time, so it cannot drag the clock away from the
+ * tasks that run in short bursts. While cgroups compete it does, so that
+ * the cgroup factors can tell such tasks apart.
  */
-static __always_inline bool flow_long_burst(u64 acc)
+static __always_inline bool flow_moves_vtime(u64 acc)
 {
-	return acc >= FLOW_SLICE_BOOST_MAX_NS;
+	return flow_cgrp_active() || !flow_long_burst(acc);
 }
 
 /*
@@ -116,7 +116,7 @@ static bool flow_keep_prev(s32 cpu, u32 llc, struct task_struct *prev, bool alwa
 	if (!always && flow_due_ahead(cpu, llc, deadline))
 		return false;
 
-	if (cgrp || !flow_long_burst(acc))
+	if (flow_moves_vtime(acc))
 		flow_advance_vtime_now(vtime);
 	scx_bpf_task_set_dsq_vtime(prev, deadline);
 	slice = flow_calc_slice(t, cpu);
@@ -174,7 +174,7 @@ void BPF_STRUCT_OPS(flow_running, struct task_struct *p)
 		return;
 
 	now = flow_now();
-	if ((!flow_long_burst(flow_acc(t)) || flow_cgrp_active()) &&
+	if (flow_moves_vtime(flow_acc(t)) &&
 	    (!flow_moves_clock_in_grains() ||
 	     time_after(flow_vtime_of(t), flow_vtime_now() + FLOW_VTIME_GRAIN_NS)))
 		flow_advance_vtime_now(flow_vtime_of(t));
@@ -183,6 +183,7 @@ void BPF_STRUCT_OPS(flow_running, struct task_struct *p)
 	flow_begin_stint(p, t);
 
 	cs = flow_cpu_state(cpu);
+	flow_check_due(t, now);
 	flow_cs_set_lat_cri(cs, flow_lat_cri(t));
 	/*
 	 * Tasks are queued with the longest slice there is, or a shorter one
@@ -194,7 +195,7 @@ void BPF_STRUCT_OPS(flow_running, struct task_struct *p)
 	flow_time_slice(cpu, cs, slice, now);
 	flow_cs_set_est_stop(cs, flow_est_stop(t, cpu, flow_acc(t), slice, now));
 	flow_cs_leave_idle(cs);
-	flow_cs_set_burst_start(cs, now - flow_acc(t));
+	flow_cs_set_burst_start(cs, now - flow_time_on(cpu, flow_acc(t)));
 	flow_cs_count_run(cs, t);
 	flow_note_lat_crit(cs, t, now);
 
@@ -277,7 +278,7 @@ bool BPF_STRUCT_OPS(flow_yield, struct task_struct *from, struct task_struct *to
 	cs = flow_cpu_state(cpu);
 
 	flow_charge_yield(from, t);
-	flow_cs_set_burst_start(cs, flow_now() - flow_acc(t));
+	flow_cs_set_burst_start(cs, flow_now() - flow_time_on(cpu, flow_acc(t)));
 	if (flow_due_ahead(cpu, flow_llc_of(cpu), from->scx.dsq_vtime)) {
 		flow_set_flag(t, FLOW_FLAG_GAVE_WAY);
 		scx_bpf_task_set_slice(from, 0);
@@ -445,6 +446,11 @@ s32 BPF_STRUCT_OPS_SLEEPABLE(flow_init)
 	ret = flow_init_slice_timers();
 	if (ret) {
 		scx_bpf_error("failed to set up the slice timers (%d)", ret);
+		return ret;
+	}
+	ret = flow_init_due_timers();
+	if (ret) {
+		scx_bpf_error("failed to set up the due timers (%d)", ret);
 		return ret;
 	}
 	bpf_for(i, 0, flow_nr_usable) {

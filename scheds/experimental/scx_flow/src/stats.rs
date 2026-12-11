@@ -41,13 +41,17 @@ pub struct Metrics {
     pub preempted: u64,
     #[stat(desc = "Calls to sched_yield() that gave the CPU to a waiting task")]
     pub gave_way: u64,
+    #[stat(desc = "Latency critical tasks that ran after their due time")]
+    pub missed_crit: u64,
+    #[stat(desc = "Other tasks that ran after their due time")]
+    pub missed_other: u64,
 }
 
 impl Metrics {
     fn format<W: Write>(&self, w: &mut W) -> Result<()> {
         writeln!(
             w,
-            "queued={} dispatched={} direct={} steal={} fallback={} kick_idle={} kick_preempt={} keep={} preempted={} gave_way={}",
+            "queued={} dispatched={} direct={} steal={} fallback={} kick_idle={} kick_preempt={} keep={} preempted={} gave_way={} missed_crit={} missed_other={}",
             self.queued,
             self.dispatched,
             self.direct,
@@ -58,6 +62,8 @@ impl Metrics {
             self.keep,
             self.preempted,
             self.gave_way,
+            self.missed_crit,
+            self.missed_other,
         )?;
         Ok(())
     }
@@ -86,6 +92,8 @@ impl Metrics {
         self.keep = self.keep.wrapping_add(rhs.keep);
         self.preempted = self.preempted.wrapping_add(rhs.preempted);
         self.gave_way = self.gave_way.wrapping_add(rhs.gave_way);
+        self.missed_crit = self.missed_crit.wrapping_add(rhs.missed_crit);
+        self.missed_other = self.missed_other.wrapping_add(rhs.missed_other);
     }
 
     /// Print the statistics of a running scheduler every @intv.
@@ -134,6 +142,8 @@ impl Metrics {
             keep: self.keep.wrapping_sub(rhs.keep),
             preempted: self.preempted.wrapping_sub(rhs.preempted),
             gave_way: self.gave_way.wrapping_sub(rhs.gave_way),
+            missed_crit: self.missed_crit.wrapping_sub(rhs.missed_crit),
+            missed_other: self.missed_other.wrapping_sub(rhs.missed_other),
         }
     }
 }
@@ -175,6 +185,8 @@ mod tests {
             keep: 8,
             preempted: 9,
             gave_way: 10,
+            missed_crit: 11,
+            missed_other: 12,
         };
         let mut sum = one.clone();
         sum.add(&one);
@@ -182,5 +194,7 @@ mod tests {
         assert_eq!(sum.queued, 2);
         assert_eq!(sum.preempted, 18);
         assert_eq!(sum.gave_way, 20);
+        assert_eq!(sum.missed_crit, 22);
+        assert_eq!(sum.missed_other, 24);
     }
 }
