@@ -122,7 +122,7 @@ struct task_ctx {
 	u64 demand_window_at;
 	u64 window_run_ns;
 	u64 window_sleep_ns;
-	/* EWMA of run / (run + sleep), 1.0 == 1 << DEMAND_SHIFT. */
+	/* EWMA of run / (run + sleep), 1.0 == 1 << (DEMAND_SHIFT + demand_frac_bits). */
 	u32 demand;
 	/* Packed subcell whose vtime should be charged for this task. */
 	u32 vtime_charge_subcell;
