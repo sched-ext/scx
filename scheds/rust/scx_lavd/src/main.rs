@@ -789,6 +789,7 @@ impl<'a> Scheduler<'a> {
             .windows(2)
             .all(|w| w[0].cpu_cap == w[1].cpu_cap);
         rodata.is_autopilot_on = opts.autopilot;
+        rodata.no_core_compaction_forced = opts.no_core_compaction;
         rodata.verbose = debug_level;
         rodata.slice_max_ns = opts.slice_max_us * 1000;
         rodata.slice_min_ns = opts.slice_min_us * 1000;

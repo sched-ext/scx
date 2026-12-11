@@ -611,16 +611,21 @@ static int do_set_power_profile(s32 pm)
 			hr_sc);
 		break;
 	case LAVD_PM_BALANCED:
-		no_core_compaction = false;
+		/*
+		 * Keep core compaction off if the user explicitly asked for
+		 * it with --no-core-compaction. In that case, make all CPUs
+		 * active, as in performance mode.
+		 */
+		no_core_compaction = no_core_compaction_forced;
 		is_powersave_mode = false;
-		reinit_cpumask_for_performance = false;
+		reinit_cpumask_for_performance = no_core_compaction_forced;
 		debugln("Set the scheduler's power profile to balanced mode: %d",
 			hr_sc);
 		break;
 	case LAVD_PM_POWERSAVE:
-		no_core_compaction = false;
+		no_core_compaction = no_core_compaction_forced;
 		is_powersave_mode = true;
-		reinit_cpumask_for_performance = false;
+		reinit_cpumask_for_performance = no_core_compaction_forced;
 		debugln("Set the scheduler's power profile to power-save mode: %d",
 			hr_sc);
 		break;
