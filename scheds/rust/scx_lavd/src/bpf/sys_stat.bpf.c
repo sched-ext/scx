@@ -25,7 +25,7 @@ volatile u64		__weak balanced_mode_ns;
 volatile u64		__weak powersave_mode_ns;
 extern const volatile u64	slice_min_ns;
 extern const volatile u64	slice_max_ns;
-extern volatile bool		__weak no_core_compaction;
+extern volatile int		__weak power_mode;
 extern volatile bool		__weak reinit_cpumask_for_performance;
 
 int do_autopilot(void);
@@ -827,8 +827,9 @@ int update_sys_stat(void)
 	 * Perform core compaction for powersave and balance mode.
 	 * Or turn on all CPUs for performance mode.
 	 */
-	if (!no_core_compaction)
+	if (power_mode != LAVD_PM_PERFORMANCE) {
 		do_core_compaction();
+	}
 
 	if (reinit_cpumask_for_performance) {
 		reinit_cpumask_for_performance = false;

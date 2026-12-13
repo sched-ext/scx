@@ -12,7 +12,6 @@ extern const volatile u32	cpu_sibling[LAVD_CPU_ID_MAX]; /* siblings for CPUs whe
  */
 extern volatile bool		reinit_cpumask_for_performance;
 extern volatile bool		no_preemption;
-extern volatile bool		no_core_compaction;
 extern volatile bool		no_freq_scaling;
 
 extern const volatile bool	no_wake_sync;
