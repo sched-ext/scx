@@ -246,6 +246,10 @@ jobs:
           # A crate that only builds inside the repository, because its
           # build script or sources reach outside its own directory, fails
           # here and not after the release.
+          # The target directory is outside the checkout for that reason:
+          # cargo unpacks each package under <target>/package/<crate>, and
+          # in the default target/ a path such as ../../../lib would lead
+          # back into the repository and find what the package lacks.
           # Not through a process substitution: a failure in one would go
           # unseen and leave cargo package with no -p at all.
           crate_list=$(cargo metadata --locked --no-deps --format-version 1 |
@@ -259,7 +263,7 @@ jobs:
           for crate in "${crates[@]}"; do
             args+=(-p "$crate")
           done
-          cargo package --locked "${args[@]}"
+          cargo package --locked --target-dir "$RUNNER_TEMP/package-target" "${args[@]}"
 
   test:
     if: always() && (github.repository == 'sched-ext/scx' || github.event_name != 'schedule')
