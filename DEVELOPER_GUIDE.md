@@ -56,6 +56,38 @@ installed, it will pick up the pinned version automatically.
 
     $ cargo fmt
 
+### Raising the minimum Rust version
+
+Every package states its minimum supported Rust version (MSRV) as
+`rust-version` in its own `Cargo.toml`; there is no workspace-wide setting.
+Cargo's resolver goes by the `rust-version` of each package that uses a
+dependency, so for a shared dependency the lowest one wins, and raising only
+some of the manifests unlocks nothing. `scripts/bump-msrv.sh` raises all of
+them. Run it in the repository root:
+
+    $ scripts/bump-msrv.sh 1.95
+
+It sets `rust-version` in the `[package]` section of every `Cargo.toml` that
+Git tracks, the crates outside the workspace (`bpf/`, `plugins/`) included, and
+adds it to a package that has none. The virtual workspace manifest and packages
+that inherit `rust-version` from the workspace are left alone. The nested
+`Cargo.lock` files need no refresh: a lockfile does not record `rust-version`.
+
+Then let the resolver pick the versions the new minimum allows, and check that
+the workspace builds with exactly that toolchain:
+
+    $ cargo update
+    $ cargo +1.95 check --workspace
+
+`README.md` states the minimum toolchain too (`Rust` toolchain: >=1.91) and has
+to follow. `rust-toolchain.toml` and the CI use the stable channel, so there is
+nothing to change in them.
+
+To see what a higher minimum would unlock before changing any manifest, with
+`cargo upgrade` from [cargo-edit](https://github.com/killercup/cargo-edit):
+
+    $ cargo upgrade --incompatible --rust-version 1.95 --dry-run
+
 ## Useful Tools
 
 ## [systing](https://github.com/josefbacik/systing)
