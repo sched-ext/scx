@@ -21,6 +21,11 @@ enum scx_cgroup_consts {
 	CBW_CLOCK_BOOTTIME		= 7,
 	/* replenish period in nsec: 100 msec */
 	CBW_REPLENISH_PERIOD		= (100ULL * 1000ULL * 1000ULL),
+	/*
+	 * Carried debt is capped at this many replenish periods of quota,
+	 * so repaying an overrun takes at most 10 seconds.
+	 */
+	CBW_MAX_DEBT_PERIODS		= 100,
 	/* min replenish period in nsec after jitter compensation: 1 msec */
 	CBW_REPLENISH_PERIOD_MIN	= (1ULL * 1000ULL * 1000ULL),
 	/* min/max accounting period in nsec: 1 msec and 20 msec */
@@ -2718,6 +2723,12 @@ bool cbw_replenish_cgroup(scx_cgroup_ctx_t *cgx, u64 now)
 	 * zero without any special casing.
 	 */
 	debt = max(cgx->runtime_total_last - cgx->period_budget, 0LL);
+	/*
+	 * Overrun scales with the number of runnable tasks, not the quota. On
+	 * a tiny quota, uncapped debt could keep the cgroup throttled past the
+	 * sched_ext watchdog timeout and get the scheduler killed.
+	 */
+	debt = min(debt, (s64)(CBW_MAX_DEBT_PERIODS * cgx->nquota_ub));
 	burst_credit = clamp((s64)cgx->nquota - cgx->runtime_total_last,
 			     0LL, cgx->burst_remaining);
 
