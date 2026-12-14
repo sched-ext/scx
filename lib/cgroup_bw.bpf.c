@@ -2636,8 +2636,10 @@ int scx_cgroup_bw_put_aside(struct task_struct *p __arg_trusted, u64 ctx, u64 vt
 {
 	cbw_dbg(" [%s/%d]", p->comm, p->pid);
 
-	if (ctx)
+	if (ctx) {
+		((scx_task_cgroup_bw_t *)ctx)->pid = p->pid;
 		cbw_sync_bill_gen((scx_task_cgroup_bw_t *)ctx);
+	}
 	/* Park @p under its own billing cgroup (resolved from @p, cache-hot). */
 	return cbw_put_aside(ctx, vtime,
 			     cbw_bill_task((scx_task_cgroup_bw_t *)ctx, p));
