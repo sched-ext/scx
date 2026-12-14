@@ -56,6 +56,7 @@ impl Context {
 #[derive(Debug, Parser)]
 #[command(
     name = "scx_characterize",
+    version,
     about = "Workload characterization tool for sched_ext schedulers"
 )]
 struct Opts {
