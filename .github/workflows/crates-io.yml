@@ -1,0 +1,162 @@
+name: crates.io
+
+# Installs every published program from crates.io, the way a user does, and
+# keeps an issue open for as long as any of them fails. ci.yml checks that the
+# tree can be packaged; this checks what is on crates.io now, which also breaks
+# without any change here: a dependency or a toolchain release is enough.
+
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: '17 3 * * 1'
+
+defaults:
+  run:
+    shell: bash --noprofile --norc -eo pipefail {0}
+
+permissions:
+  contents: read
+
+env:
+  BPF_CLANG: clang-22
+  SCX_PACKAGES: "pkg-config clang clang-22 llvm-22 libbpf-dev libelf-dev libzstd-dev protobuf-compiler libcap-ng-dev libseccomp-dev"
+  ISSUE_TITLE: "crates.io: cargo install fails"
+
+jobs:
+  list:
+    if: github.repository == 'sched-ext/scx' || github.event_name != 'schedule'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    outputs:
+      crates: ${{ steps.list.outputs.crates }}
+    steps:
+      - uses: actions/checkout@v6
+      - uses: dtolnay/rust-toolchain@stable
+      - name: List the published programs
+        id: list
+        run: |
+          # The publishable crates of the workspace that have a binary and
+          # are on crates.io. cargo install has nothing to install from a
+          # library, and a crate that was never published is not a failure.
+          index_path() {
+            local n=${1,,}
+            case ${#n} in
+              1) echo "1/$n" ;;
+              2) echo "2/$n" ;;
+              3) echo "3/${n:0:1}/$n" ;;
+              *) echo "${n:0:2}/${n:2:2}/$n" ;;
+            esac
+          }
+          # Not through a process substitution: a failure in one would go
+          # unseen and leave the list short or empty.
+          crate_list=$(cargo metadata --locked --no-deps --format-version 1 |
+            jq -r '.packages[]
+                   | select(.publish == null)
+                   | select(any(.targets[]; .kind | index("bin")))
+                   | .name' | sort)
+          if [[ -z "$crate_list" ]]; then
+            echo "::error::No publishable programs found"
+            exit 1
+          fi
+          mapfile -t crates <<< "$crate_list"
+          published=()
+          for crate in "${crates[@]}"; do
+            # Only a 404 means that the crate was never published. Anything
+            # else is the registry failing, and skipping the crate then
+            # would pass the run without testing it.
+            status=$(curl -sS --retry 3 --connect-timeout 10 --max-time 30 \
+              -o /dev/null -w '%{http_code}' \
+              "https://index.crates.io/$(index_path "$crate")")
+            case "$status" in
+              200)
+                published+=("$crate")
+                ;;
+              404)
+                echo "::notice::$crate is not on crates.io, skipping it"
+                ;;
+              *)
+                echo "::error::The crates.io index answered HTTP $status for $crate"
+                exit 1
+                ;;
+            esac
+          done
+          if (( ${#published[@]} == 0 )); then
+            echo "::error::None of the publishable programs is on crates.io"
+            exit 1
+          fi
+          echo "crates=$(jq -cn '$ARGS.positional' --args "${published[@]}")" >> "$GITHUB_OUTPUT"
+
+  install:
+    needs: list
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      max-parallel: 8
+      matrix:
+        crate: ${{ fromJSON(needs.list.outputs.crates) }}
+        # --locked is the release as it was tested. Without it cargo takes
+        # the newest dependencies the requirements allow, which is what a
+        # plain "cargo install" gives a user.
+        deps: [locked, latest]
+    name: install (${{ matrix.crate }}, ${{ matrix.deps }})
+    steps:
+      # Only for the install-deps action: the crate comes from crates.io.
+      - uses: actions/checkout@v6
+        with:
+          sparse-checkout: .github
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: ./.github/actions/install-deps-action
+      - name: cargo install
+        env:
+          CRATE: ${{ matrix.crate }}
+          DEPS: ${{ matrix.deps }}
+        run: |
+          # Out of the checkout, so that nothing of the repository is used.
+          cd "$RUNNER_TEMP"
+          args=(--root "$RUNNER_TEMP/root")
+          if [ "$DEPS" = locked ]; then
+            args+=(--locked)
+          fi
+          cargo install "$CRATE" "${args[@]}"
+      - name: Run the installed programs
+        run: |
+          for program in "$RUNNER_TEMP"/root/bin/*; do
+            "$program" --version
+          done
+
+  report:
+    if: always() && github.event_name == 'schedule' && needs.list.result != 'skipped'
+    needs: [list, install]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      actions: read
+      issues: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+      FAILED: ${{ needs.list.result != 'success' || needs.install.result != 'success' }}
+    steps:
+      - name: Open, update or close the issue
+        run: |
+          issue=$(gh issue list --state open --search "in:title \"$ISSUE_TITLE\"" \
+            --json number,title --jq "map(select(.title == \"$ISSUE_TITLE\")) | .[0].number // empty")
+          if [ "$FAILED" = true ]; then
+            {
+              echo "The weekly crates.io check failed: $RUN_URL"
+              echo
+              echo "Failed jobs:"
+              echo
+              gh run view "${{ github.run_id }}" --json jobs \
+                --jq '.jobs[] | select(.conclusion != null and .conclusion != "success" and .conclusion != "skipped") | "- " + .name'
+            } > body.md
+            if [ -n "$issue" ]; then
+              gh issue comment "$issue" --body-file body.md
+            else
+              gh issue create --title "$ISSUE_TITLE" --body-file body.md
+            fi
+          elif [ -n "$issue" ]; then
+            gh issue close "$issue" --comment "The weekly crates.io check passes again: $RUN_URL"
+          fi
