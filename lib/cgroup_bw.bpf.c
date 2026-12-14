@@ -2675,8 +2675,15 @@ bool cbw_replenish_cgroup(scx_cgroup_ctx_t *cgx, u64 now)
 	/*
 	 * If the nquota_ub is infinite, we don’t need to replenish the cgroup.
 	 */
-	if (READ_ONCE(cgx->nquota_ub) == CBW_RUNTUME_INF)
+	if (READ_ONCE(cgx->nquota_ub) == CBW_RUNTUME_INF) {
+		/*
+		 * Drop any finite budget left from before the quota became
+		 * unlimited. The accounting timer throttles the cgroup once
+		 * its runtime reaches period_budget.
+		 */
+		WRITE_ONCE(cgx->period_budget, CBW_RUNTUME_INF);
 		goto out_no_replenish;
+	}
 
 	/*
 	 * Detect whether the cpu.max period boundary has been crossed.
