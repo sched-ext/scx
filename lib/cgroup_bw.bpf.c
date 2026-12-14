@@ -21,6 +21,10 @@ enum scx_cgroup_consts {
 	CBW_CLOCK_BOOTTIME		= 7,
 	/* replenish period in nsec: 100 msec */
 	CBW_REPLENISH_PERIOD		= (100ULL * 1000ULL * 1000ULL),
+	/* the kernel's default and maximum ops.timeout_ms: 30 sec */
+	CBW_WATCHDOG_TIMEOUT_MAX_MS	= 30000,
+	/* a throttle lasts at most this fraction of the watchdog timeout */
+	CBW_WATCHDOG_TIMEOUT_DIV	= 3,
 	/* min replenish period in nsec after jitter compensation: 1 msec */
 	CBW_REPLENISH_PERIOD_MIN	= (1ULL * 1000ULL * 1000ULL),
 	/* min/max accounting period in nsec: 1 msec and 20 msec */
@@ -82,6 +86,13 @@ static int cbw_root_level;
  * resolve the root cgroup pointer; see that function for details.
  */
 static u32 cbw_loader_tgid;
+
+/*
+ * Carried debt is capped at this many replenish periods of quota, so that a
+ * throttle lasts at most a third (CBW_WATCHDOG_TIMEOUT_DIV) of the scheduler's
+ * watchdog timeout. Set once by scx_cgroup_bw_lib_init().
+ */
+static u64 cbw_max_debt_periods;
 
 /**
  * Per-cgroup data structure containing cpu.max-related information.
@@ -894,6 +905,7 @@ __hidden
 int scx_cgroup_bw_lib_init(struct scx_cgroup_bw_config *config)
 {
 	struct bpf_timer *rp_timer, *ac_timer;
+	u64 timeout_ms, periods;
 	u32 key = 0;
 	int ret;
 
@@ -907,6 +919,12 @@ int scx_cgroup_bw_lib_init(struct scx_cgroup_bw_config *config)
 	if (!config)
 		return -EINVAL;
 	cbw_config = *config;
+
+	timeout_ms = config->timeout_ms ?: CBW_WATCHDOG_TIMEOUT_MAX_MS;
+	timeout_ms = min(timeout_ms, (u64)CBW_WATCHDOG_TIMEOUT_MAX_MS);
+	periods = timeout_ms * 1000000ULL / CBW_WATCHDOG_TIMEOUT_DIV;
+	periods /= CBW_REPLENISH_PERIOD;
+	cbw_max_debt_periods = max(periods, 1ULL);
 
 	/*
 	 * Set the root. A configured root is looked up by id. The hierarchy
@@ -2718,6 +2736,12 @@ bool cbw_replenish_cgroup(scx_cgroup_ctx_t *cgx, u64 now)
 	 * zero without any special casing.
 	 */
 	debt = max(cgx->runtime_total_last - cgx->period_budget, 0LL);
+	/*
+	 * Overrun scales with the number of runnable tasks, not the quota. On
+	 * a tiny quota, uncapped debt could keep the cgroup throttled past the
+	 * sched_ext watchdog timeout and get the scheduler killed.
+	 */
+	debt = min(debt, (s64)(cbw_max_debt_periods * cgx->nquota_ub));
 	burst_credit = clamp((s64)cgx->nquota - cgx->runtime_total_last,
 			     0LL, cgx->burst_remaining);
 

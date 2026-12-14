@@ -21,6 +21,12 @@ struct scx_cgroup_bw_config {
 	 * never throttled.
 	 */
 	u64		root_cgrp_id;
+
+	/*
+	 * The scheduler's ops.timeout_ms. 0 means 30 seconds, the kernel's
+	 * default and maximum. A throttle lasts at most a third of it.
+	 */
+	u32		timeout_ms;
 };
 
 /**
