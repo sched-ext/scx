@@ -171,6 +171,7 @@ static void collect_sys_stat(void)
 		u64 cur_idle_wall = 0, past_idle_wall;
 		u64 dom_pinned_task_time_wall, dom_pinned_task_time_invr;
 		struct cpu_ctx *cpuc = get_cpu_ctx_id(cpu);
+		bool busy;
 
 		if (!cpuc) {
 			c->compute_total_wall = 0;
@@ -178,13 +179,19 @@ static void collect_sys_stat(void)
 		}
 
 		/*
-		 * When pinned tasks are waiting to run on this CPU
-		 * or a system is overloaded (so the slice cannot be boosted
-		 * or there are pending tasks to run), shrink the time slice
-		 * of slice-boosted tasks.
+		 * When the boost delays a waiting task or a system is
+		 * overloaded (so the slice cannot be boosted), shrink the
+		 * time slice of slice-boosted tasks. This applies to any busy
+		 * CPU, not only one running a boosted task: as the load grows,
+		 * the regular slice shrinks, and a running task's slice should
+		 * follow it. Skip an idle or offline CPU: its running_clk is
+		 * stale, so the shrink would kick it for nothing.
 		 */
-		if (cpuc->nr_pinned_tasks || !can_boost_slice() ||
-		    scx_bpf_dsq_nr_queued(SCX_DSQ_LOCAL_ON | cpuc->cpu_id)) {
+		bpf_rcu_read_lock();
+		busy = cpuc->is_online && !is_cpu_idle_now(cpu);
+		bpf_rcu_read_unlock();
+		if (busy &&
+		    (!can_boost_slice() || boost_delays_waiter(cpuc, c->now))) {
 			shrink_boosted_slice_remote(cpuc, c->now);
 		}
 
