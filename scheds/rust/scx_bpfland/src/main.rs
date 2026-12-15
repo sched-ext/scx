@@ -730,9 +730,13 @@ fn main() -> Result<()> {
     })
     .context("Error setting Ctrl-C handler")?;
 
-    if let Some(intv) = opts.monitor.or(opts.stats) {
+    if let Some(intv) = opts.monitor {
+        return stats::monitor(Duration::try_from_secs_f64(intv)?, shutdown);
+    }
+
+    if let Some(intv) = opts.stats {
         let shutdown_copy = shutdown.clone();
-        let jh = std::thread::spawn(move || {
+        std::thread::spawn(move || {
             match stats::monitor(Duration::from_secs_f64(intv), shutdown_copy) {
                 Ok(_) => {
                     debug!("stats monitor thread finished successfully")
@@ -745,10 +749,6 @@ fn main() -> Result<()> {
                 }
             }
         });
-        if opts.monitor.is_some() {
-            let _ = jh.join();
-            return Ok(());
-        }
     }
 
     let mut open_object = MaybeUninit::uninit();
