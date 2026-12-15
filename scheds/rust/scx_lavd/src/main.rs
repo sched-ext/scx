@@ -250,6 +250,14 @@ struct Opts {
     #[clap(long = "no-wake-sync", action = clap::ArgAction::SetTrue)]
     no_wake_sync: bool,
 
+    /// Let the kernel queue wakeups to the target CPU.
+    ///
+    /// This can reduce remote runqueue lock contention and cross-LLC cache
+    /// traffic for wakeup-heavy workloads, at the cost of a possible IPI delay.
+    /// On kernels without support, LAVD warns and uses synchronous wakeups.
+    #[clap(long = "queued-wakeup", action = clap::ArgAction::SetTrue)]
+    queued_wakeup: bool,
+
     /// Disable dynamic slice boost for long-running tasks.
     #[clap(long = "no-slice-boost", action = clap::ArgAction::SetTrue)]
     no_slice_boost: bool,
@@ -851,6 +859,30 @@ impl<'a> Scheduler<'a> {
 
         if opts.partial {
             skel.struct_ops.lavd_ops_mut().flags |= *compat::SCX_OPS_SWITCH_PARTIAL;
+        }
+
+        let queued_wakeup_flag = *compat::SCX_OPS_ALLOW_QUEUED_WAKEUP;
+        let queued_wakeup_enabled = opts.queued_wakeup && queued_wakeup_flag != 0;
+        skel.maps
+            .rodata_data
+            .as_mut()
+            .unwrap()
+            .queued_wakeup_enabled = queued_wakeup_enabled;
+
+        if queued_wakeup_enabled {
+            let ret = unsafe {
+                libbpf_rs::libbpf_sys::bpf_program__set_autoload(
+                    skel.progs.lavd_sched_waking.as_libbpf_object().as_ptr(),
+                    true,
+                )
+            };
+            if ret != 0 {
+                anyhow::bail!("Failed to enable sched_waking autoload: {ret}");
+            }
+            skel.struct_ops.lavd_ops_mut().flags |= queued_wakeup_flag;
+            info!("Queued wakeup is enabled.");
+        } else if opts.queued_wakeup {
+            warn!("The kernel does not support --queued-wakeup. Using synchronous wakeups.");
         }
 
         skel.struct_ops.lavd_ops_mut().exit_dump_len = opts.exit_dump_len;
