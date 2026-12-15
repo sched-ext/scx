@@ -189,7 +189,6 @@
 #include "power.bpf.h"
 #include <errno.h>
 #include <stdbool.h>
-#include <bpf/bpf_core_read.h>
 #include <bpf/bpf_helpers.h>
 #include <bpf/bpf_tracing.h>
 #include <lib/cgroup.h>
@@ -210,6 +209,8 @@ static u64		cur_svc_time_iwgt;
 /*
  * The minimum and maximum of time slice
  */
+const volatile bool	queued_wakeup_enabled;
+
 const volatile u64	slice_min_ns = LAVD_SLICE_MIN_NS_DFL;
 const volatile u64	slice_max_ns = LAVD_SLICE_MAX_NS_DFL;
 
@@ -844,6 +845,21 @@ static int cgroup_throttled(struct task_struct *p, task_ctx *taskc, bool put_asi
 	return ret;
 }
 
+static __always_inline u32 wakeup_irq_type(struct task_struct *waker)
+{
+	bool softirq = bpf_in_serving_softirq();
+
+	/*
+	 * The IRQ context helpers always return zero on architectures without
+	 * support. Only positive results identify interrupt context.
+	 */
+	if (!softirq && (bpf_in_hardirq() || bpf_in_nmi()))
+		return LAVD_WAKEUP_HARDIRQ;
+	if (softirq || is_ksoftirqd(waker))
+		return LAVD_WAKEUP_SOFTIRQ;
+	return 0;
+}
+
 s32 BPF_STRUCT_OPS(lavd_select_cpu, struct task_struct *p, s32 prev_cpu,
 		   u64 wake_flags)
 {
@@ -855,7 +871,6 @@ s32 BPF_STRUCT_OPS(lavd_select_cpu, struct task_struct *p, s32 prev_cpu,
 		.cpuc_cur = cpuc_cur,
 		.wake_flags = wake_flags,
 	};
-	struct task_struct *waker;
 	bool found_idle = false;
 	s32 cpu_id;
 
@@ -871,25 +886,17 @@ s32 BPF_STRUCT_OPS(lavd_select_cpu, struct task_struct *p, s32 prev_cpu,
 	else
 		reset_task_flag(ictx.taskc, LAVD_FLAG_IS_SYNC_WAKEUP);
 
-	/*
-	 * Check whether the task is woken by an interrupt handler (either the
-	 * top or bottom half) to boost its latency-criticality later.
-	 *
-	 * WARNING: bpf_in_nmi/task/hardirq/serving_softirq() is supported only
-	 * in x86 and arm64. On the unsupported architectures (e.g., s390x),
-	 * it will always return 0. So, never use !bpf_in_xxx() and keep the
-	 * logic below optional. See more details in below link:
-	 *  - https://lore.kernel.org/bpf/20260124132706.183681-2-changwoo@igalia.com/T/#u
-	 */
-	if (unlikely((bpf_in_hardirq() || bpf_in_nmi()) &&
-		     !bpf_in_serving_softirq())) {
-		set_task_flag(ictx.taskc, LAVD_FLAG_WOKEN_BY_HARDIRQ);
-		reset_task_flag(ictx.taskc, LAVD_FLAG_WOKEN_BY_SOFTIRQ);
-	} else if (unlikely(bpf_in_serving_softirq() ||
-			    ((waker = bpf_get_current_task_btf()) &&
-			     is_ksoftirqd(waker)))) {
-		set_task_flag(ictx.taskc, LAVD_FLAG_WOKEN_BY_SOFTIRQ);
-		reset_task_flag(ictx.taskc, LAVD_FLAG_WOKEN_BY_HARDIRQ);
+	if (!queued_wakeup_enabled) {
+		switch (wakeup_irq_type(bpf_get_current_task_btf())) {
+		case LAVD_WAKEUP_HARDIRQ:
+			set_task_flag(ictx.taskc, LAVD_FLAG_WOKEN_BY_HARDIRQ);
+			reset_task_flag(ictx.taskc, LAVD_FLAG_WOKEN_BY_SOFTIRQ);
+			break;
+		case LAVD_WAKEUP_SOFTIRQ:
+			set_task_flag(ictx.taskc, LAVD_FLAG_WOKEN_BY_SOFTIRQ);
+			reset_task_flag(ictx.taskc, LAVD_FLAG_WOKEN_BY_HARDIRQ);
+			break;
+		}
 	}
 
 	/*
@@ -926,7 +933,8 @@ s32 BPF_STRUCT_OPS(lavd_select_cpu, struct task_struct *p, s32 prev_cpu,
 			if (enable_cpu_bw &&
 			    (cgroup_throttled(p, ictx.taskc, false) == -EAGAIN))
 				goto out;
-			scx_bpf_task_set_dsq_vtime(p, calc_when_to_run(p, ictx.taskc));
+			scx_bpf_task_set_dsq_vtime(p, calc_when_to_run(p, ictx.taskc,
+								     wake_flags & SCX_WAKE_TTWU));
 			scx_bpf_task_set_slice(p, LAVD_SLICE_MAX_NS_DFL);
 			account_queued_load(ictx.taskc, cpuc->cpdom_id);
 			account_queued_load_pcpu(ictx.taskc,
@@ -1018,7 +1026,7 @@ void BPF_STRUCT_OPS(lavd_enqueue, struct task_struct *p, u64 enq_flags)
 		 * deadline would over-prioritize it. Re-anchor to the current
 		 * clock.
 		 */
-		scx_bpf_task_set_dsq_vtime(p, calc_when_to_run(p, taskc));
+		scx_bpf_task_set_dsq_vtime(p, calc_when_to_run(p, taskc, false));
 
 		dsq_id = get_target_dsq_id(p, cpuc, taskc);
 		scx_bpf_dsq_insert_vtime(p, dsq_id, p->scx.slice,
@@ -1041,7 +1049,8 @@ void BPF_STRUCT_OPS(lavd_enqueue, struct task_struct *p, u64 enq_flags)
 	else
 		reset_task_flag(taskc, LAVD_FLAG_IS_WAKEUP);
 
-	scx_bpf_task_set_dsq_vtime(p, calc_when_to_run(p, taskc));
+	scx_bpf_task_set_dsq_vtime(p, calc_when_to_run(p, taskc,
+						     enq_flags & SCX_ENQ_WAKEUP));
 	scx_bpf_task_set_slice(p, LAVD_SLICE_MIN_NS_DFL);
 
 	/*
@@ -1664,121 +1673,129 @@ reassert_idle:
 		set_cpu_idle_state(cpuc, cpu);
 }
 
-void BPF_STRUCT_OPS(lavd_runnable, struct task_struct *p, u64 enq_flags)
+static __always_inline bool related_waker(struct task_struct *waker,
+					  struct task_struct *wakee)
 {
-	struct task_struct *waker;
-	task_ctx *p_taskc, *waker_taskc;
+	return READ_ONCE(waker->real_parent) == READ_ONCE(wakee->real_parent) &&
+	       is_kernel_task(waker) == is_kernel_task(wakee);
+}
+
+static __always_inline bool account_waker(struct task_struct *waker,
+					  task_ctx *wakee_taskc, u32 *waker_lat_cri)
+{
+	task_ctx *waker_taskc;
 	u64 now, interval;
+	u32 wakee_lat_cri;
 	int i;
 
 	/*
-	 * Clear the accumulated runtime.
+	 * Under SCX_OPS_SWITCH_PARTIAL, tasks on another class can have
+	 * a context, but their latency criticality is never updated.
 	 */
-	p_taskc = get_task_ctx(p);
-	if (!p_taskc) {
-		scx_bpf_error("Failed to lookup task_ctx for task %d", p->pid);
-		return;
-	}
-	WRITE_ONCE(p_taskc->acc_runtime_wall, 0);
-	WRITE_ONCE(p_taskc->acc_runtime_invr, 0);
-
-	/*
-	 * When a task @p is wakened up, the wake frequency of its waker task
-	 * is updated. The @current task is a waker and @p is a waiter, which
-	 * is being wakened up now. This is true only when
-	 * SCX_OPS_ALLOW_QUEUED_WAKEUP is not set. The wake-up operations are
-	 * batch processed with SCX_OPS_ALLOW_QUEUED_WAKEUP, so @current task
-	 * is no longer a waker task.
-	 */
-	if (!(enq_flags & SCX_ENQ_WAKEUP))
-		return;
-
-	/*
-	 * Filter out unrelated tasks. We keep track of tasks under the same
-	 * parent process to confine the waker-wakee relationship within
-	 * closely related tasks.
-	 *
-	 * WARNING: bpf_in_nmi/task/hardirq/serving_softirq() is supported only
-	 * in x86 and arm64. On the unsupported architectures (e.g., s390x),
-	 * it will always return 0. So, never use !bpf_in_xxx() and keep the
-	 * logic below optional. See more details in below link:
-	 *  - https://lore.kernel.org/bpf/20260124132706.183681-2-changwoo@igalia.com/T/#u
-	 */
-	if (enq_flags & (SCX_ENQ_PREEMPT | SCX_ENQ_REENQ | SCX_ENQ_LAST))
-		return;
-
-	if (bpf_in_hardirq() || bpf_in_serving_softirq() || bpf_in_nmi())
-		return;
-
-	waker = bpf_get_current_task_btf();
-	if (is_ksoftirqd(waker))
-		return;
-
-	if ((p->real_parent != waker->real_parent))
-		return;
-
-	if (is_kernel_task(p) != is_kernel_task(waker))
-		return;
-
-	/*
-	 * If the waker is an RT or DL task, set the flag to increase the
-	 * wakee’s latency-criticality. We don’t track the latency-criticality
-	 * of RT/DL tasks, so we can not inherit their latency criticality.
-	 * Instead, we increase wakee’s latency-criticality by a fixed amount.
-	 */
-	if (rt_or_dl_task(waker))
-		set_task_flag(p_taskc, LAVD_FLAG_WOKEN_BY_RT_DL);
-	else
-		reset_task_flag(p_taskc, LAVD_FLAG_WOKEN_BY_RT_DL);
+	if (!is_scx_enabled_task(waker))
+		return false;
 
 	waker_taskc = find_task_ctx(waker);
-	if (!waker_taskc) {
-		/*
-		 * In this case, the waker could be an idle task
-		 * (swapper/_[_]), so we just ignore.
-		 */
-		return;
-	}
+	if (!waker_taskc)
+		return false;
 
-	/*
-	 * Update wake frequency using wall clock time. wake_freq measures how
-	 * often this task wakes up other tasks -- an event-driven, external-world
-	 * phenomenon. The interval between wakeup events is inherently a
-	 * wall-clock quantity, unaffected by CPU capacity or frequency changes.
-	 */
 	now = scx_bpf_now();
 	interval = time_delta(now, READ_ONCE(waker_taskc->last_runnable_clk));
 	if (interval >= LAVD_LC_WAKE_INTERVAL_MIN) {
-		WRITE_ONCE(waker_taskc->wake_freq,
-			   calc_avg_freq(waker_taskc->wake_freq, interval));
+		u64 wake_freq = READ_ONCE(waker_taskc->wake_freq);
+
+		WRITE_ONCE(waker_taskc->wake_freq, calc_avg_freq(wake_freq, interval));
 		WRITE_ONCE(waker_taskc->last_runnable_clk, now);
 	}
 
-	/*
-	 * Forward propagate waker’s latency criticality to wakee and
-	 * backward propagate wakee’s latency criticality to waker.
-	 *
-	 * Forward propagation is to keep the waker’s momentum forward to the
-	 * wakee, and backward propagation is to boost the low-priority waker
-	 * (i.e., priority inversion) for the next time. Propagation decays
-	 * geometrically and is capped to a limit to prevent unlimited cyclic
-	 * inflation of latency-criticality.
-	 *
-	 * Note that task @p’s latency criticality (p_taskc->lat_cri) is
-	 * not up-to-date, but such a small imprecision is okay.
-	 */
-	p_taskc->lat_cri_waker = waker_taskc->lat_cri;
-	if (waker_taskc->lat_cri_wakee < p_taskc->lat_cri)
-		waker_taskc->lat_cri_wakee = p_taskc->lat_cri;
+	wakee_lat_cri = READ_ONCE(wakee_taskc->lat_cri);
+	if (READ_ONCE(waker_taskc->lat_cri_wakee) < wakee_lat_cri)
+		WRITE_ONCE(waker_taskc->lat_cri_wakee, wakee_lat_cri);
 
-	/*
-	 * Collect additional information when the scheduler is monitored.
-	 */
-	if (is_monitored) {
-		p_taskc->waker_pid = waker->pid;
+	if (READ_ONCE(is_monitored)) {
+		WRITE_ONCE(wakee_taskc->waker_pid, waker->pid);
 		for (i = 0; i < TASK_COMM_LEN && can_loop; i++)
-			p_taskc->waker_comm[i] = waker->comm[i];
+			WRITE_ONCE(wakee_taskc->waker_comm[i], READ_ONCE(waker->comm[i]));
 	}
+
+	*waker_lat_cri = READ_ONCE(waker_taskc->lat_cri);
+	return true;
+}
+
+void BPF_STRUCT_OPS(lavd_runnable, struct task_struct *p, u64 enq_flags)
+{
+	struct task_struct *waker;
+	task_ctx *taskc = get_task_ctx(p);
+	u32 waker_lat_cri;
+
+	if (!taskc) {
+		scx_bpf_error("Failed to lookup task_ctx for task %d", p->pid);
+		return;
+	}
+	WRITE_ONCE(taskc->acc_runtime_wall, 0);
+	WRITE_ONCE(taskc->acc_runtime_invr, 0);
+
+	if (queued_wakeup_enabled || !(enq_flags & SCX_ENQ_WAKEUP) ||
+	    (enq_flags & (SCX_ENQ_PREEMPT | SCX_ENQ_REENQ | SCX_ENQ_LAST)))
+		return;
+
+	waker = bpf_get_current_task_btf();
+	if (wakeup_irq_type(waker) || !related_waker(waker, p))
+		return;
+
+	if (rt_or_dl_task(waker)) {
+		set_task_flag(taskc, LAVD_FLAG_WOKEN_BY_RT_DL);
+		return;
+	}
+
+	reset_task_flag(taskc, LAVD_FLAG_WOKEN_BY_RT_DL);
+	if (account_waker(waker, taskc, &waker_lat_cri))
+		taskc->lat_cri_waker = waker_lat_cri;
+}
+
+/*
+ * In queued mode, the target CPU may activate the wakee outside the waker's
+ * context. Capture the waker at sched_waking, before CPU selection or activation.
+ * In synchronous mode, select_cpu and runnable have the waking context.
+ *
+ * sched_waking also fires when the wakee is still on its runqueue and may be
+ * running on another CPU. Publish one wakeup's forward boosts before activation.
+ * Deadline calculation takes them atomically on wakeup, and stopping drops
+ * pending forward boosts if the wakee stays runnable.
+ */
+SEC("?tp_btf/sched_waking")
+int BPF_PROG(lavd_sched_waking, struct task_struct *wakee_p)
+{
+	struct task_struct *waker;
+	task_ctx *wakee_taskc;
+	u32 irq, rt_dl = 0, waker_lat_cri = 0;
+
+	if (!wakee_p || !is_scx_enabled_task(wakee_p))
+		return 0;
+
+	waker = bpf_get_current_task_btf();
+	if (wakee_p == waker)
+		return 0;
+
+	bpf_rcu_read_lock();
+	wakee_taskc = find_task_ctx(wakee_p);
+	if (!wakee_taskc)
+		goto out;
+
+	irq = wakeup_irq_type(waker);
+	if (!irq && related_waker(waker, wakee_p)) {
+		rt_dl = rt_or_dl_task(waker);
+		if (!rt_dl)
+			account_waker(waker, wakee_taskc, &waker_lat_cri);
+	}
+
+	/* Replace pending values from an earlier wakeup on the runqueue. */
+	WRITE_ONCE(wakee_taskc->wakeup_irq, irq);
+	WRITE_ONCE(wakee_taskc->woken_by_rt_dl, rt_dl);
+	WRITE_ONCE(wakee_taskc->lat_cri_waker, waker_lat_cri);
+out:
+	bpf_rcu_read_unlock();
+	return 0;
 }
 
 /*
@@ -1975,6 +1992,16 @@ void BPF_STRUCT_OPS(lavd_stopping, struct task_struct *p, bool runnable)
 	}
 
 	update_stat_for_stopping(p, taskc, cpuc);
+
+	/*
+	 * A task that stays runnable may be re-enqueued without waking.
+	 * Drop its pending forward boosts and retain any reverse inheritance.
+	 */
+	if (queued_wakeup_enabled && runnable) {
+		consume_wakeup_value(&taskc->wakeup_irq);
+		consume_wakeup_value(&taskc->woken_by_rt_dl);
+		consume_wakeup_value(&taskc->lat_cri_waker);
+	}
 
 	/* @p's demand no longer holds up its CPU's target. */
 	if (READ_ONCE(cpuc->cpuperf_floor)) {
