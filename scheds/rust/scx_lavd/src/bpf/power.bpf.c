@@ -594,7 +594,6 @@ static int do_set_power_profile(s32 pm)
 	hr_sc = get_human_readable_avg_sc_util(sys_stat.avg_util_invr);
 	switch (pm) {
 	case LAVD_PM_PERFORMANCE:
-		no_core_compaction = true;
 		is_powersave_mode = false;
 
 		/*
@@ -611,14 +610,12 @@ static int do_set_power_profile(s32 pm)
 			hr_sc);
 		break;
 	case LAVD_PM_BALANCED:
-		no_core_compaction = false;
 		is_powersave_mode = false;
 		reinit_cpumask_for_performance = false;
 		debugln("Set the scheduler's power profile to balanced mode: %d",
 			hr_sc);
 		break;
 	case LAVD_PM_POWERSAVE:
-		no_core_compaction = false;
 		is_powersave_mode = true;
 		reinit_cpumask_for_performance = false;
 		debugln("Set the scheduler's power profile to power-save mode: %d",
@@ -670,8 +667,9 @@ int update_thr_perf_cri(void)
 {
 	u32 little_core_scale, delta, diff, thr;
 
-	if (no_core_compaction || !have_little_core)
+	if (power_mode == LAVD_PM_PERFORMANCE || !have_little_core) {
 		cur_big_core_scale = default_big_core_scale;
+	}
 
 	/*
 	 * If all active cores are big, all tasks should run on the big cores.

@@ -85,9 +85,8 @@ struct Opts {
     /// Automatically decide the scheduler's power mode (performance vs.
     /// powersave vs. balanced), CPU preference order, etc, based on system
     /// load. The options affecting the power mode and the use of core compaction
-    /// (--autopower, --performance, --powersave, --balanced,
-    /// --no-core-compaction) cannot be used with this option. When no option
-    /// is specified, this is a default mode.
+    /// (--autopower, --performance, --powersave, --balanced) cannot be used
+    /// with this option. When no option is specified, this is a default mode.
     #[clap(long = "autopilot", action = clap::ArgAction::SetTrue)]
     autopilot: bool,
 
@@ -95,29 +94,35 @@ struct Opts {
     /// powersave vs. balanced) based on the system's active power profile.
     /// The scheduler's power mode decides the CPU preference order and the use
     /// of core compaction, so the options affecting these (--autopilot,
-    /// --performance, --powersave, --balanced, --no-core-compaction) cannot
-    /// be used with this option.
+    /// --performance, --powersave, --balanced) cannot be used with this
+    /// option.
     #[clap(long = "autopower", action = clap::ArgAction::SetTrue)]
     autopower: bool,
 
     /// Run the scheduler in performance mode to get maximum performance.
-    /// This option cannot be used with other conflicting options (--autopilot,
-    /// --autopower, --balanced, --powersave, --no-core-compaction)
-    /// affecting the use of core compaction.
-    #[clap(long = "performance", action = clap::ArgAction::SetTrue)]
+    /// Core compaction is off, so every online CPU is in use. Only the
+    /// balanced and powersave modes compact cores, so --no-core-compaction
+    /// is an alias of this option. This option cannot be used with other
+    /// conflicting options (--autopilot, --autopower, --balanced,
+    /// --powersave) affecting the use of core compaction.
+    #[clap(
+        long = "performance",
+        visible_alias = "no-core-compaction",
+        action = clap::ArgAction::SetTrue
+    )]
     performance: bool,
 
     /// Run the scheduler in powersave mode to minimize power consumption.
     /// This option cannot be used with other conflicting options (--autopilot,
-    /// --autopower, --performance, --balanced, --no-core-compaction)
-    /// affecting the use of core compaction.
+    /// --autopower, --performance, --balanced) affecting the use of core
+    /// compaction.
     #[clap(long = "powersave", action = clap::ArgAction::SetTrue)]
     powersave: bool,
 
     /// Run the scheduler in balanced mode aiming for sweetspot between power
     /// and performance. This option cannot be used with other conflicting
-    /// options (--autopilot, --autopower, --performance, --powersave,
-    /// --no-core-compaction) affecting the use of core compaction.
+    /// options (--autopilot, --autopower, --performance, --powersave)
+    /// affecting the use of core compaction.
     #[clap(long = "balanced", action = clap::ArgAction::SetTrue)]
     balanced: bool,
 
@@ -285,18 +290,6 @@ struct Opts {
     #[clap(long = "partial", action = clap::ArgAction::SetTrue)]
     partial: bool,
 
-    ///
-    /// Disable core compaction so the scheduler uses all the online CPUs.
-    /// The core compaction attempts to minimize the number of actively used
-    /// CPUs for unaffinitized tasks, respecting the CPU preference order.
-    /// Normally, the core compaction is enabled by the power mode (i.e.,
-    /// balanced or powersave mode is specified as an option or chosen in
-    /// the autopilot or autopower mode). This option cannot be used with the
-    /// other options that control the core compaction (--autopilot,
-    /// --autopower, --performance, --balanced, --powersave).
-    #[clap(long = "no-core-compaction", action = clap::ArgAction::SetTrue)]
-    no_core_compaction: bool,
-
     /// Disable controlling the CPU frequency.
     #[clap(long = "no-freq-scaling", action = clap::ArgAction::SetTrue)]
     no_freq_scaling: bool,
@@ -348,19 +341,11 @@ struct Opts {
 
 impl Opts {
     fn can_autopilot(&self) -> bool {
-        !self.autopower
-            && !self.performance
-            && !self.powersave
-            && !self.balanced
-            && !self.no_core_compaction
+        !self.autopower && !self.performance && !self.powersave && !self.balanced
     }
 
     fn can_autopower(&self) -> bool {
-        !self.autopilot
-            && !self.performance
-            && !self.powersave
-            && !self.balanced
-            && !self.no_core_compaction
+        !self.autopilot && !self.performance && !self.powersave && !self.balanced
     }
 
     fn can_performance(&self) -> bool {
@@ -368,19 +353,11 @@ impl Opts {
     }
 
     fn can_balanced(&self) -> bool {
-        !self.autopilot
-            && !self.autopower
-            && !self.performance
-            && !self.powersave
-            && !self.no_core_compaction
+        !self.autopilot && !self.autopower && !self.performance && !self.powersave
     }
 
     fn can_powersave(&self) -> bool {
-        !self.autopilot
-            && !self.autopower
-            && !self.performance
-            && !self.balanced
-            && !self.no_core_compaction
+        !self.autopilot && !self.autopower && !self.performance && !self.balanced
     }
 
     fn proc(&mut self) -> Option<&mut Self> {
@@ -410,7 +387,6 @@ impl Opts {
                 return None;
             }
             info!("Performance mode is enabled.");
-            self.no_core_compaction = true;
             // Every CPU is active in performance mode, so there is no
             // overflow set left to extend.
             self.no_ovrflw_extend = true;
@@ -422,7 +398,6 @@ impl Opts {
                 return None;
             }
             info!("Powersave mode is enabled.");
-            self.no_core_compaction = false;
         }
 
         if self.balanced {
@@ -431,7 +406,6 @@ impl Opts {
                 return None;
             }
             info!("Balanced mode is enabled.");
-            self.no_core_compaction = false;
         }
 
         // Completion-time migration only says anything where cpdoms differ in
@@ -777,7 +751,6 @@ impl<'a> Scheduler<'a> {
     ) -> Result<()> {
         let bss_data = skel.maps.bss_data.as_mut().unwrap();
         bss_data.no_preemption = opts.no_preemption;
-        bss_data.no_core_compaction = opts.no_core_compaction;
         bss_data.no_freq_scaling = opts.no_freq_scaling;
         bss_data.is_powersave_mode = opts.powersave;
         let rodata = skel.maps.rodata_data.as_mut().unwrap();

@@ -682,7 +682,6 @@ extern const volatile u8	no_ovrflw_extend;
 
 extern volatile bool		reinit_cpumask_for_performance;
 extern volatile bool		no_preemption;
-extern volatile bool		no_core_compaction;
 extern volatile bool		ovrflw_counted_active;
 extern volatile bool		no_freq_scaling;
 
