@@ -2,6 +2,7 @@
 name = "scx_rlocal_kernel"
 version = "1.1.4"
 edition = "2024"
+rust-version = "1.91"
 license = "GPL-2.0-only"
 publish = false
 
