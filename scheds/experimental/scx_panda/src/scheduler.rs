@@ -12,7 +12,6 @@ use libbpf_rs::skel::{OpenSkel, SkelBuilder};
 
 use crate::bpf_intf::{EWMA_HIST_BUCKETS, MAX_AFFINITY_CANDIDATES, MAX_CPUS, STEAL_REF_SLOTS};
 use crate::bpf_skel::*;
-use crate::topology::AffinityTables;
 
 const SCX_EXIT_NONE: i32 = 0;
 const SCX_ECODE_RST_MASK: u64 = 1 << 16;
@@ -62,17 +61,8 @@ pub struct PandaStats {
     pub nr_soft_kicks: u64,
     pub nr_enq_wakeup: u64,
     pub nr_enq_requeue: u64,
-    pub wake_lat_idle_sum: u64,
-    pub wake_lat_idle_cnt: u64,
-    pub wake_lat_kick_sum: u64,
-    pub wake_lat_kick_cnt: u64,
-    pub nr_l2_hit_batch: u64,
-    pub nr_l2_miss_batch: u64,
-    pub nr_l2_hit_interactive: u64,
-    pub nr_l2_miss_interactive: u64,
     pub nr_rescue: u64,
     pub nr_cross_domain: [u64; 6],
-    pub nr_osc_park: u64,
     pub nr_spill_kick_preempt: u64,
     pub nr_steal: u64,
     pub nr_steal_lost: u64,
@@ -85,9 +75,9 @@ pub struct PandaStats {
     pub codel_target_live: u64,
 }
 
-// 20 SCALARS + 6 (nr_cross_domain) + 6 SCALARS + 16 (nr_steal_refused) +
-// 2 SCALARS + 16 (ewma_hist) + 1 = 67 u64.
-const _: () = assert!(std::mem::size_of::<PandaStats>() == 67 * 8);
+// 12 SCALARS + 6 (nr_cross_domain) + 5 SCALARS + 16 (nr_steal_refused) +
+// 2 SCALARS + 16 (ewma_hist) + 1 = 58 u64.
+const _: () = assert!(std::mem::size_of::<PandaStats>() == 58 * 8);
 const _: () = assert!(MAX_AFFINITY_CANDIDATES == MAX_CPUS >> 3);
 
 pub struct Scheduler<'a> {
@@ -202,9 +192,6 @@ impl<'a> Scheduler<'a> {
             .checked_mul(MAX_AFFINITY_CANDIDATES)
             .context("affinity table size overflow")?;
         open_skel.maps.affinity_rank.set_max_entries(table)?;
-        open_skel.maps.reff_value.set_max_entries(table)?;
-        open_skel.maps.reff_frac.set_max_entries(table)?;
-        open_skel.maps.domain_phi.set_max_entries(table)?;
         open_skel.maps.cache_domain.set_max_entries(nr_cpus)?;
         open_skel.maps.cpu_domain.set_max_entries(nr_cpus)?;
         // THE UEI DUMP BUFFER IS A RESIZABLE .data ARRAY; IT IS SIZED HERE TO
@@ -273,19 +260,10 @@ impl<'a> Scheduler<'a> {
             t.nr_soft_kicks += s.nr_soft_kicks;
             t.nr_enq_wakeup += s.nr_enq_wakeup;
             t.nr_enq_requeue += s.nr_enq_requeue;
-            t.wake_lat_idle_sum += s.wake_lat_idle_sum;
-            t.wake_lat_idle_cnt += s.wake_lat_idle_cnt;
-            t.wake_lat_kick_sum += s.wake_lat_kick_sum;
-            t.wake_lat_kick_cnt += s.wake_lat_kick_cnt;
-            t.nr_l2_hit_batch += s.nr_l2_hit_batch;
-            t.nr_l2_miss_batch += s.nr_l2_miss_batch;
-            t.nr_l2_hit_interactive += s.nr_l2_hit_interactive;
-            t.nr_l2_miss_interactive += s.nr_l2_miss_interactive;
             t.nr_rescue += s.nr_rescue;
             for i in 0..t.nr_cross_domain.len() {
                 t.nr_cross_domain[i] += s.nr_cross_domain[i];
             }
-            t.nr_osc_park += s.nr_osc_park;
             t.nr_spill_kick_preempt += s.nr_spill_kick_preempt;
             t.nr_steal += s.nr_steal;
             t.nr_steal_lost += s.nr_steal_lost;
@@ -311,8 +289,8 @@ impl<'a> Scheduler<'a> {
     }
 
     // ONE ARRAY MAP, WHOLE, IN ONE CALL: values[k] TO KEY k. ONE ELEMENT A
-    // SYSCALL WAS 512 SYSCALLS A CPU ACROSS THE FOUR TABLES, HALF A MILLION AT
-    // 1,024 CPUs, AND ON HOTPLUG IT LEFT A WALK READING A ROW PART OLD AND PART
+    // SYSCALL WAS 128 SYSCALLS A CPU FOR THE RANK, 131,072 AT 1,024 CPUs, AND
+    // ON HOTPLUG IT LEFT A WALK READING A ROW PART OLD AND PART
     // NEW FOR AS LONG AS THEY TOOK. THE KERNEL STILL COPIES ELEMENT BY ELEMENT,
     // SO A WALK CAN CROSS THE COPY; seat_ok() IS WHAT KEEPS A STALE ENTRY FROM
     // SEATING A TASK ON A CPU THAT WENT DOWN.
@@ -343,13 +321,10 @@ impl<'a> Scheduler<'a> {
         Self::write_table(&self.skel.maps.cpu_domain, domains)
     }
 
-    // THE FOUR TABLES PAIR 1:1 ON cpu * MAX_AFFINITY_CANDIDATES + slot. THE
-    // RANK GOES FIRST: ITS SENTINEL IS WHERE EVERY WALK STOPS.
-    pub fn write_affinity_tables(&self, t: &AffinityTables) -> Result<()> {
-        Self::write_table(&self.skel.maps.affinity_rank, &t.rank)?;
-        Self::write_table(&self.skel.maps.reff_value, &t.value)?;
-        Self::write_table(&self.skel.maps.reff_frac, &t.frac)?;
-        Self::write_table(&self.skel.maps.domain_phi, &t.phi)
+    // THE RANK, ON cpu * MAX_AFFINITY_CANDIDATES + slot: ITS SENTINEL IS WHERE
+    // EVERY WALK STOPS.
+    pub fn write_affinity_rank(&self, rank: &[u32]) -> Result<()> {
+        Self::write_table(&self.skel.maps.affinity_rank, rank)
     }
 
     // THE "GO" SIGNAL. WRITTEN LAST, AFTER EVERY TABLE, AND ITS GENERATION
@@ -357,23 +332,14 @@ impl<'a> Scheduler<'a> {
     // EVERYTHING topo FEEDS FROM FIELDS AND TABLES THAT ARE ALREADY WRITTEN.
     // THE MAP IS SHARED MEMORY THE PROGRAM READS WHILE THIS RUNS, SO THE FENCE
     // KEEPS THE GENERATION'S STORE BEHIND THE FIELDS'. A TOPOLOGY WHOSE tau DID
-    // NOT MOVE STILL CARRIES A NEW GENERATION, AND ITS codel_eq_ns AND PEER
-    // COUNT ARE APPLIED.
-    pub fn write_topo(
-        &mut self,
-        tau_ns: u64,
-        codel_eq_ns: u64,
-        nr_domains: u32,
-        affinity_domain_peers: u32,
-    ) -> Result<()> {
+    // NOT MOVE STILL CARRIES A NEW GENERATION, AND ITS codel_eq_ns IS APPLIED.
+    pub fn write_topo(&mut self, tau_ns: u64, codel_eq_ns: u64) -> Result<()> {
         let data = self
             .skel
             .maps
             .data_data
             .as_mut()
             .context("data not mapped")?;
-        data.topo.nr_domains = nr_domains;
-        data.topo.affinity_domain_peers = affinity_domain_peers;
         data.topo.codel_eq_ns = codel_eq_ns;
         data.topo.tau_ns = tau_ns;
         std::sync::atomic::fence(std::sync::atomic::Ordering::Release);

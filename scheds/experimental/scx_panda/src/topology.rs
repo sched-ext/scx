@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 // Copyright (c) 2026 Will Clingan
 // scx_panda CPU TOPOLOGY
-// READS SYSFS ONCE AT STARTUP AND ON HOTPLUG, COMPUTES THE R_eff TABLES, THE
+// READS SYSFS ONCE AT STARTUP AND ON HOTPLUG, COMPUTES THE R_eff RANK, THE
 // DOMAIN TREE AND tau, AND FILLS THE BPF MAPS. THIS IS THE CONTENT OF THE
 // ALLOCATION THE LOADER MAKES; NOTHING HERE RUNS WHILE THE SCHEDULER RUNS.
 
@@ -19,12 +19,9 @@ use crate::scheduler::Scheduler;
 // OF THIS AND ARE EXPLICITLY MIGRATED OUT.
 //
 // CARVE-OUT: ONLY ABSOLUTE-COUNT QUANTITIES KEEP nr_cpu_ids. GRAPH-SHAPE
-// QUANTITIES, SEARCH BUDGETS INCLUDED, GO THROUGH tau VIA
-// lambda_2 = TAU_SCALE_NS / tau. WHAT KEEPS nr_cpu_ids IN main.bpf.c IS
-// COVERAGE, NOT GRAPH SHAPE:
-//   tick()'s ROTATING SCAN AND THE SWEEP'S WINDOWS, WHICH MUST REACH EVERY CPU
-//   THE STEAL OF A CPU ABOUT TO IDLE, WHICH WALKS ITS WHOLE ROW
-//   THE BUDGETS' CEILING, A ROW'S LENGTH
+// QUANTITIES GO THROUGH tau VIA lambda_2 = TAU_SCALE_NS / tau. WHAT KEEPS
+// nr_cpu_ids IN main.bpf.c IS COVERAGE, NOT GRAPH SHAPE: tick()'s ROTATING
+// SCAN AND THE SWEEP'S WINDOWS, WHICH MUST REACH EVERY CPU.
 //
 // EXTRACTION IS O(n log n) ON TOP OF THE EXISTING O(n^3) JACOBI.
 // REFERENCE: CHEEGER'S INEQUALITY BOUNDS lambda_2 AGAINST GRAPH BOTTLENECK.
@@ -70,27 +67,19 @@ pub const OFFLINE_ID: u32 = u32::MAX;
 
 #[derive(Clone, Copy, Debug)]
 pub struct TopologySpectrum {
-    pub fiedler: f64,     // lambda_2
-    pub tau_ns: u64,      // clamped TAU_SCALE_NS / sqrt(fiedler * N)
+    pub fiedler: f64, // lambda_2
+    pub tau_ns: u64,  // clamped TAU_SCALE_NS / sqrt(fiedler * N)
     pub codel_eq_ns: u64, // A POSITION IN THE BAND codel_window() GIVES,
-    // SET BY THE SPECTRAL-GAP DEFICIT. NO CLAMP.
-    // Phi migration-potential distance->wait scale (Q16): reff_value holds
-    // (reff * this) >> 16 ns for each ranked peer, and requeue_kick_flag adds
-    // the target's slot 0 to an owed requeue's threshold. Computed on every
-    // part, with no binary topology gate -- on a monolithic part it calibrates
-    // to the L2 seam.
-    pub phi_dist_scale_q16: u64,
+                      // SET BY THE SPECTRAL-GAP DEFICIT. NO CLAMP.
 }
 
 // T2: the emergent domain tree. Leaves are tightly-coupled CPU sets (an L2 group
 // / core -- nothing meaningful to partition below); internal nodes are a
-// min-conductance cut carrying its phi, the price to cross that seam. The tree
-// gives the BPF side two tables: the domain map (domain_partition), which keeps
-// the spill's and the spent seat's walks inside a domain and counts
-// cross-domain landings, and each ranked pair's crossing price
-// (domain_cross_phi_matrix), which prices the steal's pair-split hold. The
-// steal itself walks the R_eff rank. The discrete cache domain enum is gone --
-// this structure emerges from the cache graph, per machine.
+// min-conductance cut carrying its conductance phi. The tree gives the BPF side
+// the domain map (domain_partition), which keeps every walk inside a domain and
+// counts cross-domain landings; the walks themselves read the R_eff rank. The
+// discrete cache domain enum is gone -- this structure emerges from the cache
+// graph, per machine.
 #[derive(Debug, Clone)]
 pub enum DomainNode {
     Leaf(Vec<usize>),
@@ -114,8 +103,8 @@ impl DomainNode {
         }
     }
 
-    // Every cut's phi -- the crossing-price ladder (coarser seams cost less, so
-    // phi rises with depth toward more tightly-coupled work).
+    // Every cut's phi (coarser seams are looser, so phi rises with depth toward
+    // more tightly-coupled work).
     pub fn cut_phis(&self) -> Vec<f64> {
         match self {
             DomainNode::Leaf(_) => Vec::new(),
@@ -213,14 +202,6 @@ fn codel_eq_at(lambda_2: f64, sum_inv_lambda: f64, n: usize, tau_ns: u64) -> u64
     }
     let s = (1.0 - lambda_2 * sum_inv_lambda / (n - 1) as f64).clamp(0.0, 1.0);
     (floor_ns + span_ns * s) as u64
-}
-
-// THE FOUR PER-SLOT TABLES, AS THE MAPS HOLD THEM. SEE affinity_tables.
-pub struct AffinityTables {
-    pub rank: Vec<u32>,
-    pub value: Vec<u32>,
-    pub frac: Vec<u32>,
-    pub phi: Vec<u32>,
 }
 
 pub struct CpuTopology {
@@ -387,8 +368,8 @@ impl CpuTopology {
     // DETECT-AND-POPULATE, THE ONE STARTUP/HOTPLUG SEQUENCE. ALL RUST-SIDE
     // COMPUTATION RUNS BEFORE ANY OF THE MAP WRITES: THERE IS NO CROSS-MAP
     // TRANSACTION PRIMITIVE IN eBPF, SO THE EXPOSURE WHILE MAPS DISAGREE IS
-    // BOUNDED BY WRITE TIME ALONE. WRITE ORDER: cache_domain, THE AFFINITY-RANK
-    // FAMILY, cpu_domain, AND topo LAST, ITS GENERATION LAST OF ALL -- THE "GO"
+    // BOUNDED BY WRITE TIME ALONE. WRITE ORDER: cache_domain, THE AFFINITY
+    // RANK, cpu_domain, AND topo LAST, ITS GENERATION LAST OF ALL -- THE "GO"
     // SIGNAL THAT TRIGGERS BPF'S OWN RE-DERIVATION OF EVERYTHING topo FEEDS.
     pub fn detect_and_populate(sched: &mut Scheduler, nr_cpus: usize) -> Result<TopologySpectrum> {
         let topo = Self::detect(nr_cpus)?;
@@ -397,48 +378,31 @@ impl CpuTopology {
         topo.log_resistance_affinity(&reff, &rank, spectrum);
         let domains = topo.compute_domain_tree();
         topo.log_domains(&domains);
-        let domain_phi = topo.domain_cross_phi_matrix(&domains);
         let nr_domains = topo.domain_count();
         let cpu_dom = topo.domain_partition(&domains, nr_domains);
-        let dom_peers = topo.min_in_domain_peers(&rank, &cpu_dom);
 
-        let tables = topo.affinity_tables(
-            &reff,
-            &rank,
-            spectrum.phi_dist_scale_q16,
-            spectrum.codel_eq_ns,
-            &domain_phi,
-        );
+        let table = topo.rank_table(&rank);
+        topo.check_domain_prefix(&table, &cpu_dom)?;
 
         if let Err(e) = sched.write_cache_domains(&topo.l2_domain) {
             log_warn!("CACHE TOPOLOGY MAP WRITE FAILED: {}", e);
         }
-        if let Err(e) = sched.write_affinity_tables(&tables) {
+        if let Err(e) = sched.write_affinity_rank(&table) {
             log_warn!("AFFINITY RANK MAP WRITE FAILED: {}", e);
         }
         if let Err(e) = sched.write_cpu_domains(&cpu_dom) {
             log_warn!("CPU DOMAIN MAP WRITE FAILED: {}", e);
         }
         log_info!("DOMAINS: {} (emergent, cpu_domain populated)", nr_domains);
-        log_info!(
-            "AFFINITY DOMAIN PEERS: {} (min over CPUs; bounds the \
-                   idle-search floor)",
-            dom_peers
-        );
-        if let Err(e) = sched.write_topo(
-            spectrum.tau_ns,
-            spectrum.codel_eq_ns,
-            nr_domains as u32,
-            dom_peers,
-        ) {
+        if let Err(e) = sched.write_topo(spectrum.tau_ns, spectrum.codel_eq_ns) {
             log_warn!("TOPOLOGY WRITE FAILED: {}", e);
         }
         Ok(spectrum)
     }
 
     // HOTPLUG POLL: COMPARE THE ONLINE CPU LIST AGAINST THE LAST ONE SEEN, AND
-    // ON A CHANGE RE-RUN THE WHOLE DETECT-AND-POPULATE, SO EVERY R_eff, phi AND
-    // DOMAIN TABLE TRACKS THE LIVE SET. THE LIST AND NOT ITS LENGTH: ONE CPU
+    // ON A CHANGE RE-RUN THE WHOLE DETECT-AND-POPULATE, SO THE R_eff RANK, THE
+    // DOMAIN MAP AND tau TRACK THE LIVE SET. THE LIST AND NOT ITS LENGTH: ONE CPU
     // GOING DOWN AS ANOTHER COMES UP INSIDE A POLL LEAVES THE COUNT WHERE IT WAS.
     // RETURNS TRUE WHEN IT FIRED.
     pub fn poll_hotplug(
@@ -483,16 +447,15 @@ impl CpuTopology {
     //
     // THE EIGENSOLVE SERVES UP TO WALK_CUT_THRESHOLD CPUs AND ONE CHOLESKY
     // FACTOR, O(n^3), THE PARTS PAST IT.
-    // REFERENCE: RESISTANCE DISTANCE IS KLEIN AND RANDIC (J. MATH. CHEM.
-    //            1993); ALGEBRAIC CONNECTIVITY AND ITS EIGENVECTOR ARE
-    //            FIEDLER (CZECH. MATH. J. 1973); THE SOLVERS FOLLOW
-    //            Christiano-Kelner-Madry-Spielman-Teng (STOC 2011) AND
-    //            Chen-Kyng-Liu-Peng-Gutenberg-Sachdeva (FOCS 2022)
+    // REFERENCE: RESISTANCE DISTANCE IS KLEIN AND RANDIC, "RESISTANCE
+    //            DISTANCE" (J. MATH. CHEM. 1993); ALGEBRAIC CONNECTIVITY AND
+    //            ITS EIGENVECTOR ARE FIEDLER, "ALGEBRAIC CONNECTIVITY OF
+    //            GRAPHS" (CZECH. MATH. J. 1973)
 
     // STIFF L2 RUNG: SMT siblings SHARE L2, so a move between them costs ~0 cache.
-    // Make the edge very stiff -> R_eff(SMT-sib) ~ 0, which lands the Phi migration
-    // barrier exactly at the physical-core / L2 boundary (a real cold-L2 refill)
-    // instead of penalizing free intra-core moves. lambda_2 is the cross-domain Fiedler
+    // Make the edge very stiff -> R_eff(SMT-sib) ~ 0, which puts the first real
+    // distance exactly at the physical-core / L2 boundary (a real cold-L2 refill)
+    // instead of at free intra-core moves. lambda_2 is the cross-domain Fiedler
     // cut (independent of L2 stiffness) so tau is unchanged. codel_eq is not: the
     // stiff edges' eigenvalues shrink Tr(L+), which places c_eq higher in the
     // band (s ~0.72 on an SMT part; see compute_codel_eq_ns).
@@ -502,7 +465,7 @@ impl CpuTopology {
     const CONDUCTANCE_CROSS: f64 = 0.3; // CROSS-SOCKET NUMA HOP
 
     // INTEGER MIRROR OF THE RUNGS ABOVE, x10 SO THE 0.3 CROSS-SOCKET CUT CLEARS
-    // TO AN INTEGER (SPILL-Phi). SAME RATIOS AS THE f64 TABLE --
+    // TO AN INTEGER. SAME RATIOS AS THE f64 TABLE --
     // INCLUDING THE STIFF L2 RUNG -- SO THE EXACT AND FLOAT PATHS PRICE THE
     // SAME GRAPH. THE STIFF L2 RUNG (10000) GROWS BAREISS INTERMEDIATES FAST:
     // i128 HOLDS THE DETERMINANTS TO ROUGHLY 8 CPUs ON AN SMT PART AND THE
@@ -565,14 +528,14 @@ impl CpuTopology {
     // ---- T2: emergent domain cut (SOSA min-conductance) --------------------
     // The discrete cache domain layer is replaced by domains that EMERGE from the
     // cache graph. The boundary is the min-conductance cut: phi = cut_weight /
-    // min(vol_a, vol_b). Low phi = a loosely-coupled seam = a real domain edge;
-    // the phi of the cut IS the cross-domain crossing price (THE FLAG: the price
-    // draws the boundary, no gate). Balance-free -- the seam falls where the
-    // silicon divides (asymmetric X3D / P+E included), not where volume balances.
+    // min(vol_a, vol_b). Low phi = a loosely-coupled seam = a real domain edge,
+    // and the conductance alone draws the boundary, no gate. Balance-free -- the
+    // seam falls where the silicon divides (asymmetric X3D / P+E included), not
+    // where volume balances.
 
     // Conductance phi of a bipartition of `members` (in_side[c] = c is on side A).
     // O(|members|^2); boot-time only. The random-walk variant (next) avoids the
-    // full scan for large N -- this exact form is the ground-truth + the price.
+    // full scan for large N -- this exact form is the ground truth.
     fn cut_conductance(&self, members: &[usize], in_side: &[bool]) -> f64 {
         let mut cut = 0.0f64;
         let (mut vol_a, mut vol_b) = (0.0f64, 0.0f64);
@@ -815,8 +778,8 @@ impl CpuTopology {
 
     // Recurse the cut into the emergent domain tree. Leaf when the members are a
     // single L2 group (or one CPU) -- maximally coupled, no seam. Each Cut carries
-    // its phi (the crossing price). This IS de-facto NUMA: the boundary is drawn
-    // by the conductance landscape, not a hardcoded topology table.
+    // its phi. This IS de-facto NUMA: the boundary is drawn by the conductance
+    // landscape, not a hardcoded topology table.
     pub fn build_domain_tree(&self, members: &[usize]) -> DomainNode {
         if members.len() <= 1 || self.all_same_l2(members) {
             return DomainNode::Leaf(members.to_vec());
@@ -832,13 +795,13 @@ impl CpuTopology {
     }
 
     // Compute the emergent domain tree over all online CPUs -- the de-facto-NUMA
-    // hierarchy the domain map and the per-pair crossing prices are read from.
+    // hierarchy the domain map is read from.
     pub fn compute_domain_tree(&self) -> DomainNode {
         self.build_domain_tree(&self.online)
     }
 
     // Log the emergent domains at boot -- observability that the tree matches
-    // the silicon: atomic-domain count, cut depth, the crossing-price (phi)
+    // the silicon: atomic-domain count, cut depth, the cut conductance (phi)
     // range, and the first leaves.
     pub fn log_domains(&self, tree: &DomainNode) {
         let leaves = tree.leaves();
@@ -847,7 +810,7 @@ impl CpuTopology {
             (lo.min(p), hi.max(p))
         });
         log_info!(
-            "EMERGENT DOMAINS: {} atomic, {} cuts, crossing phi {:.4}..{:.4}",
+            "EMERGENT DOMAINS: {} atomic, {} cuts, cut phi {:.4}..{:.4}",
             leaves.len(),
             phis.len(),
             if phis.is_empty() { 0.0 } else { pmin },
@@ -855,38 +818,6 @@ impl CpuTopology {
         );
         let preview: Vec<String> = leaves.iter().take(8).map(|l| format!("{:?}", l)).collect();
         log_info!("EMERGENT DOMAINS: leaves {}", preview.join(" "));
-    }
-
-    // T3b.1: the per-CPU-pair crossing-price matrix the steal's pair-split hold
-    // reads. m[i*n + j] = (phi * 1e6) of the LCA cut separating CPU i and CPU j.
-    // A LOW phi is a loose seam (a major boundary -- socket / cross-L3 -- far);
-    // a HIGH phi is a tight seam (near). The hold waits up to one target to
-    // split a pair across a tight seam and about none across a loose one, which
-    // the distance already prices. Same-leaf pairs share NO cut: sentinel
-    // u32::MAX, no hold.
-    // Replaces the discrete domain map's discrete same/different-cache domain test with a continuous,
-    // emergent boundary price (THE FLAG: priced, not gated).
-    pub fn domain_cross_phi_matrix(&self, tree: &DomainNode) -> Vec<u32> {
-        let n = self.nr_cpus;
-        let mut m = vec![u32::MAX; n * n]; // default: no boundary (same leaf)
-        Self::fill_cross_phi(tree, n, &mut m);
-        m
-    }
-
-    fn fill_cross_phi(node: &DomainNode, n: usize, m: &mut [u32]) {
-        if let DomainNode::Cut { phi, left, right } = node {
-            let lc: Vec<usize> = left.leaves().concat();
-            let rc: Vec<usize> = right.leaves().concat();
-            let p = (phi * 1_000_000.0).round().clamp(0.0, u32::MAX as f64) as u32;
-            for &a in &lc {
-                for &b in &rc {
-                    m[a * n + b] = p; // pairs whose lowest common ancestor IS this cut
-                    m[b * n + a] = p;
-                }
-            }
-            Self::fill_cross_phi(left, n, m);
-            Self::fill_cross_phi(right, n, m);
-        }
     }
 
     // Number of emergent DOMAINS to target = distinct L3 groups over the online
@@ -941,8 +872,9 @@ impl CpuTopology {
         // VOLUME, SO AN L3 WITH ONE CPU ONLINE CUTS AT phi 1.0, THE WORST A CUT
         // CAN READ, AND THE TREE SPLITS A WHOLE L3 INSTEAD (4 OF THE REFERENCE
         // BOX'S 12: {0,2} AND {1,3} AT 0.8 FOR THE L3s {0,1,2} AND {3}). THE
-        // RANK ORDERS BY THE CACHE RUNG AND THE SPILL IS BOUNDED BY THE DOMAIN,
-        // SO A PARTITION THAT LEAVES THE L3 SEAM IS REPLACED BY THE L3 GROUPS.
+        // RANK ORDERS BY THE CACHE RUNG AND EVERY WALK STOPS AT ITS DOMAIN'S
+        // EDGE, SO A PARTITION THAT LEAVES THE L3 SEAM IS REPLACED BY THE L3
+        // GROUPS.
         let follows_seam = self.online.iter().all(|&a| {
             self.online
                 .iter()
@@ -963,51 +895,6 @@ impl CpuTopology {
             }
         }
         dom
-    }
-
-    // HOW MANY affinity_rank SLOTS STAY INSIDE A CPU'S OWN DOMAIN, MINIMUM OVER
-    // CPUs. COUNTED OFF THE SAME rank THE BPF WALK READS AND THE SAME cpu_dom THE
-    // SPILL BOUND READS, SO THE BOUND CANNOT DISAGREE WITH THE WALK.
-    //
-    // THE PREFIX IS WHAT MATTERS. build_affinity_rank SORTS BY R_eff ASCENDING AND
-    // THE CACHE RUNGS ARE ORDERED, SO A CPU'S SAME-DOMAIN PEERS OCCUPY AN UNBROKEN
-    // PREFIX -- THE COUNT IS THEREFORE THE INDEX OF THE FIRST CROSS-DOMAIN SLOT,
-    // WHICH IS THE BUDGET AT WHICH THE WALK LEAVES THE DOMAIN. THE LOOP STOPS AT
-    // THE FIRST NON-MEMBER RATHER THAN COUNTING MEMBERSHIP ANYWHERE IN THE ROW.
-    //
-    // MINIMUM, NOT AVERAGE. THE BOUND KEEPS THE WALK INSIDE EVERY CPU'S DOMAIN,
-    // SO THE TIGHTEST CPU SETS IT.
-    //
-    // A SINGLETON DOMAIN IS EXCLUDED RATHER THAN ALLOWED TO SET THE BOUND. A CPU
-    // WITH NO IN-DOMAIN PEER HAS NO BUDGET THAT COULD KEEP IT LOCAL, SO ITS ZERO
-    // WOULD DRAG EVERY OTHER CPU'S FLOOR TO 1 TO EXPRESS A CONSTRAINT THAT CANNOT
-    // HELP IT. THE SINGLETON FALLS THROUGH TO THE dfl PICK INSTEAD.
-    // RETURNS 1 ONLY WHEN NO CPU HAS A PEER.
-    //
-    // THE ROW AS STORED: THE TABLE KEEPS MAX_AFFINITY_CANDIDATES SLOTS A CPU,
-    // AND A DOMAIN WIDER THAN THAT IS COUNTED TO THE TABLE'S EDGE, NOT PAST IT.
-    pub fn min_in_domain_peers(&self, rank: &[u32], cpu_dom: &[u32]) -> u32 {
-        let n = self.nr_cpus;
-        if n < 2 || rank.len() < n * n || cpu_dom.len() < n {
-            return 1;
-        }
-        let stored = (n - 1).min(crate::bpf_intf::MAX_AFFINITY_CANDIDATES as usize);
-        let mut min_peers = u32::MAX;
-        for &cpu in &self.online {
-            let home = cpu_dom[cpu];
-            let mut peers = 0u32;
-            for slot in 0..stored {
-                let target = rank[cpu * n + slot] as usize;
-                if target >= n || cpu_dom[target] != home {
-                    break;
-                }
-                peers += 1;
-            }
-            if peers > 0 && peers < min_peers {
-                min_peers = peers;
-            }
-        }
-        if min_peers == u32::MAX { 1 } else { min_peers }
     }
 
     // SYMMETRIC EIGENDECOMPOSITION VIA JACOBI ROTATIONS
@@ -1153,7 +1040,7 @@ impl CpuTopology {
         rank
     }
 
-    // INTEGER LAPLACIAN FROM THE ICOND_* RUNG TABLE (SPILL-Phi). SAME EDGE
+    // INTEGER LAPLACIAN FROM THE ICOND_* RUNG TABLE. SAME EDGE
     // STRUCTURE AS build_laplacian, INTEGER WEIGHTS.
     fn build_laplacian_int(&self) -> Vec<i128> {
         let n = self.online.len();
@@ -1220,9 +1107,10 @@ impl CpuTopology {
     }
 
     // EXACT R_eff(i,j) = det(L minus rows/cols i,j) / det(L minus row/col 0), the
-    // spanning-2-forest / spanning-tree ratio (Barrett et al., Spanning 2-Forests
-    // and Resistance Distance), in the integer Laplacian's units. None on overflow
-    // so the caller falls back to the float path.
+    // spanning-2-forest / spanning-tree ratio (Barrett, Evans, Francis, Kempton
+    // and Sinkovic, "Spanning 2-Forests and Resistance Distance in 2-Connected
+    // Graphs", arXiv:1901.00053, 2019), in the integer Laplacian's units. None on
+    // overflow so the caller falls back to the float path.
     pub fn reff_from_int_laplacian(l_int: &[i128], n: usize) -> Option<Vec<f64>> {
         if n < 2 {
             return Some(vec![0.0; n * n]);
@@ -1400,16 +1288,6 @@ impl CpuTopology {
             }
         }
         let rank = self.build_affinity_rank(&reff);
-        // DISTANCE SCALE: calibrated so the most distant pair (max R_eff)
-        // maps to ~tau, an SMT sibling (R_eff ~ 0) to ~0, before reff_value's
-        // cap of 2 * codel_eq_ns. reff_norm uses the same 1e6 scale the BPF
-        // reff_value map stores.
-        // ALWAYS computed: on a single-L3 part the most distant pair is the cross-L2
-        // (cross-core) max, so reff_norm calibrates to the L2 boundary instead of
-        // vanishing, with no binary topology gate in front of it (THE FLAG).
-        let max_reff = reff.iter().cloned().fold(0.0f64, f64::max);
-        let reff_norm = ((max_reff * 1_000_000.0).round() as u64).max(1);
-        let phi_dist_scale_q16 = tau_ns.saturating_mul(65536) / reff_norm;
         (
             reff,
             rank,
@@ -1417,111 +1295,59 @@ impl CpuTopology {
                 fiedler,
                 tau_ns,
                 codel_eq_ns,
-                phi_dist_scale_q16,
             },
         )
     }
 
-    // THE FOUR TABLES THE BPF WALKS READ, EACH nr_cpus * MAX_AFFINITY_CANDIDATES
-    // AND PAIRED 1:1 ON cpu * MAX_AFFINITY_CANDIDATES + slot:
-    //   rank   THE TARGET CPU, R_eff ASCENDING
-    //   value  ITS DISTANCE PENALTY, NS (requeue_kick_flag READS SLOT 0)
-    //   frac   R_eff TO IT AS A Q16 FRACTION OF THE MACHINE'S SPAN
-    //   phi    THE EMERGENT-DOMAIN CROSSING PRICE TO IT
-    // A ROW HOLDS ITS CPU'S ONLINE PEERS, CAPPED AT THE TABLE'S WIDTH, AND THEN
-    // THE SENTINEL IN ALL FOUR, WRITTEN EXPLICITLY: A ZERO-FILLED SLOT WOULD
-    // READ AS CPU 0. AN OFFLINE CPU'S ROW IS ALL SENTINEL.
-    pub fn affinity_tables(
-        &self,
-        reff: &[f64],
-        rank: &[u32],
-        phi_dist_scale_q16: u64,
-        codel_eq_ns: u64,
-        domain_phi: &[u32],
-    ) -> AffinityTables {
+    // THE RANK AS THE affinity_rank MAP HOLDS IT: nr_cpus * MAX_AFFINITY_CANDIDATES,
+    // ROW cpu AT cpu * MAX_AFFINITY_CANDIDATES. A ROW HOLDS ITS CPU'S ONLINE PEERS,
+    // CAPPED AT THE TABLE'S WIDTH, AND THEN THE SENTINEL, WRITTEN EXPLICITLY: A
+    // ZERO-FILLED SLOT WOULD READ AS CPU 0. AN OFFLINE CPU'S ROW IS ALL SENTINEL.
+    pub fn rank_table(&self, rank: &[u32]) -> Vec<u32> {
         let stride = crate::bpf_intf::MAX_AFFINITY_CANDIDATES as usize;
         let n = self.nr_cpus;
-        let mut t = AffinityTables {
-            rank: vec![u32::MAX; n * stride],
-            value: vec![u32::MAX; n * stride],
-            frac: vec![u32::MAX; n * stride],
-            phi: vec![u32::MAX; n * stride],
-        };
-        // R_eff's SPAN ACROSS DISTINCT ONLINE PAIRS, FOR THE DIMENSIONLESS EMIT
-        // BELOW. A distance prices only its excess over the nearest pair on the
-        // machine: the nearest peer is free, the most distant pair is 65536, and
-        // a topology whose pairs are all equidistant (2C on one L3) prices
-        // nothing. The diagonal is excluded -- R_eff(i, i) is 0 and is no peer.
-        let (mut rmin, mut rmax) = (f64::MAX, 0.0f64);
-        for &i in &self.online {
-            for &j in &self.online {
-                if i != j {
-                    let r = reff[i * n + j];
-                    rmin = rmin.min(r);
-                    rmax = rmax.max(r);
-                }
-            }
-        }
-        let to_scaled = |r: f64| (r * 1_000_000.0).round().clamp(0.0, u32::MAX as f64) as u64;
-        let reff_floor = if rmin == f64::MAX { 0 } else { to_scaled(rmin) };
-        let reff_span = to_scaled(rmax).saturating_sub(reff_floor);
+        let mut t = vec![u32::MAX; n * stride];
         for &cpu in &self.online {
             for slot in 0..n.saturating_sub(1).min(stride) {
                 let val = rank[cpu * n + slot];
                 if val as usize >= n {
                     break;
                 }
-                let at = cpu * stride + slot;
-                t.rank[at] = val;
-                // T3b.1: the emergent-domain crossing price to this ranked peer,
-                // 1:1 with the rank slot.
-                // IF phi_dist_scale_q16 IS 0 (tau UNSET; ITS FLOOR PREVENTS IT) NO
-                // TABLE PRICES DISTANCE: reff_value AND reff_frac ARE ZERO, AND THE
-                // CROSSING PRICE STAYS SENTINEL SO THE STEAL'S PAIR-SPLIT HOLD,
-                // domain_phi's ONE CONSUMER, IS A NO-OP.
-                if phi_dist_scale_q16 != 0 {
-                    t.phi[at] = domain_phi[cpu * n + val as usize];
-                }
-                // FOLD THE PHI DISTANCE PENALTY AT INIT: reff_value stores the
-                // extra wait in ns, (R_eff * phi_dist_scale_q16) >> 16, so its BPF
-                // reader, requeue_kick_flag, does one indexed read and no multiply.
-                // The 1e6 scale matches build_affinity_rank's sort key.
-                // phi_dist_scale_q16 is computed on every part, a single-L3 one
-                // included; 0 only with tau unset -> flat codel_target.
-                // CEILING-ONLY CLAMP (deliberately no floor): an unclamped toll
-                // scales toward tau itself (~40ms, the magnitude behind three hard
-                // freezes in the postmortem record); cap it at 2*codel_eq_ns. NO
-                // floor -- the penalty must reach ~0 for a genuinely near peer, and
-                // requeue_kick_flag already adds the uniform codel_target_ns base
-                // on top.
-                let r_scaled = to_scaled(reff[cpu * n + val as usize]);
-                let raw_extra = r_scaled.saturating_mul(phi_dist_scale_q16) >> 16;
-                t.value[at] = if phi_dist_scale_q16 == 0 {
-                    0
-                } else {
-                    raw_extra
-                        .min(codel_eq_ns.saturating_mul(2))
-                        .min(u32::MAX as u64) as u32
-                };
-                // THE SAME R_eff SHAPE, WITH NO TIME UNIT ON IT. reff_value folds
-                // the distance against TAU. The steal and the wake-path placement
-                // sites compare against one codel_target (233-667us), two orders
-                // smaller, so the tau fold would be 20-170x oversized there and
-                // settle those tests by itself.
-                // Emit the fraction instead and let each consumer multiply by the
-                // yardstick its own comparison uses. Q16, so 65536 == the most
-                // distant pair on this machine; bounded at every topology, which is
-                // what stops slot 0 changing rung from moving a threshold 42x. The
-                // nearest pair is 0, so a distance only ever prices how much
-                // farther a peer is than the nearest one could have been.
-                t.frac[at] = if phi_dist_scale_q16 == 0 || reff_span == 0 {
-                    0u32
-                } else {
-                    ((r_scaled.saturating_sub(reff_floor) << 16) / reff_span).min(65536) as u32
-                };
+                t[cpu * stride + slot] = val;
             }
         }
         t
+    }
+
+    // EVERY WALK STOPS AT THE FIRST PEER OUTSIDE ITS ANCHOR'S DOMAIN, SO A ROW
+    // THAT LEAVES ITS DOMAIN AND RETURNS, OR HOLDS FEWER OF ITS DOMAIN'S ONLINE
+    // PEERS THAN THE ROW HAS ROOM FOR, HIDES A PEER FROM EVERY WALK. SUCH A
+    // TABLE IS REFUSED BEFORE ANY MAP IS WRITTEN.
+    pub fn check_domain_prefix(&self, table: &[u32], dom: &[u32]) -> Result<()> {
+        let stride = crate::bpf_intf::MAX_AFFINITY_CANDIDATES as usize;
+        for &cpu in &self.online {
+            let row: Vec<u32> = table[cpu * stride..(cpu + 1) * stride]
+                .iter()
+                .copied()
+                .take_while(|&c| c != u32::MAX)
+                .collect();
+            let own: Vec<bool> = row.iter().map(|&c| dom[c as usize] == dom[cpu]).collect();
+            let held = own.iter().take_while(|&&o| o).count();
+            let peers = self
+                .online
+                .iter()
+                .filter(|&&c| c != cpu && dom[c] == dom[cpu])
+                .count();
+            if held != peers.min(stride) || own[held..].iter().any(|&o| o) {
+                anyhow::bail!(
+                    "cpu {}'s affinity row {:?} does not open with its domain's {} online peers: not writing the topology",
+                    cpu,
+                    row,
+                    peers
+                );
+            }
+        }
+        Ok(())
     }
 
     pub fn log_resistance_affinity(&self, reff: &[f64], rank: &[u32], spectrum: TopologySpectrum) {
@@ -1580,10 +1406,7 @@ impl CpuTopology {
         let mut llc: Vec<u32> = self.online.iter().map(|&c| self.llc_domain[c]).collect();
         llc.sort_unstable();
         llc.dedup();
-        log_info!(
-            "LLC DOMAINS: {} (L3 rung always-on, continuous Phi)",
-            llc.len()
-        );
+        log_info!("LLC DOMAINS: {} (L3 rung always-on)", llc.len());
     }
 }
 

@@ -45,18 +45,19 @@ struct tuning_knobs {
 // XDOM PATH INDICES FOR panda_stats.nr_cross_domain[]. THE PRINTER SUMS EVERY
 // SLOT BUT THE LAST, THE STEAL'S, AS THE PLACEMENT SCATTER.
 #define XDOM_SEL_TIGHT   0   // select_cpu sync pipe-partner co-location
-#define XDOM_SEL_SYNC    1   // select_cpu WAKE_SYNC phi_warm_target
-#define XDOM_SEL_NORMAL  2   // select_cpu normal_path phi_warm_target
+#define XDOM_SEL_SYNC    1   // select_cpu WAKE_SYNC priced walk or waker's seat
+#define XDOM_SEL_NORMAL  2   // select_cpu normal_path walk
 #define XDOM_SEL_DFL     3   // select_cpu scx_bpf_select_cpu_dfl idle pick
 #define XDOM_ENQ_T1      4   // enqueue TIER 1 idle (pick_idle_cpu_node)
-#define XDOM_STEAL       5   // dispatch STEP 1 R_eff steal (this_cpu vs peer)
+#define XDOM_STEAL       5   // dispatch STEP 1 rank steal (this_cpu vs peer)
 #define XDOM_PATHS       6
 
-// WHY A STEAL WALK LEFT A HEAD IT FOUND WAITING: YOUNGER THAN THE BASE COST,
-// UNDER THE DISTANCE'S PRICE, OR UNDER THE PAIR-SPLIT HOLD. FOUR ROWS OF THE
-// THREE: A SEAT'S HEAD BEFORE A CPU ABOUT TO IDLE AND BEFORE A BUSY ONE, THEN
-// A LANE'S BEFORE EACH. A ROW IS FOUR SLOTS WIDE, THE FOURTH UNUSED, SO THE
-// INDEX IS BOUNDED BY A MASK AND NOT BY A COMPARISON THE VERIFIER MAY LOSE.
+// WHY A STEAL WALK LEFT A HEAD IT FOUND WAITING: YOUNGER THAN ITS MOVE'S
+// REFILL, NOT YET OWED (A BUSY THIEF'S OR ANOTHER L3's LIVE TARGET), OR UNDER
+// THE PAIR-SPLIT HOLD. FOUR ROWS OF THE THREE: A SEAT'S HEAD BEFORE A CPU
+// ABOUT TO IDLE AND BEFORE A BUSY ONE, THEN A LANE'S BEFORE EACH. A ROW IS
+// FOUR SLOTS WIDE, THE FOURTH UNUSED, SO THE INDEX IS BOUNDED BY A MASK AND NOT
+// BY A COMPARISON THE VERIFIER MAY LOSE.
 #define STEAL_REF_YOUNG  0
 #define STEAL_REF_PRICE  1
 #define STEAL_REF_PAIR   2
@@ -77,30 +78,21 @@ struct panda_stats {
 	u64 nr_soft_kicks;      // ENQUEUE: SCX_KICK_IDLE ISSUED
 	u64 nr_enq_wakeup;      // ENQUEUE: TASK JUST WOKE UP (!ran_since_wake)
 	u64 nr_enq_requeue;     // ENQUEUE: TASK RE-ENQUEUED (ran_since_wake)
-	u64 wake_lat_idle_sum;  // LATENCY SUM: IDLE FAST PATH (NS)
-	u64 wake_lat_idle_cnt;  // LATENCY COUNT: IDLE FAST PATH
-	u64 wake_lat_kick_sum;  // LATENCY SUM: KICKED ENQUEUE (NS)
-	u64 wake_lat_kick_cnt;  // LATENCY COUNT: KICKED ENQUEUE
-	// L2 CACHE AFFINITY, COUNTED IN select_cpu() IDLE PATH AND enqueue() TIER 1.
-	// TWO LANES KEYED ON PF_WQ_WORKER: interactive IS THE KWORKER LANE.
-	u64 nr_l2_hit_batch;
-	u64 nr_l2_miss_batch;
-	u64 nr_l2_hit_interactive;
-	u64 nr_l2_miss_interactive;
 	u64 nr_rescue;          // DISPATCHES THAT SERVED A LANE PAST codel_target_ns,
 	                        // THE OSCILLATOR'S FORCING TERM
 	// CROSS-DOMAIN LANDINGS BY PLACEMENT PATH, INDEXED BY XDOM_* ABOVE.
 	u64 nr_cross_domain[XDOM_PATHS];
-	u64 nr_osc_park;        // OSCILLATOR ENVELOPE PARK ENTRIES (CPU-0 TICK)
 	u64 nr_spill_kick_preempt; // select_cpu SEATS REDIRECTED OFF AN IDLE PICK
-	                        // ONTO A BUSY SPILL CPU, KICKED SCX_KICK_PREEMPT
+	                        // THAT LEFT THE MASK OR WENT OFFLINE, KICKED
+	                        // SCX_KICK_PREEMPT
 	u64 nr_steal;           // EVERY SUCCESSFUL STEP 1 PEER move_to_local
 	u64 nr_steal_lost;      // STEP 1 MOVES LOST TO ANOTHER THIEF OR THE PEER'S
 	                        // OWN STEP 0; THE WALK WENT ON TO THE NEXT PEER
 	u64 nr_kick_declined;   // requeue_kick_flag RETURNING KICK_NONE,
 	                        // SELF-TARGETED ONLY. NO KFUNC WAS CALLED
 	u64 nr_cut_reseat;      // A CUT'S WAKEE PREEMPTED BY ITS OWN CUT'S KICK AND
-	                        // PUT BACK AT THE HEAD OF ITS CPU'S LOCAL DSQ
+	                        // KEPT ON ITS CPU BY dispatch, OR PUT BACK AT THE
+	                        // HEAD OF ITS CPU'S LOCAL DSQ
 	// THE STEAL'S REFUSALS, INDEXED BY ROW * STEAL_REF_ROW + STEAL_REF_*
 	// ABOVE. THE REFUSAL COUNTERS OF THE STEAL'S THREE PRICES.
 	u64 nr_steal_refused[STEAL_REF_SLOTS];
