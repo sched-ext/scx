@@ -81,11 +81,14 @@ fn main() -> Result<()> {
 
     if cli.check {
         let mut open_object = MaybeUninit::uninit();
-        let mut sched = Scheduler::open_and_load(&mut open_object, nr_cpus, true)?;
-        CpuTopology::detect_and_populate(&mut sched, nr_cpus as usize)?;
+        // THE COUNTS PRINT BEFORE THE LOAD'S VERDICT, SO A PROGRAM THE VERIFIER
+        // REFUSES IS NAMED WITH WHAT IT PROCESSED.
+        let loaded = Scheduler::open_and_load(&mut open_object, nr_cpus, true);
         for line in verifier_lines() {
             println!("[VERIFIER] {line}");
         }
+        let mut sched = loaded?;
+        CpuTopology::detect_and_populate(&mut sched, nr_cpus as usize)?;
         log_info!("CHECK: program loaded through the verifier and tables filled; not attached");
         return Ok(());
     }
@@ -205,8 +208,8 @@ fn print_summary(s: &PandaStats, ev: Option<&ScxEvents>) {
         s.codel_target_live, s.nr_rescue
     ));
     // THE STEAL'S REFUSALS, EACH ROW young/price/pair: A HEAD LEFT FOR BEING
-    // YOUNGER THAN THE BASE COST, UNDER THE DISTANCE'S PRICE, OR UNDER THE
-    // PAIR-SPLIT HOLD.
+    // YOUNGER THAN ITS MOVE'S REFILL, NOT YET OWED, OR UNDER THE PAIR-SPLIT
+    // HOLD.
     let r = &s.nr_steal_refused;
     lines.push(format!(
         "[PANDA] steal_refused seat_idle={}/{}/{} seat_busy={}/{}/{} lane_idle={}/{}/{} lane_busy={}/{}/{}",
