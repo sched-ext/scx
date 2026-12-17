@@ -4,9 +4,16 @@
  *
  * The hot paths only add samples to the state of their own CPU. A timer
  * folds those samples every period into the values the policy reads: the
- * queue length, the base slice and the latency criticality a task needs to
- * preempt another one. The timer also lowers the performance target of
- * CPUs that stayed idle for a whole period.
+ * queue lengths and the latency criticality a task needs to preempt
+ * another one. The timer also lowers the performance target of CPUs that
+ * were idle for a whole period, marks the CPUs that recently ran a latency
+ * critical task, and moves the system virtual time on when nothing else
+ * does while tasks wait. With --helicoprion, every tenth run also closes
+ * the cgroup period that the busy tasks count into, and decides from it
+ * whether cgroups compete for the CPUs. When the CPUs differ in capacity,
+ * the performance target of an idle CPU is scaled to its capacity, see
+ * flow_cpuperf_idle(). The timer only looks at the online CPUs, since the
+ * scheduler is loaded again whenever a CPU comes or goes.
  *
  * Copyright (c) 2026 Galih Tama <galpt@v.recipes>
  */
@@ -14,11 +21,8 @@
 #define __FLOW_STATS_BPF_H
 
 #include "maps.bpf.h"
+#include "slice.bpf.h"
 #include "fair.bpf.h"
-
-enum flow_timer_clock {
-	FLOW_CLOCK_BOOTTIME	= 7,
-};
 
 /*
  * Samples gathered over one period. They live in global memory so that
@@ -29,22 +33,30 @@ struct flow_period {
 	u64	nr_sched;
 	u64	max_lat_cri;
 	u64	nr_queued;
+	u64	idled;
 	u64	llc_nr_queued[FLOW_MAX_LLCS];
 };
 
 static struct flow_period flow_period;
 
+/* Runs of the timer since the cgroup period began. */
+static u32 flow_stat_runs;
+
+/* The system virtual time at the last run of the timer. */
+static u64 flow_stat_vtime;
+
 /*
- * Send a performance target for @cpu. Callers either hold the rq lock of
- * @cpu (ops.running() and ops.tick() on their own CPU) or hold no rq lock
- * at all (the timer), in which case the kernel takes the lock of @cpu.
+ * The performance target of @cpu once it is idle: half of what it can do.
+ * The kernel weighs a target against the capacity of the CPU, so on a CPU
+ * of less than full capacity, half of SCX_CPUPERF_ONE would ask for more
+ * than half, or for everything on the slowest cores. A busy CPU asks for
+ * SCX_CPUPERF_ONE, which is the highest level of any CPU.
  */
-static __always_inline void flow_cpuperf_commit(s32 cpu, struct flow_cpu_state *cs,
-						u32 perf, u64 now)
+static __always_inline u32 flow_cpuperf_idle(s32 cpu)
 {
-	scx_bpf_cpuperf_set(cpu, perf);
-	WRITE_ONCE(cs->cpuperf_cur, perf);
-	WRITE_ONCE(cs->cpuperf_commit_clk, now);
+	if (!flow_hybrid)
+		return FLOW_CPUPERF_IDLE;
+	return flow_max(scx_bpf_cpuperf_cap(cpu) / 2, 1);
 }
 
 /*
@@ -53,7 +65,7 @@ static __always_inline void flow_cpuperf_commit(s32 cpu, struct flow_cpu_state *
  */
 static void flow_advance_vtime_now(u64 vtime)
 {
-	u64 now = READ_ONCE(flow_clock.vtime_now);
+	u64 now = flow_vtime_now();
 	u32 i;
 
 	bpf_for(i, 0, FLOW_CLOCK_RETRIES) {
@@ -80,36 +92,41 @@ static bool flow_cpu_runs_idle(s32 cpu)
 	return idle;
 }
 
-static u64 flow_calc_base_slice(u64 nr_queued)
-{
-	u64 slice = (u64)FLOW_TARGETED_LATENCY_NS * flow_nr_cpus / flow_max(nr_queued, 1);
-
-	if (slice < FLOW_SLICE_MIN_NS)
-		return FLOW_SLICE_MIN_NS;
-	if (slice > FLOW_SLICE_MAX_NS)
-		return FLOW_SLICE_MAX_NS;
-	return slice;
-}
-
 /*
  * Only tasks close to the most latency critical ones may preempt. The bar
  * sits 1/2^FLOW_PREEMPT_SHIFT of the way down from the highest score of
- * recent periods toward the average score.
+ * recent periods toward the average score, which is halfway, so that the
+ * many threads a game wakes up for each frame can push aside the tasks
+ * that compute next to them.
  */
 static void flow_update_lat_cri(u64 avg_lat, u64 max_lat)
 {
-	u64 avg = flow_calc_avg(READ_ONCE(flow_sys_stat.avg_lat_cri), avg_lat);
-	u64 max = flow_calc_avg(READ_ONCE(flow_sys_stat.max_lat_cri), max_lat);
+	struct flow_lat_ewma *l = &flow_sys_stat.lat;
+	u64 avg = flow_ewma_avg(flow_lat_ewma_avg(l), avg_lat);
+	u64 max = flow_ewma_avg(flow_lat_ewma_max(l), max_lat);
 
-	WRITE_ONCE(flow_sys_stat.avg_lat_cri, avg);
-	WRITE_ONCE(flow_sys_stat.max_lat_cri, max);
+	flow_lat_ewma_set(l, avg, max);
 	WRITE_ONCE(flow_sys_stat.thr_lat_cri,
 		   max > avg ? max - ((max - avg) >> FLOW_PREEMPT_SHIFT) : max);
 }
 
 /*
+ * Mark the CPU of @cs if it started a latency critical task within the
+ * last FLOW_FAST_WAKE_NS, see flow_note_lat_crit(). Userspace keeps the
+ * marked CPUs out of idle states that take long to leave, see pmqos.rs.
+ * A game runs its critical threads at least every frame, so its CPUs are
+ * marked for as long as it runs and let go two seconds after it stops.
+ */
+static __always_inline void flow_note_fast_wake(struct flow_cpu_state *cs, u64 now)
+{
+	u64 clk = READ_ONCE(cs->lat_crit_clk);
+
+	WRITE_ONCE(cs->fast_wake, clk && now - clk < FLOW_FAST_WAKE_NS);
+}
+
+/*
  * Fold the samples of @cpu into flow_period and lower its performance
- * target if it stayed idle for a whole period.
+ * target if it was idle for a whole period.
  */
 __hidden int flow_sample_cpu(u32 cpu, u64 now)
 {
@@ -120,39 +137,89 @@ __hidden int flow_sample_cpu(u32 cpu, u64 now)
 		return 0;
 	cs = &flow_cpu_states[cpu];
 
-	flow_period.sum_lat_cri += __atomic_exchange_n(&cs->sum_lat_cri, 0, __ATOMIC_RELAXED);
-	flow_period.nr_sched += __atomic_exchange_n(&cs->nr_sched, 0, __ATOMIC_RELAXED);
-	lat = __atomic_exchange_n(&cs->max_lat_cri, 0, __ATOMIC_RELAXED);
+	flow_period.sum_lat_cri += flow_cs_take_sum_lat_cri(cs);
+	flow_period.nr_sched += flow_cs_take_nr_sched(cs);
+	lat = flow_cs_take_max_lat_cri(cs);
 	if (lat > flow_period.max_lat_cri)
 		flow_period.max_lat_cri = lat;
 
-	q = scx_bpf_dsq_nr_queued(FLOW_CPU_DSQ_BASE + cpu);
+	/*
+	 * A CPU idle since an earlier period counts as idle, though it did not
+	 * go idle again.
+	 */
+	if (flow_helicoprion) {
+		u32 idled = flow_cs_take_idled(cs);
+		bool idle = flow_cs_idle_start(cs);
+
+		flow_period.idled |= idled || idle;
+		flow_cs_set_busy(cs, !idled && !idle);
+	}
+
+	q = scx_bpf_dsq_nr_queued(flow_cpu_dsq(cpu));
 	flow_period.llc_nr_queued[flow_llc_of(cpu)] += q;
 	flow_period.nr_queued += q;
 
-	idle_start = READ_ONCE(cs->idle_start_clk);
+	flow_note_fast_wake(cs, now);
+	idle_start = flow_cs_idle_start(cs);
 	if (idle_start && now - idle_start >= FLOW_STAT_INTERVAL_NS &&
-	    READ_ONCE(cs->cpuperf_cur) != FLOW_CPUPERF_IDLE && flow_cpu_runs_idle(cpu))
-		flow_cpuperf_commit(cpu, cs, FLOW_CPUPERF_IDLE, now);
+	    flow_cs_perf(cs) != flow_cpuperf_idle(cpu) && flow_cpu_runs_idle(cpu))
+		flow_cpuperf_commit(cpu, cs, flow_cpuperf_idle(cpu), now);
 	return 0;
+}
+
+/*
+ * Start a new cgroup period. The tasks scale their charges by the counts
+ * of the period that just ended, and the cgroups compete during the new
+ * period if busy tasks of at least two of them outnumbered the CPUs in it.
+ */
+static void flow_roll_cgrp_period(void)
+{
+	u32 nr_busy = __atomic_exchange_n(&flow_cgrp_stat.nr_busy, 0, __ATOMIC_RELAXED);
+	u32 nr_groups = __atomic_exchange_n(&flow_cgrp_stat.nr_groups, 0, __ATOMIC_RELAXED);
+
+	WRITE_ONCE(flow_cgrp_stat.nr_busy_prev, nr_busy);
+	WRITE_ONCE(flow_cgrp_stat.weight_sum_prev,
+		   __atomic_exchange_n(&flow_cgrp_stat.weight_sum, 0, __ATOMIC_RELAXED));
+	WRITE_ONCE(flow_cgrp_stat.active, nr_groups >= 2 && nr_busy > flow_nr_usable);
+	WRITE_ONCE(flow_cgrp_stat.period, flow_cgrp_stat.period + 1);
+}
+
+/*
+ * The system virtual time only follows the tasks that run in short bursts.
+ * When only tasks that compute without a break are left, it stops, and a
+ * task whose deadline lies far ahead of it, such as one at nice 19, never
+ * comes first. While tasks wait, a period in which it did not move pushes
+ * it forward by the length of the period.
+ */
+static void flow_unfreeze_vtime(u64 nr_queued)
+{
+	u64 vtime = flow_vtime_now();
+
+	if (vtime == flow_stat_vtime && nr_queued)
+		flow_advance_vtime_now(vtime + FLOW_STAT_INTERVAL_NS);
+	flow_stat_vtime = flow_vtime_now();
 }
 
 static int flow_stat_timer_fn(void *map, int *key, struct bpf_timer *timer)
 {
-	u64 now = scx_bpf_now();
+	u64 now = flow_now();
+	s32 ret;
 	u32 i;
 
 	__builtin_memset(&flow_period, 0, sizeof(flow_period));
 
-	bpf_for(i, 0, flow_nr_cpus)
-		flow_sample_cpu(i, now);
+	bpf_for(i, 0, flow_nr_usable) {
+		if (i >= FLOW_MAX_CPUS)
+			break;
+		flow_sample_cpu(flow_cpu_ids[i], now);
+	}
 
 	bpf_for(i, 0, flow_nr_llcs) {
 		u64 q;
 
 		if (i >= FLOW_MAX_LLCS)
 			break;
-		q = scx_bpf_dsq_nr_queued(FLOW_LLC_DSQ_BASE + i);
+		q = scx_bpf_dsq_nr_queued(flow_llc_dsq(i));
 		WRITE_ONCE(flow_llc_nr_queued[i], flow_period.llc_nr_queued[i] + q);
 		flow_period.nr_queued += q;
 	}
@@ -162,9 +229,18 @@ static int flow_stat_timer_fn(void *map, int *key, struct bpf_timer *timer)
 		flow_update_lat_cri(flow_period.sum_lat_cri / flow_period.nr_sched,
 				    flow_period.max_lat_cri);
 	WRITE_ONCE(flow_sys_stat.nr_queued, flow_period.nr_queued);
-	WRITE_ONCE(flow_sys_stat.slice_ns, flow_calc_base_slice(flow_period.nr_queued));
+	if (flow_counts_idle_periods()) {
+		WRITE_ONCE(flow_sys_stat.saturated, flow_period.nr_queued && !flow_period.idled);
+		if (++flow_stat_runs >= FLOW_CGRP_PERIOD_RUNS) {
+			flow_stat_runs = 0;
+			flow_roll_cgrp_period();
+		}
+	}
+	flow_unfreeze_vtime(flow_period.nr_queued);
 
-	bpf_timer_start(timer, FLOW_STAT_INTERVAL_NS, 0);
+	ret = bpf_timer_start(timer, FLOW_STAT_INTERVAL_NS, 0);
+	if (ret)
+		scx_bpf_error("failed to restart the stat timer (%d)", ret);
 	return 0;
 }
 

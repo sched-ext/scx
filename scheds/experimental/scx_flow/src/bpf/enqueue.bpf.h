@@ -3,14 +3,20 @@
  * Queueing for the flow scheduler.
  *
  * Pinned tasks wait in the DSQ of their CPU and everything else waits in
- * the DSQ of the LLC of its CPU, both ordered by virtual deadline. Every
- * path through ops.enqueue() inserts the task exactly once.
+ * the DSQ of the LLC of its CPU, both ordered by virtual deadline. The last
+ * runnable task of a CPU goes back to the local DSQ of that CPU, or when
+ * the CPUs differ in capacity, may move from one of the fastest CPUs to an
+ * idle slower one if it computes for long, see flow_hog_move(). Every path
+ * through ops.enqueue() queues the task exactly once.
  *
- * After the insert, flow looks for an idle CPU to wake up. If there is
- * none and the task is urgent enough, it asks the running task with the
- * lowest latency criticality in the LLC to give up its CPU. The request
- * shortens the slice of that task instead of sending an IPI, so the CPU
- * switches at its next scheduling point.
+ * After the insert, flow looks for a CPU for the task. It wakes up an idle
+ * one, or failing that, interrupts a hog or asks a less latency critical
+ * task to give up its CPU, see preempt.bpf.h.
+ *
+ * When a realtime or deadline task takes a CPU, the tasks waiting in its
+ * local DSQ are queued again from ops.cpu_release(), like any other task.
+ * ops.runnable(), ops.quiescent() and ops.disable() keep track of wakers,
+ * bursts and pinned tasks as tasks come and go.
  *
  * Copyright (c) 2026 Galih Tama <galpt@v.recipes>
  */
@@ -19,21 +25,8 @@
 
 #include "maps.bpf.h"
 #include "fair.bpf.h"
-#include "select.bpf.h"
-
-struct flow_victim {
-	s32	cpu;
-	u32	lat_cri;
-	u64	est_stop;
-};
-
-static __always_inline void flow_mark_pinned(struct flow_task_ctx *t, s32 cpu)
-{
-	if (t->pinned_cpu >= 0)
-		return;
-	t->pinned_cpu = cpu;
-	__sync_fetch_and_add(&flow_cpu_states[cpu].nr_pinned, 1);
-}
+#include "placement.bpf.h"
+#include "preempt.bpf.h"
 
 static __always_inline void flow_clear_pinned(struct flow_task_ctx *t)
 {
@@ -43,156 +36,65 @@ static __always_inline void flow_clear_pinned(struct flow_task_ctx *t)
 		return;
 	t->pinned_cpu = -1;
 	if (flow_cpu_valid(cpu))
-		__sync_fetch_and_sub(&flow_cpu_states[cpu].nr_pinned, 1);
+		flow_unpin_from(cpu);
 }
 
 /*
- * Wake up an idle CPU that can run @p. A pinned task can only use @cpu.
- * When ops.select_cpu() already looked for an idle CPU and found none,
- * there is no point in searching again.
+ * Count @t as waiting for @cpu. With --helicoprion, ops.quiescent() does
+ * not clear the count of a pinned task whose CPU changes while it waits,
+ * so the count moves with it here.
  */
-static bool flow_kick_idle(struct task_struct *p, const struct flow_task_ctx *t, s32 cpu,
-			   bool pinned, u64 enq_flags)
+static __always_inline void flow_mark_pinned(struct flow_task_ctx *t, s32 cpu)
 {
-	s32 idle;
-
-	if (pinned)
-		idle = scx_bpf_test_and_clear_cpu_idle(cpu) ? cpu : -EBUSY;
-	else if (!__COMPAT_is_enq_cpu_selected(enq_flags))
-		idle = flow_pick_idle_cpu(p, t, cpu, 0);
-	else
-		return false;
-
-	if (idle < 0)
-		return false;
-	scx_bpf_kick_cpu(idle, SCX_KICK_IDLE);
-	flow_stat_inc(FLOW_STAT_KICK_IDLE);
-	return true;
-}
-
-/*
- * A CPU is a victim candidate when its task is less latency critical than
- * the enqueued one and is expected to keep the CPU for longer. A CPU with
- * no stop stamp is idle or was already claimed by another enqueue.
- */
-static bool flow_probe_victim(s32 cpu, u32 lat_cri, u64 est_stop, struct flow_victim *v)
-{
-	struct flow_cpu_state *cs;
-	u64 stop;
-	u32 victim_lat_cri;
-
-	if (!flow_cpu_valid(cpu))
-		return false;
-	cs = &flow_cpu_states[cpu];
-	stop = READ_ONCE(cs->est_stopping_clk);
-	victim_lat_cri = READ_ONCE(cs->lat_cri);
-	if (!stop || victim_lat_cri >= lat_cri || !time_after(stop, est_stop))
-		return false;
-
-	v->cpu = cpu;
-	v->lat_cri = victim_lat_cri;
-	v->est_stop = stop;
-	return true;
-}
-
-/*
- * Claim the victim by clearing its stop stamp, so that concurrent
- * enqueues pick someone else, then shorten the slice of its task. A slice
- * of one nanosecond, rather than zero, keeps the kernel from refilling it
- * with the default slice.
- */
-static bool flow_ask_yield(const struct flow_victim *v)
-{
-	struct task_struct *curr;
-	bool asked = false;
-
-	if (!flow_cpu_valid(v->cpu))
-		return false;
-	if (!__sync_bool_compare_and_swap(&flow_cpu_states[v->cpu].est_stopping_clk,
-					  v->est_stop, 0))
-		return false;
-
-	bpf_rcu_read_lock();
-	curr = __COMPAT_scx_bpf_cpu_curr(v->cpu);
-	if (curr && curr->pid)
-		asked = scx_bpf_task_set_slice(curr, 1);
-	bpf_rcu_read_unlock();
-	return asked;
-}
-
-/*
- * Look for a victim among the CPUs of the LLC that @p can use. @cpu is
- * checked first, then a few random CPUs, and the better of the first two
- * candidates wins. Random probes keep enqueues on different CPUs from
- * all going after the same victim.
- */
-static void flow_try_preempt(struct task_struct *p, struct flow_task_ctx *t, s32 cpu, u32 llc)
-{
-	struct flow_victim cand[2];
-	struct bpf_cpumask *llc_mask;
-	u64 thr = READ_ONCE(flow_sys_stat.thr_lat_cri);
-	u64 est_stop;
-	u32 nr = 0, i;
-
-	if (!thr || t->lat_cri < thr)
+	if (t->pinned_cpu == cpu)
 		return;
-
-	est_stop = flow_est_stop(t, t->acc_runtime_ns, READ_ONCE(flow_sys_stat.slice_ns),
-				 scx_bpf_now());
-	if (flow_probe_victim(cpu, t->lat_cri, est_stop, &cand[0]))
-		nr = 1;
-
-	llc_mask = MEMBER_VPTR(flow_llc_cpumask, [llc]);
-	if (llc_mask) {
-		bpf_for(i, 0, FLOW_VICTIM_PROBES) {
-			s32 probe;
-
-			if (nr >= 2)
-				break;
-			probe = bpf_cpumask_any_and_distribute(cast_mask(llc_mask), p->cpus_ptr);
-			if (probe == cpu || (nr && probe == cand[0].cpu))
-				continue;
-			if (flow_probe_victim(probe, t->lat_cri, est_stop,
-					      nr ? &cand[1] : &cand[0]))
-				nr++;
-		}
-	}
-
-	if (!nr)
-		return;
-	if (nr == 2 && (cand[1].lat_cri < cand[0].lat_cri ||
-			(cand[1].lat_cri == cand[0].lat_cri &&
-			 time_after(cand[1].est_stop, cand[0].est_stop))))
-		cand[0] = cand[1];
-	if (flow_ask_yield(&cand[0]))
-		flow_stat_inc(FLOW_STAT_KICK_PREEMPT);
+	flow_clear_pinned(t);
+	t->pinned_cpu = cpu;
+	flow_pin_to(cpu);
 }
 
+/*
+ * A wakeup starts a new burst. The kernel activates a wakeup on the CPU
+ * that asks for it, so the task running here is taken as the waker of @p.
+ */
 void BPF_STRUCT_OPS(flow_runnable, struct task_struct *p, u64 enq_flags)
 {
 	struct flow_task_ctx *t, *wt;
 	struct task_struct *waker;
-	u64 now;
 
 	if (!(enq_flags & SCX_ENQ_WAKEUP))
 		return;
 	t = flow_task_ctx(p);
 	if (!t)
 		return;
-	t->acc_runtime_ns = 0;
+	flow_restart_burst(t);
 
-	waker = bpf_get_current_task_btf();
-	wt = flow_task_ctx(waker);
-	if (!wt)
+	wt = flow_waker_ctx(&waker);
+	if (wt)
+		flow_note_wakeup(t, wt, flow_now());
+}
+
+/*
+ * @p was preempted by the wakee it just handed its CPU to, see
+ * flow_sync_handoff(). It waits for the reply of the wakee as if it slept,
+ * so its burst ends here, and it resumes on the same CPU after the wakee.
+ * Tasks waiting in the DSQ of the CPU get to run first if they are due
+ * before it.
+ */
+static void flow_requeue_yielded(struct task_struct *p, struct flow_task_ctx *t, s32 cpu,
+				 u64 enq_flags)
+{
+	u64 deadline;
+
+	flow_clear_flag(t, FLOW_FLAG_YIELDED);
+	flow_ewma_note_burst(&t->ewma);
+	deadline = flow_handoff_deadline(p, t, flow_now());
+	if (flow_cpu_dsq_busy(cpu)) {
+		scx_bpf_dsq_insert_vtime(p, flow_cpu_dsq(cpu), FLOW_SYNC_SLICE_NS, deadline,
+					 enq_flags);
 		return;
-
-	now = scx_bpf_now();
-	if (wt->last_wake_clk && time_after(now, wt->last_wake_clk))
-		wt->wake_freq = flow_calc_avg_freq(wt->wake_freq, now - wt->last_wake_clk);
-	wt->last_wake_clk = now;
-
-	t->lat_cri_waker = wt->lat_cri;
-	wt->lat_cri_wakee = t->lat_cri;
+	}
+	flow_insert_local(p, FLOW_SYNC_SLICE_NS, deadline, enq_flags);
 }
 
 void BPF_STRUCT_OPS(flow_enqueue, struct task_struct *p, u64 enq_flags)
@@ -200,65 +102,142 @@ void BPF_STRUCT_OPS(flow_enqueue, struct task_struct *p, u64 enq_flags)
 	struct flow_task_ctx *t = flow_task_ctx(p);
 	s32 cpu = scx_bpf_task_cpu(p);
 	u64 deadline, slice, dsq_id;
-	bool pinned;
+	bool pinned, fresh;
 	u32 llc;
 
 	/*
 	 * An affinity change re-enqueues the task before it is migrated, so
 	 * its current CPU can be outside of the new mask.
 	 */
-	if (!bpf_cpumask_test_cpu(cpu, p->cpus_ptr))
+	if (!flow_may_run_on(p, cpu))
 		cpu = bpf_cpumask_first(p->cpus_ptr);
 
 	if (!t || !flow_cpu_valid(cpu)) {
-		scx_bpf_dsq_insert(p, FLOW_FALLBACK_DSQ, FLOW_SLICE_MIN_NS, enq_flags);
-		flow_stat_inc(FLOW_STAT_FALLBACK);
+		flow_enqueue_fallback(p, enq_flags);
 		return;
+	}
+
+	/*
+	 * With --helicoprion, the work of ops.runnable() and ops.stopping() is
+	 * done here for tasks that did not go through ops.select_cpu(), see
+	 * flow_wake_task(). The first time a task is queued, or when the kernel
+	 * queues it again from ops.cpu_release(), it was not preempted.
+	 */
+	fresh = flow_take_flag(t, FLOW_FLAG_NEW);
+	if (flow_helicoprion) {
+		if (!(enq_flags & SCX_ENQ_WAKEUP)) {
+			flow_charge_exec(p, t);
+			if (!fresh && !(enq_flags & SCX_ENQ_REENQ))
+				flow_stat_inc(FLOW_STAT_PREEMPTED);
+			if (flow_has_flag(t, FLOW_FLAG_YIELDED) && !(enq_flags & SCX_ENQ_REENQ)) {
+				flow_requeue_yielded(p, t, cpu, enq_flags);
+				return;
+			}
+			flow_clear_flag(t, FLOW_FLAG_YIELDED);
+		} else if (!__COMPAT_is_enq_cpu_selected(enq_flags)) {
+			struct task_struct *waker;
+			struct flow_task_ctx *wt = flow_waker_ctx(&waker);
+
+			flow_wake_task(p, t, waker, wt, flow_now());
+		}
 	}
 
 	pinned = flow_is_pinned(p);
 	llc = flow_llc_of(cpu);
 	deadline = flow_score_task(p, t);
-	slice = flow_calc_slice(t, cpu);
+	flow_note_queued(t, flow_now());
+	/* ops.running() cuts the slice to size, see slice.bpf.h. */
+	slice = FLOW_SLICE_BOOST_MAX_NS;
+
+	/*
+	 * A task queued with SCX_ENQ_LAST is the last runnable task of a CPU
+	 * that did not keep it, and that CPU goes idle unless the task is put
+	 * on its local DSQ. A task that may still run on the CPU is put there,
+	 * rather than wait for a dispatch that nothing triggers. When the CPUs
+	 * differ in capacity, a hog may move to a slower CPU instead, see
+	 * flow_hog_move().
+	 */
+	if (flow_hybrid && (enq_flags & SCX_ENQ_LAST) && !pinned &&
+	    flow_hog_move(p, t, cpu, deadline, slice))
+		return;
+	if ((enq_flags & SCX_ENQ_LAST) &&
+	    cpu == bpf_get_smp_processor_id()) {
+		flow_insert_local(p, slice, deadline, enq_flags);
+		return;
+	}
+
 	if (pinned) {
 		flow_mark_pinned(t, cpu);
-		dsq_id = FLOW_CPU_DSQ_BASE + cpu;
+		dsq_id = flow_cpu_dsq(cpu);
 	} else {
-		dsq_id = FLOW_LLC_DSQ_BASE + llc;
+		flow_clear_pinned(t);
+		dsq_id = flow_llc_dsq(llc);
 	}
 	scx_bpf_dsq_insert_vtime(p, dsq_id, slice, deadline, enq_flags);
 
 	/*
-	 * The last runnable task of a CPU whose slice ran out is picked up
-	 * again by that CPU, so waking another one would only migrate it.
+	 * The last runnable task of a CPU whose slice ran out is left for that
+	 * CPU to pick up at its next dispatch, as waking another one would
+	 * only migrate it.
 	 */
 	if (enq_flags & SCX_ENQ_LAST)
 		return;
-	if (!flow_kick_idle(p, t, cpu, pinned, enq_flags))
-		flow_try_preempt(p, t, cpu, llc);
+	flow_find_cpu_for(p, t, cpu, llc, pinned, enq_flags);
 }
 
 void BPF_STRUCT_OPS(flow_quiescent, struct task_struct *p, u64 deq_flags)
 {
 	struct flow_task_ctx *t = flow_task_ctx(p);
-	u64 now;
 
 	if (!t)
 		return;
 
-	/* A pinned task can leave its DSQ without running, e.g. on an affinity change. */
+	/*
+	 * A pinned task can leave its DSQ without running, e.g. on an affinity
+	 * change.
+	 */
 	flow_clear_pinned(t);
 
-	if (!(deq_flags & SCX_DEQ_SLEEP))
-		return;
-
 	/* The burst ends here, so it can be folded in as a whole. */
-	t->avg_runtime_ns = flow_calc_avg(t->avg_runtime_ns, t->acc_runtime_ns);
+	if (deq_flags & SCX_DEQ_SLEEP)
+		flow_end_burst(t, flow_now());
+}
 
-	now = scx_bpf_now();
-	if (t->last_quiescent_clk && time_after(now, t->last_quiescent_clk))
-		t->wait_freq = flow_calc_avg_freq(t->wait_freq, now - t->last_quiescent_clk);
-	t->last_quiescent_clk = now;
+/*
+ * A pinned task that moves to another scheduling class while it is queued
+ * never runs here again, so it stops counting as waiting for its CPU.
+ * ops.quiescent() already does this, but --helicoprion leaves it out. What
+ * the task learned about its partner no longer holds once it runs in
+ * another class either. A hand-off it was part of is over, too, and
+ * so is the run in which it woke up others, or the task would come back
+ * as the one that gave way or as a waker.
+ */
+void BPF_STRUCT_OPS(flow_disable, struct task_struct *p)
+{
+	struct flow_task_ctx *t = flow_task_ctx(p);
+
+	if (!t)
+		return;
+	flow_clear_pinned(t);
+	flow_forget_partner(t);
+	flow_clear_flag(t, FLOW_FLAG_WOKE | FLOW_FLAG_YIELDED);
+}
+
+/*
+ * A realtime or deadline task took @cpu. The tasks waiting in its local
+ * DSQ would wait behind it, so they are queued again, and the CPU no
+ * longer counts as running a task of the scheduler, so it is not picked as
+ * a victim or a hog.
+ */
+void BPF_STRUCT_OPS(flow_cpu_release, s32 cpu, struct scx_cpu_release_args *args)
+{
+	if (flow_cpu_valid(cpu)) {
+		struct flow_cpu_state *cs = flow_cpu_state(cpu);
+
+		flow_cs_clear_victim(cs);
+		flow_cs_set_burst_start(cs, flow_now());
+	}
+	scx_bpf_reenqueue_local();
 }
 
 #endif /* __FLOW_ENQUEUE_BPF_H */
