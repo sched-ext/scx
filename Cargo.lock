@@ -5646,13 +5646,12 @@ dependencies = [
 
 [[package]]
 name = "scx_flow"
-version = "5.2.29"
+version = "5.3.16"
 dependencies = [
  "anyhow",
  "clap",
  "clap_complete",
  "crossbeam",
- "ctrlc",
  "libbpf-rs 0.27.2",
  "log",
  "scx_cargo",
@@ -5660,6 +5659,7 @@ dependencies = [
  "scx_stats_derive",
  "scx_utils",
  "serde",
+ "signal-hook 0.3.18",
  "simplelog",
 ]
 

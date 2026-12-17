@@ -27,7 +27,7 @@ pub struct Metrics {
     pub dispatched: u64,
     #[stat(desc = "Wakeups sent straight to an idle CPU")]
     pub direct: u64,
-    #[stat(desc = "Tasks pulled from the queue of another LLC")]
+    #[stat(desc = "Tasks pulled from the queues of another LLC")]
     pub steal: u64,
     #[stat(desc = "Tasks queued on the fallback queue")]
     pub fallback: u64,
@@ -39,13 +39,19 @@ pub struct Metrics {
     pub keep: u64,
     #[stat(desc = "Tasks stopped while still runnable")]
     pub preempted: u64,
+    #[stat(desc = "Calls to sched_yield() that gave the CPU to a waiting task")]
+    pub gave_way: u64,
+    #[stat(desc = "Latency critical tasks that ran after their due time")]
+    pub missed_crit: u64,
+    #[stat(desc = "Other tasks that ran after their due time")]
+    pub missed_other: u64,
 }
 
 impl Metrics {
     fn format<W: Write>(&self, w: &mut W) -> Result<()> {
         writeln!(
             w,
-            "queued={} dispatched={} direct={} steal={} fallback={} kick_idle={} kick_preempt={} keep={} preempted={}",
+            "queued={} dispatched={} direct={} steal={} fallback={} kick_idle={} kick_preempt={} keep={} preempted={} gave_way={} missed_crit={} missed_other={}",
             self.queued,
             self.dispatched,
             self.direct,
@@ -55,6 +61,9 @@ impl Metrics {
             self.kick_preempt,
             self.keep,
             self.preempted,
+            self.gave_way,
+            self.missed_crit,
+            self.missed_other,
         )?;
         Ok(())
     }
@@ -71,7 +80,7 @@ impl Metrics {
         self.format(w)
     }
 
-    /// Wrapping add, so that totals stay valid once a counter wraps.
+    /// Wrapping add, so that totals remain valid once a counter wraps.
     pub fn add(&mut self, rhs: &Self) {
         self.queued = self.queued.wrapping_add(rhs.queued);
         self.dispatched = self.dispatched.wrapping_add(rhs.dispatched);
@@ -82,6 +91,41 @@ impl Metrics {
         self.kick_preempt = self.kick_preempt.wrapping_add(rhs.kick_preempt);
         self.keep = self.keep.wrapping_add(rhs.keep);
         self.preempted = self.preempted.wrapping_add(rhs.preempted);
+        self.gave_way = self.gave_way.wrapping_add(rhs.gave_way);
+        self.missed_crit = self.missed_crit.wrapping_add(rhs.missed_crit);
+        self.missed_other = self.missed_other.wrapping_add(rhs.missed_other);
+    }
+
+    /// Print the statistics of a running scheduler every @intv.
+    pub fn monitor(intv: Duration, shutdown: Arc<AtomicBool>) -> Result<()> {
+        scx_utils::monitor_stats::<Self>(
+            &[],
+            intv,
+            || shutdown.load(Ordering::Relaxed),
+            |metrics| metrics.format_total(&mut std::io::stdout()),
+        )
+    }
+
+    /// What the statistics server offers: the events since the last read of
+    /// each client.
+    pub fn server_data() -> StatsServerData<(), Self> {
+        let open: Box<dyn StatsOpener<(), Self>> = Box::new(move |(req_ch, res_ch)| {
+            req_ch.send(())?;
+            let mut prev: Self = res_ch.recv()?;
+
+            let read: Box<dyn StatsReader<(), Self>> = Box::new(move |_args, (req_ch, res_ch)| {
+                req_ch.send(())?;
+                let cur: Self = res_ch.recv()?;
+                let delta = cur.delta(&prev);
+                prev = cur;
+                delta.to_json()
+            });
+            Ok(read)
+        });
+
+        StatsServerData::new()
+            .add_meta(Self::meta())
+            .add_ops("top", StatsOps { open, close: None })
     }
 
     /// Events since @rhs was taken. The queue length is a gauge and is
@@ -97,38 +141,11 @@ impl Metrics {
             kick_preempt: self.kick_preempt.wrapping_sub(rhs.kick_preempt),
             keep: self.keep.wrapping_sub(rhs.keep),
             preempted: self.preempted.wrapping_sub(rhs.preempted),
+            gave_way: self.gave_way.wrapping_sub(rhs.gave_way),
+            missed_crit: self.missed_crit.wrapping_sub(rhs.missed_crit),
+            missed_other: self.missed_other.wrapping_sub(rhs.missed_other),
         }
     }
-}
-
-/// Print the statistics of a running scheduler every @intv.
-pub fn monitor(intv: Duration, shutdown: Arc<AtomicBool>) -> Result<()> {
-    scx_utils::monitor_stats::<Metrics>(
-        &[],
-        intv,
-        || shutdown.load(Ordering::Relaxed),
-        |metrics| metrics.format_total(&mut std::io::stdout()),
-    )
-}
-
-pub fn server_data() -> StatsServerData<(), Metrics> {
-    let open: Box<dyn StatsOpener<(), Metrics>> = Box::new(move |(req_ch, res_ch)| {
-        req_ch.send(())?;
-        let mut prev: Metrics = res_ch.recv()?;
-
-        let read: Box<dyn StatsReader<(), Metrics>> = Box::new(move |_args, (req_ch, res_ch)| {
-            req_ch.send(())?;
-            let cur: Metrics = res_ch.recv()?;
-            let delta = cur.delta(&prev);
-            prev = cur;
-            delta.to_json()
-        });
-        Ok(read)
-    });
-
-    StatsServerData::new()
-        .add_meta(Metrics::meta())
-        .add_ops("top", StatsOps { open, close: None })
 }
 
 #[cfg(test)]
@@ -167,11 +184,17 @@ mod tests {
             kick_preempt: 7,
             keep: 8,
             preempted: 9,
+            gave_way: 10,
+            missed_crit: 11,
+            missed_other: 12,
         };
         let mut sum = one.clone();
         sum.add(&one);
         assert_eq!(sum.delta(&one).dispatched, one.dispatched);
         assert_eq!(sum.queued, 2);
         assert_eq!(sum.preempted, 18);
+        assert_eq!(sum.gave_way, 20);
+        assert_eq!(sum.missed_crit, 22);
+        assert_eq!(sum.missed_other, 24);
     }
 }
