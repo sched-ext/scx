@@ -2,6 +2,7 @@
 name = "scx_rlocal"
 version = "1.1.5"
 edition = "2024"
+rust-version = "1.91"
 license = "GPL-2.0-only"
 description = "A per-CPU queue sched_ext scheduler written in Rust BPF on scx_rustsched"
 publish = false

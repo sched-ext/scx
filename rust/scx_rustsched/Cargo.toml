@@ -2,6 +2,7 @@
 name = "scx_rustsched"
 version = "1.1.4"
 edition = "2024"
+rust-version = "1.91"
 description = "The sched_ext runtime for Rust BPF schedulers: arena, task slots, queues, idle CIDs, struct_ops"
 license = "GPL-2.0-only"
 authors = ["Andrea Righi <arighi@nvidia.com>"]
