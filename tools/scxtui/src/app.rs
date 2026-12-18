@@ -218,6 +218,7 @@ impl App {
                 primed = true;
                 self.refresh();
                 self.sync_selection_to_running();
+                self.open_first_view();
                 self.start_watching();
                 last_refresh = Instant::now();
                 continue;
@@ -467,6 +468,16 @@ scxtop, or your distro's scx tools package)",
             }
             KeyCode::Char('R') => self.reload_logs(),
             _ => {}
+        }
+    }
+
+    /// With `default` as the only profile, the profiles view offers
+    /// nothing to pick, so the full list is the one shown first.
+    fn open_first_view(&mut self) {
+        if let [only] = self.profiles()
+            && only.id == DEFAULT_ID
+        {
+            self.open_all();
         }
     }
 
@@ -790,7 +801,6 @@ mod tests {
             tier: crate::model::Tier::Stable,
             category: None,
             description: String::new(),
-            updated: None,
         }
     }
 
@@ -1180,6 +1190,21 @@ mod tests {
         assert!(app.args.is_none());
     }
 
+    /// The shipped catalog offers `default` alone, so scxtui opens on
+    /// the full list; a catalog with more profiles opens on them.
+    #[test]
+    fn the_full_list_opens_first_when_default_is_the_only_profile() {
+        let Harness {
+            mut app, listing, ..
+        } = app();
+        app.open_first_view();
+        assert_eq!(app.view, View::Profiles);
+        listing.borrow_mut().profiles.truncate(1);
+        app.refresh();
+        app.open_first_view();
+        assert_eq!(app.view, View::All);
+    }
+
     #[test]
     fn closing_the_logs_goes_back_to_the_list_they_were_opened_from() {
         let Harness { mut app, .. } = app();
@@ -1361,7 +1386,6 @@ mod tests {
                 tier,
                 category: None,
                 description: String::new(),
-                updated: None,
             };
             l.all = vec![
                 installed("scx_cosmos"),

@@ -13,8 +13,7 @@ says what each one is for and leaves the choice to the user. The hidden
 ones are kept out of every list because they do not start without a
 configuration of their own or are test tools. Everything else that is
 installed is in the full list, the ones the catalog does not name as
-unknown, and scxtui shows the day each scheduler's source code last
-changed.
+unknown.
 
 This file is the contract between the catalog file, the `scx_catalog`
 library that owns it, the `scxcli` tool that every client drives, and the
@@ -38,6 +37,11 @@ and no D-Bus. The configuration is the unit's `EnvironmentFile`
   replaces the whole catalog and does not pick up upstream changes to the
   entries it does not mention; `catalog show --shipped` prints the
   shipped one for a client to compare or start a fresh copy from.
+  The schedulers' descriptions are the exception: a listing takes each
+  from the shipped catalog where it has one, and from the override only
+  for a scheduler the shipped catalog does not describe, so that an
+  override saved from `catalog show` does not keep the descriptions of
+  the day it was saved.
   Clients write the override only through `scxcli catalog save` and
   remove it with `scxcli catalog reset`; an administrator may also edit
   it by hand as root. A file that exists but cannot be used
@@ -69,8 +73,7 @@ and no D-Bus. The configuration is the unit's `EnvironmentFile`
   "hidden": ["scx_layered"],
   "descriptions": {
     "scx_cosmos": "A lightweight scheduler optimized for preserving task-to-CPU locality."
-  },
-  "updated": { "scx_chaos": "2026-10-21", "scx_cosmos": "2026-12-11" }
+  }
 }
 ```
 
@@ -87,8 +90,6 @@ The keys, and what each holds:
 - `hidden` holds scheduler names: left out of every list.
 - `descriptions` holds one line on each scheduler, by name, for the
   lists.
-- `updated` holds the day each scheduler's source code last changed, by
-  name, `YYYY-MM-DD`.
 
 Nothing in the file ranks one scheduler above another. A category says
 what its schedulers are for, and the lists show the schedulers in each
@@ -105,10 +106,10 @@ Rules, checked by `scx_catalog::Catalog::validate` and so by every load:
   newer file reports an unsupported version rather than an unknown key.
   Version 3 is the form described here; how a version 1 or 2 file reads
   in it is below.
-- `profiles` is a non-empty list. `stable`, `experimental`, `hidden`,
-  `descriptions` and `updated` may be absent, and the lists and maps
-  empty. Unknown keys are an error, and so is a key given
-  twice, in a map as anywhere else.
+- `profiles` is a non-empty list. `stable`, `experimental`, `hidden` and
+  `descriptions` may be absent, and the lists and maps empty. Unknown
+  keys are an error, and so is a key given twice, in a map as anywhere
+  else.
 - A profile is plain when it has no `sched`. Its `id` is `default` or a
   scheduler name: a bare `scx_*` name of ASCII letters, digits, `_` and
   `-`, at most 64 characters. Never a path: the executable is found in
@@ -165,8 +166,6 @@ Rules, checked by `scx_catalog::Catalog::validate` and so by every load:
 - A `descriptions` entry is keyed by a scheduler the catalog names, in a
   category, in `experimental` or in `hidden`, and is one line of 1 to 256
   characters, UTF-8 with no control characters.
-- An `updated` entry is keyed by a scheduler the catalog names in the
-  same way, and its day is a real calendar day, written `YYYY-MM-DD`.
 - Profiles start with no options, except custom profiles in the
   administrator's catalog. Any other options are the administrator's,
   through `run`.
@@ -177,16 +176,6 @@ from the lists, never forbidden: `run` starts a hidden scheduler with the
 configuration it needs, and `get` reports it like any other while it
 runs.
 
-The shipped catalog's days are written when a release is cut, by
-`cargo xtask catalog-dates`. It gives each scheduler in the tree the day
-of the newest commit that changes it on its own. Such a commit is not a merge, changes a file in
-the scheduler's directory other than its `Cargo.toml`, and touches no
-more than two schedulers' directories; its day is the committer date in
-UTC. A sweep across the tree (a version bump, a dependency update, a
-reformat) is not a change to any one scheduler. A scheduler that never
-changed on its own has the day it arrived, and one in the tree that the
-catalog does not name stops the step.
-
 Versions 1 and 2 still load, each checked by the rules of its version,
 so that a file that loaded before loads now and one that did not still
 does not. Such a file is read into version 3. Its `recommended` entries
@@ -196,7 +185,7 @@ category, `stable`, labelled `Stable`, by name; a file without a
 before. Its `hidden` schedulers stay hidden, and since hidden is a
 place of its own now, they leave the stable and experimental lists that
 also named them. Its `experimental` list is kept otherwise. What such a
-file cannot say (categories, descriptions, days) is absent, and `catalog
+file cannot say (categories and descriptions) is absent, and `catalog
 show` and `catalog save` write it as version 3.
 
 ## Selected state
@@ -560,13 +549,11 @@ print the same object), here with an administrator's catalog:
   ],
   "all": [
     { "name": "scx_bpfland", "path": "/usr/bin/scx_bpfland",
-      "tier": "stable", "category": "general",
-      "description": "...", "updated": "2026-12-17" },
+      "tier": "stable", "category": "general", "description": "..." },
     { "name": "scx_cosmos", "path": "/usr/bin/scx_cosmos",
-      "tier": "stable", "category": "general",
-      "description": "...", "updated": "2026-12-11" },
+      "tier": "stable", "category": "general", "description": "..." },
     { "name": "scx_flow", "path": "/usr/bin/scx_flow",
-      "tier": "experimental", "description": "...", "updated": "2026-12-17" },
+      "tier": "experimental", "description": "..." },
     { "name": "scx_rake", "path": "/usr/local/bin/scx_rake",
       "tier": "unknown", "description": "" }
   ],
@@ -596,12 +583,12 @@ print the same object), here with an administrator's catalog:
   hidden ones. `tier` is `stable`, `experimental`, or `unknown` when the
   catalog names the scheduler nowhere. `category` is the id of its
   stable category, absent unless it is stable. `description` is the
-  catalog's line on it, empty when it has none. `updated` is the day its
-  source code last changed, absent when the catalog has none. The stable
-  ones come first, by category in the catalog's order, then the
-  experimental ones, then the unknown ones, each group by name. Clients
-  show the list in this order, under the categories' labels, and show a
-  scheduler's description and day with it.
+  catalog's line on it, empty when it has none; with an override in
+  use, the shipped catalog's line where it has one. The stable ones come
+  first, by category in the catalog's order, then the experimental ones,
+  then the unknown ones, each group by name. Clients show the list in
+  this order, under the categories' labels, and show a scheduler's
+  description with it.
 - `config` is the unit's environment file, the one starting writes and
   the one clients watch; absent when the unit declares none.
 

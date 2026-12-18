@@ -91,9 +91,6 @@ pub struct Installed {
     pub category: Option<String>,
     #[serde(default)]
     pub description: String,
-    /// The day its source code last changed, by the catalog.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub updated: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]

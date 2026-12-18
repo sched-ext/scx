@@ -24,8 +24,9 @@ configuration. There is no daemon and no D-Bus; the backend is
 - **Profiles view (default):** the catalog's profiles with a line
   on each: a scheduler with its own defaults, or, in an administrator's
   catalog, a scheduler with options under a name of its own, shown
-  with its command. The shipped catalog's one profile is `default`, and
-  the schedulers are in the full list. The profile whose command runs
+  with its command. The shipped catalog's one profile is `default`, so
+  with it scxtui opens on the full list instead, where the schedulers
+  are. The profile whose command runs
   is marked (of two profiles on one scheduler, the one with the running
   options), a stopped or failed selection marked differently, entries
   whose scheduler is not installed shown disabled. Enter starts the
@@ -41,8 +42,7 @@ configuration. There is no daemon and no D-Bus; the backend is
   defaults, without a password; `a` asks for its command-line arguments
   first and goes through `scxcli run`, which asks for an
   administrator's. The status panel gives the selected scheduler's
-  description, its category's and the day its source code last
-  changed. The view opens with a warning that a scheduler unsuited to
+  description and its category's. The view opens with a warning that a scheduler unsuited to
   the workload can perform worse than the kernel's default.
 - **Status panel:** the state (the kernel's scheduler, or which one
   runs), what runs now (the unit's process), what is configured,

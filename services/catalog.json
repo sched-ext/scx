@@ -68,27 +68,5 @@
     "scx_rlocal": "A per-CPU queue scheduler written in Rust BPF on scx_rustsched.",
     "scx_rusty": "A multi-domain, BPF / user space hybrid scheduler.",
     "scx_rvtime": "A weighted vtime scheduler written in Rust BPF on scx_rustsched."
-  },
-  "updated": {
-    "scx_bpfland": "2026-12-17",
-    "scx_cake": "2026-11-20",
-    "scx_chaos": "2026-10-21",
-    "scx_cosmos": "2026-12-11",
-    "scx_eevdf": "2026-12-14",
-    "scx_flow": "2026-12-17",
-    "scx_lavd": "2026-12-15",
-    "scx_layered": "2026-12-06",
-    "scx_mavd": "2026-12-14",
-    "scx_mitosis": "2026-11-25",
-    "scx_mlfq": "2026-11-18",
-    "scx_nitosis": "2026-10-30",
-    "scx_p2dq": "2026-11-30",
-    "scx_panda": "2026-12-17",
-    "scx_pandemonium": "2026-11-18",
-    "scx_rburst": "2026-10-26",
-    "scx_reevdf": "2026-12-04",
-    "scx_rlocal": "2026-10-18",
-    "scx_rusty": "2026-12-03",
-    "scx_rvtime": "2026-10-18"
   }
 }

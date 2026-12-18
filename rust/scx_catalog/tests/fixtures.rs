@@ -81,9 +81,9 @@ fn the_shipped_catalog_is_the_valid_fixture() {
     );
 }
 
-/// The shipped file is written in the crate's own layout, so that the
-/// release step that rewrites its days (`cargo xtask catalog-dates`)
-/// changes the days and nothing else.
+/// The shipped file is written in the crate's own layout, the one
+/// `catalog save` writes, so that an override saved from it differs
+/// from it only where the administrator changed something.
 #[test]
 fn the_shipped_catalog_is_written_as_the_crate_renders_it() {
     let shipped = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../services/catalog.json");
@@ -180,10 +180,9 @@ fn the_shipped_tiers_follow_the_tree() {
 /// what each scheduler is for and leaves the choice to the user and the
 /// administrator. Its categories and lists are kept sorted, so that no
 /// order in the file reads as a ranking. Every scheduler in the tree
-/// has a line of its own and the day its source code last changed, and
-/// every hidden one is in the tree.
+/// has a line of its own, and every hidden one is in the tree.
 #[test]
-fn the_shipped_catalog_ranks_nothing_and_dates_every_scheduler() {
+fn the_shipped_catalog_ranks_nothing_and_describes_every_scheduler() {
     let shipped = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../services/catalog.json");
     let catalog = Catalog::parse(&fs::read_to_string(shipped).unwrap()).unwrap();
     let rust = schedulers_under("rust");
@@ -215,10 +214,6 @@ fn the_shipped_catalog_ranks_nothing_and_dates_every_scheduler() {
         assert!(
             catalog.description(sched).is_some(),
             "{sched} has no description in the catalog"
-        );
-        assert!(
-            catalog.updated.contains_key(sched),
-            "{sched} has no updated day in the catalog"
         );
     }
 }

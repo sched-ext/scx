@@ -39,9 +39,5 @@
   "descriptions": {
     "scx_bpfland": "Prioritizes interactive tasks.",
     "scx_flow": "Planista z kolejką na każdą pamięć podręczną."
-  },
-  "updated": {
-    "scx_bpfland": "2026-11-30",
-    "scx_flow": "2024-02-29"
   }
 }

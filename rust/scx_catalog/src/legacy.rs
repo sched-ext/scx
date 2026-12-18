@@ -231,7 +231,6 @@ counts as stable"
             experimental,
             hidden: self.hidden,
             descriptions: BTreeMap::new(),
-            updated: BTreeMap::new(),
         }
     }
 }

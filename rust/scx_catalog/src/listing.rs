@@ -3,12 +3,12 @@
 //! `scxcli list --json`: the profiles and the installed schedulers,
 //! resolved against the live system, with the current state.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
 
-use crate::catalog::{Catalog, Loaded, Tier};
+use crate::catalog::{ADMIN_PATH, Catalog, Loaded, Tier};
 use crate::state::{Current, OUTPUT_VERSION};
 use crate::systemd;
 
@@ -63,9 +63,6 @@ pub struct Installed {
     /// The catalog's line on it; empty when it has none.
     #[serde(default)]
     pub description: String,
-    /// The day its source code last changed, by the catalog.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub updated: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -143,7 +140,6 @@ pub fn shown(catalog: &Catalog, installed: &[(String, PathBuf)]) -> Vec<Installe
             tier: catalog.tier(name),
             category: catalog.category(name).map(|c| c.id.clone()),
             description: catalog.description(name).unwrap_or_default().to_owned(),
-            updated: catalog.updated.get(name).cloned(),
         })
         .collect();
     // By tier, category and then name: the scan happens to come sorted,
@@ -168,16 +164,31 @@ pub fn list() -> Result<Listing> {
 /// the installed one: the same scan and the same state, classified by
 /// that file. `customized` is then false, since the administrator's
 /// override is not what is in use, and `source` names the file.
-pub fn list_with(catalog: Option<&std::path::Path>) -> Result<Listing> {
-    let loaded = match catalog {
+pub fn list_with(catalog: Option<&Path>) -> Result<Listing> {
+    let mut loaded = match catalog {
         Some(path) => crate::catalog::load_file(path)?,
         None => crate::catalog::load()?,
     };
+    if catalog.is_none()
+        && loaded.source.as_path() == Path::new(ADMIN_PATH)
+        && let Ok(shipped) = crate::catalog::load_shipped()
+    {
+        prefer_shipped_descriptions(&mut loaded.catalog, &shipped.catalog);
+    }
     let mut listing = list_from(&loaded)?;
     if catalog.is_some() {
         listing.customized = false;
     }
     Ok(listing)
+}
+
+/// Each scheduler's description from the shipped catalog where it has
+/// one, and from `catalog`, the administrator's override, only for a
+/// scheduler the shipped catalog does not describe: an override saved
+/// from `catalog show` keeps the descriptions of the day it was saved,
+/// and a package update keeps only the shipped catalog's current.
+fn prefer_shipped_descriptions(catalog: &mut Catalog, shipped: &Catalog) {
+    catalog.descriptions.extend(shipped.descriptions.clone());
 }
 
 pub fn list_from(loaded: &Loaded) -> Result<Listing> {
@@ -366,8 +377,7 @@ mod tests {
             ],
             "experimental":["scx_flow","scx_mlfq"],
             "hidden":["scx_layered","scx_nitosis"],
-            "descriptions":{"scx_bpfland":"Prioritizes interactive tasks."},
-            "updated":{"scx_bpfland":"2026-11-30","scx_flow":"2024-02-29"}}"#,
+            "descriptions":{"scx_bpfland":"Prioritizes interactive tasks."}}"#,
         )
         .unwrap();
         let installed: Vec<(String, PathBuf)> = [
@@ -418,13 +428,41 @@ mod tests {
             ]
         );
         assert_eq!(all[1].description, "Prioritizes interactive tasks.");
-        assert_eq!(all[1].updated.as_deref(), Some("2026-11-30"));
-        assert_eq!(all[4].updated.as_deref(), Some("2024-02-29"));
         assert_eq!(all[3].description, "");
         let json = serde_json::to_value(&all).unwrap();
         assert!(json[4].get("category").is_none());
-        assert!(json[3].get("updated").is_none());
         let reversed: Vec<(String, PathBuf)> = installed.iter().rev().cloned().collect();
         assert_eq!(shown(&catalog, &reversed), all);
+    }
+
+    /// An override saved from `catalog show` keeps the descriptions of
+    /// the day it was saved: the shipped catalog's replace them, and the
+    /// override's own stay only for a scheduler the shipped catalog does
+    /// not describe.
+    #[test]
+    fn an_override_takes_its_descriptions_from_the_shipped_catalog() {
+        let shipped = Catalog::parse(
+            r#"{"version":3,"profiles":[{"id":"default","label":"Default"}],
+            "experimental":["scx_bpfland","scx_flow"],
+            "descriptions":{"scx_bpfland":"Prioritizes interactive tasks.",
+                            "scx_flow":"Orders tasks by budget."}}"#,
+        )
+        .unwrap();
+        let mut over = Catalog::parse(
+            r#"{"version":3,"profiles":[{"id":"default","label":"Default"}],
+            "experimental":["scx_bpfland","scx_mine"],
+            "descriptions":{"scx_bpfland":"Its line when the override was saved.",
+                            "scx_mine":"The administrator's own."}}"#,
+        )
+        .unwrap();
+        prefer_shipped_descriptions(&mut over, &shipped);
+        assert_eq!(
+            over.description("scx_bpfland"),
+            Some("Prioritizes interactive tasks.")
+        );
+        assert_eq!(
+            over.description("scx_mine"),
+            Some("The administrator's own.")
+        );
     }
 }

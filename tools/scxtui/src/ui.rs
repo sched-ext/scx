@@ -523,12 +523,6 @@ that is all that is known",
                         Style::default().fg(Color::DarkGray),
                     ))),
                 }
-                if let Some(day) = &sched.updated {
-                    lines.push(Line::from(Span::styled(
-                        format!("  Source code last modified: {day}"),
-                        Style::default().fg(Color::Gray),
-                    )));
-                }
                 lines.push(Line::from(Span::styled(
                     format!("  {}", sched.path),
                     Style::default().fg(Color::DarkGray),
@@ -744,7 +738,6 @@ mod tests {
             tier,
             category: None,
             description: String::new(),
-            updated: None,
         }
     }
 

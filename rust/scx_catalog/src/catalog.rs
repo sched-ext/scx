@@ -114,9 +114,6 @@ pub struct Catalog {
     /// One line on each scheduler, by name, for the lists.
     #[serde(default, deserialize_with = "unique_keys")]
     pub descriptions: BTreeMap<String, String>,
-    /// The day each scheduler last changed, by name, `YYYY-MM-DD`.
-    #[serde(default, deserialize_with = "unique_keys")]
-    pub updated: BTreeMap<String, String>,
 }
 
 /// What the catalog says about an installed scheduler, for the full
@@ -145,9 +142,9 @@ impl Catalog {
     /// checked by the rules of its version and read into this one's
     /// form: its `recommended` entries are the profiles, its featured
     /// and stable schedulers one category, `stable`, and its hidden
-    /// ones `hidden`. What such a file could not say (categories,
-    /// descriptions, days) is absent, and the catalog is written back
-    /// as this version.
+    /// ones `hidden`. What such a file could not say (categories and
+    /// descriptions) is absent, and the catalog is written back as this
+    /// version.
     pub fn parse(text: &str) -> Result<Self> {
         // The version alone first, since it decides which form the rest
         // is read in. A key repeated here is refused like anywhere else.
@@ -305,10 +302,6 @@ impl Catalog {
             self.check_listed("descriptions", name)?;
             validate_text(&format!("the description of {name}"), text, 1, 256)?;
         }
-        for (name, day) in &self.updated {
-            self.check_listed("updated", name)?;
-            parse_day(day).with_context(|| format!("the updated day of {name}"))?;
-        }
         Ok(())
     }
 
@@ -319,39 +312,6 @@ impl Catalog {
         }
         Ok(())
     }
-}
-
-/// A calendar day as `(year, month, day)`, which orders as the
-/// calendar does.
-type Day = (u32, u32, u32);
-
-/// A day as the file writes it: `YYYY-MM-DD`, one that exists.
-fn parse_day(text: &str) -> Result<Day> {
-    let digits = |field: &str, len: usize| {
-        (field.len() == len && field.bytes().all(|b| b.is_ascii_digit()))
-            .then(|| field.parse::<u32>().ok())
-            .flatten()
-    };
-    let fields: Vec<&str> = text.split('-').collect();
-    let day = match fields.as_slice() {
-        [year, month, day] => digits(year, 4).zip(digits(month, 2)).zip(digits(day, 2)),
-        _ => None,
-    };
-    let Some(((year, month), day)) = day else {
-        bail!("invalid day {text:?}: YYYY-MM-DD");
-    };
-    let leap = year % 4 == 0 && (year % 100 != 0 || year % 400 == 0);
-    let days = match month {
-        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
-        4 | 6 | 9 | 11 => 30,
-        2 if leap => 29,
-        2 => 28,
-        _ => 0,
-    };
-    if day == 0 || day > days {
-        bail!("invalid day {text:?}: no such date");
-    }
-    Ok((year, month, day))
 }
 
 /// A map of names whose keys are unique: a key given twice is an
@@ -706,7 +666,6 @@ mod tests {
             experimental: Vec::new(),
             hidden: hidden.iter().map(|s| (*s).to_owned()).collect(),
             descriptions: BTreeMap::new(),
-            updated: BTreeMap::new(),
         }
     }
 
@@ -996,7 +955,7 @@ mod tests {
             ["scx_layered", "scx_mitosis", "scx_nitosis"]
         );
         assert_eq!(catalog.tier("scx_nitosis"), Tier::Unknown);
-        assert!(catalog.descriptions.is_empty() && catalog.updated.is_empty());
+        assert!(catalog.descriptions.is_empty());
         let text = catalog.render().unwrap();
         assert!(text.contains("\"version\": 3"), "{text}");
         assert_eq!(Catalog::parse(&text).unwrap(), catalog);
@@ -1182,36 +1141,6 @@ mod tests {
         with(&"ż".repeat(256)).unwrap();
         for bad in ["", &"x".repeat(257), "two\nlines"] {
             assert!(with(bad).is_err(), "{bad:?}");
-        }
-    }
-
-    #[test]
-    fn days_are_calendar_dates_written_one_way() {
-        let dated = |day: &str| {
-            Catalog::parse(&format!(
-                r#"{{"version":3,"profiles":[{{"id":"default","label":"D"}}],
-                    "experimental":["scx_flow"],"updated":{{"scx_flow":"{day}"}}}}"#
-            ))
-        };
-        for ok in ["2024-02-29", "2000-02-29", "2026-01-31", "2026-04-30"] {
-            dated(ok).unwrap();
-        }
-        for bad in [
-            "2025-02-29",
-            "2100-02-29",
-            "2026-04-31",
-            "2026-13-01",
-            "2026-00-10",
-            "2026-01-00",
-            "26-01-01",
-            "2026-1-01",
-            "2026/01/01",
-            "2026-01-01T00:00",
-            "\u{ff12}026-01-01",
-            "",
-        ] {
-            let err = dated(bad).unwrap_err();
-            assert!(format!("{err:#}").contains("day"), "{bad:?}: {err:#}");
         }
     }
 
