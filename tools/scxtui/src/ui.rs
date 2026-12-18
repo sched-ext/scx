@@ -4,7 +4,7 @@
 //! exception is the log view writing its viewport height and clamped
 //! scroll offset back into the app.
 
-use crate::model::{Current, DEFAULT_ID, Listing, Pick, Tier};
+use crate::model::{Current, DEFAULT_ID, Heading, Listing, Pick, Tier};
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
@@ -30,14 +30,14 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
     draw_header(frame, app, header);
 
     match app.view {
-        View::Recommended | View::All => {
+        View::Profiles | View::All => {
             let [left, right] = Layout::new(
                 Direction::Horizontal,
                 [Constraint::Percentage(45), Constraint::Percentage(55)],
             )
             .areas(body);
-            if app.view == View::Recommended {
-                draw_recommended_list(frame, app, left);
+            if app.view == View::Profiles {
+                draw_profiles_list(frame, app, left);
             } else {
                 draw_all_list(frame, app, left);
             }
@@ -103,9 +103,9 @@ fn sched_marker(listing: Option<&Listing>, name: &str) -> (&'static str, Style) 
     }
 }
 
-fn draw_recommended_list(frame: &mut Frame, app: &App, area: Rect) {
+fn draw_profiles_list(frame: &mut Frame, app: &App, area: Rect) {
     let items: Vec<ListItem> = app
-        .recommended()
+        .profiles()
         .iter()
         .map(|pick| {
             let (mark, style) = pick_marker(app.listing.as_ref(), pick);
@@ -148,8 +148,8 @@ fn draw_recommended_list(frame: &mut Frame, app: &App, area: Rect) {
         .collect();
 
     let title = match &app.listing {
-        Some(l) if l.customized => " Recommended (administrator's catalog) ",
-        _ => " Recommended ",
+        Some(l) if l.customized => " Profiles (administrator's catalog) ",
+        _ => " Profiles ",
     };
     let list = List::new(items)
         .block(Block::default().borders(Borders::ALL).title(title))
@@ -164,36 +164,38 @@ fn draw_recommended_list(frame: &mut Frame, app: &App, area: Rect) {
     frame.render_stateful_widget(list, area, &mut state);
 }
 
-/// The groups of the full list, in its order: the featured schedulers
-/// (the maintainers' picks, stable by definition), the other stable
-/// ones, the experimental ones, and what the catalog does not name.
+/// The groups of the full list, in its order: the stable categories in
+/// the catalog's order, the experimental schedulers, and what the
+/// catalog does not name.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Group {
-    Featured,
-    Stable,
+enum Group<'a> {
+    /// A stable category, by its id; `None` only from output that puts
+    /// a stable scheduler in none.
+    Stable(Option<&'a str>),
     Experimental,
     Unknown,
 }
 
-impl Group {
-    fn of(sched: &crate::model::Installed) -> Self {
-        if sched.featured {
-            Group::Featured
-        } else {
-            match sched.tier {
-                Tier::Stable => Group::Stable,
-                Tier::Experimental => Group::Experimental,
-                Tier::Unknown => Group::Unknown,
-            }
+impl<'a> Group<'a> {
+    fn of(sched: &'a crate::model::Installed) -> Self {
+        match sched.tier {
+            Tier::Stable => Group::Stable(sched.category.as_deref()),
+            Tier::Experimental => Group::Experimental,
+            Tier::Unknown => Group::Unknown,
         }
     }
+}
+
+/// A stable category's heading in the listing, by its id.
+fn heading<'a>(listing: Option<&'a Listing>, id: &str) -> Option<&'a Heading> {
+    listing.and_then(|l| l.categories.iter().find(|c| c.id == id))
 }
 
 /// One item of the full list: a group header, or the scheduler at
 /// that index of the listing's `all`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum AllRow {
-    Header { group: Group, first: bool },
+enum AllRow<'a> {
+    Header { group: Group<'a>, first: bool },
     Scheduler(usize),
 }
 
@@ -201,7 +203,7 @@ enum AllRow {
 /// of each group, then the schedulers. Pure, so the mapping between
 /// the cursor (a scheduler index) and the item list is tested on its
 /// own.
-fn all_list_rows(all: &[crate::model::Installed]) -> Vec<AllRow> {
+fn all_list_rows(all: &[crate::model::Installed]) -> Vec<AllRow<'_>> {
     let mut rows = Vec::with_capacity(all.len() + 4);
     let mut last: Option<Group> = None;
     for (idx, sched) in all.iter().enumerate() {
@@ -219,9 +221,9 @@ fn all_list_rows(all: &[crate::model::Installed]) -> Vec<AllRow> {
 }
 
 fn draw_all_list(frame: &mut Frame, app: &App, area: Rect) {
-    // Featured first, the other stable ones, experimental after, then
-    // what the catalog does not name, as the listing orders them. Each
-    // group is named once, by a
+    // The stable categories first, experimental after, then what the
+    // catalog does not name, as the listing orders them. Each group is
+    // named once, by a
     // header item of its own (a rule and the name, the rule left off
     // the first group, which starts at the frame). Headers are items
     // so that the list lays them out, but they are never the selected
@@ -234,12 +236,24 @@ fn draw_all_list(frame: &mut Frame, app: &App, area: Rect) {
         .map(|row| match row {
             AllRow::Header { group, first } => {
                 let (title, style) = match group {
-                    Group::Featured => ("  featured", Style::default().fg(Color::Cyan)),
-                    Group::Stable => ("  stable", Style::default().fg(Color::DarkGray)),
-                    Group::Experimental => ("  experimental", Style::default().fg(Color::Yellow)),
-                    Group::Unknown => {
-                        ("  not in the catalog", Style::default().fg(Color::DarkGray))
+                    Group::Stable(Some(id)) => (
+                        format!(
+                            "  stable: {}",
+                            heading(app.listing.as_ref(), id).map_or(*id, |h| h.label.as_str())
+                        ),
+                        Style::default().fg(Color::DarkGray),
+                    ),
+                    Group::Stable(None) => {
+                        ("  stable".to_owned(), Style::default().fg(Color::DarkGray))
                     }
+                    Group::Experimental => (
+                        "  experimental".to_owned(),
+                        Style::default().fg(Color::Yellow),
+                    ),
+                    Group::Unknown => (
+                        "  not in the catalog".to_owned(),
+                        Style::default().fg(Color::DarkGray),
+                    ),
                 };
                 let mut lines = Vec::new();
                 if !first {
@@ -419,7 +433,7 @@ fn draw_status_panel(frame: &mut Frame, app: &App, area: Rect) {
 
     lines.push(Line::default());
     match app.view {
-        View::Recommended => {
+        View::Profiles => {
             if let Some(pick) = app.selected_pick() {
                 lines.push(Line::from(vec![
                     Span::styled("Focused: ", Style::default().add_modifier(Modifier::BOLD)),
@@ -475,8 +489,30 @@ fn draw_status_panel(frame: &mut Frame, app: &App, area: Rect) {
                         "  (Enter starts it with its own defaults, a with arguments you type)",
                     ),
                 ]));
+                if !sched.description.is_empty() {
+                    lines.push(Line::from(Span::styled(
+                        format!("  {}", sched.description),
+                        Style::default().fg(Color::Gray),
+                    )));
+                }
                 match sched.tier {
-                    Tier::Stable => {}
+                    Tier::Stable => {
+                        let category = sched
+                            .category
+                            .as_deref()
+                            .and_then(|id| heading(app.listing.as_ref(), id));
+                        if let Some(h) = category {
+                            let about = if h.description.is_empty() {
+                                String::new()
+                            } else {
+                                format!(": {}", h.description)
+                            };
+                            lines.push(Line::from(Span::styled(
+                                format!("  stable · {}{about}", h.label),
+                                Style::default().fg(Color::White),
+                            )));
+                        }
+                    }
                     Tier::Experimental => lines.push(Line::from(Span::styled(
                         "  experimental: the catalog does not classify this scheduler as stable",
                         Style::default().fg(Color::Yellow),
@@ -486,6 +522,12 @@ fn draw_status_panel(frame: &mut Frame, app: &App, area: Rect) {
 that is all that is known",
                         Style::default().fg(Color::DarkGray),
                     ))),
+                }
+                if let Some(day) = &sched.updated {
+                    lines.push(Line::from(Span::styled(
+                        format!("  Source code last modified: {day}"),
+                        Style::default().fg(Color::Gray),
+                    )));
                 }
                 lines.push(Line::from(Span::styled(
                     format!("  {}", sched.path),
@@ -620,7 +662,7 @@ fn draw_footer(frame: &mut Frame, app: &App, area: Rect) {
 
     let key_help = match (app.view, &app.args) {
         (_, Some(_)) => " type scheduler arguments · Enter run with them · Esc cancel",
-        (View::Recommended, None) => {
+        (View::Profiles, None) => {
             " ↑/↓ select · Enter start · s stop · A all schedulers · l logs · t monitor · R refresh · q quit"
         }
         (View::All, None) => {
@@ -699,15 +741,16 @@ mod tests {
         Installed {
             name: name.into(),
             path: format!("/usr/bin/{name}"),
-            recommended: false,
-            featured: false,
             tier,
+            category: None,
+            description: String::new(),
+            updated: None,
         }
     }
 
-    fn featured(name: &str) -> Installed {
+    fn in_category(name: &str, category: &str) -> Installed {
         Installed {
-            featured: true,
+            category: Some(category.into()),
             ..installed(name, Tier::Stable)
         }
     }
@@ -718,9 +761,9 @@ mod tests {
     #[test]
     fn the_full_list_puts_one_header_before_each_group() {
         let all = [
-            featured("scx_cosmos"),
-            featured("scx_lavd"),
-            installed("scx_rusty", Tier::Stable),
+            in_category("scx_cosmos", "general"),
+            in_category("scx_lavd", "general"),
+            in_category("scx_rusty", "server"),
             installed("scx_flow", Tier::Experimental),
             installed("scx_rake", Tier::Unknown),
         ];
@@ -728,13 +771,13 @@ mod tests {
             all_list_rows(&all),
             vec![
                 AllRow::Header {
-                    group: Group::Featured,
+                    group: Group::Stable(Some("general")),
                     first: true
                 },
                 AllRow::Scheduler(0),
                 AllRow::Scheduler(1),
                 AllRow::Header {
-                    group: Group::Stable,
+                    group: Group::Stable(Some("server")),
                     first: false
                 },
                 AllRow::Scheduler(2),

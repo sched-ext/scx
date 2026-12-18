@@ -8040,6 +8040,7 @@ dependencies = [
  "log",
  "once_cell",
  "regex",
+ "scx_catalog",
  "serde",
  "serde_json",
  "simplelog",

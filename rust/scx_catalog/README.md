@@ -2,8 +2,9 @@
 
 The `sched_ext` scheduler catalog, built on `scx.service`.
 
-The catalog says which schedulers scx recommends and which it keeps out
-of the lists. This crate owns the catalog file
+The catalog says what the installed schedulers are: the stable ones by
+what they are for, the experimental ones, and which it keeps out of the
+lists. This crate owns the catalog file
 (`/usr/share/scx/catalog.json`, overridden by `/etc/scx/catalog.json`):
 loading and validating it, starting a scheduler from it by rewriting
 the unit's `EnvironmentFile`, and detecting which scheduler is running.

@@ -1,8 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0
 
-//! `scxcli list --json`: the recommended entries and the installed
-//! schedulers, resolved against the live system, with the current
-//! state.
+//! `scxcli list --json`: the profiles and the installed schedulers,
+//! resolved against the live system, with the current state.
 
 use std::path::PathBuf;
 
@@ -13,7 +12,7 @@ use crate::catalog::{Catalog, Loaded, Tier};
 use crate::state::{Current, OUTPUT_VERSION};
 use crate::systemd;
 
-/// One profile of `recommended`, resolved.
+/// One profile, resolved.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Pick {
     pub id: String,
@@ -40,20 +39,33 @@ pub struct Pick {
     pub available: bool,
 }
 
+/// A stable category, for the full list's headings. The schedulers in
+/// it carry its id.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Heading {
+    pub id: String,
+    pub label: String,
+    #[serde(default)]
+    pub description: String,
+}
+
 /// One installed scheduler the catalog does not hide.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Installed {
     pub name: String,
     pub path: PathBuf,
-    /// Whether a plain profile names it.
-    pub recommended: bool,
-    /// Whether the catalog features it: the maintainers' pick, first
-    /// in the list.
-    #[serde(default)]
-    pub featured: bool,
     /// What the catalog says about it: `stable`, `experimental`, or
     /// `unknown` when it names the scheduler nowhere.
     pub tier: Tier,
+    /// The id of its stable category; absent unless it is stable.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub category: Option<String>,
+    /// The catalog's line on it; empty when it has none.
+    #[serde(default)]
+    pub description: String,
+    /// The day its source code last changed, by the catalog.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub updated: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -61,9 +73,12 @@ pub struct Listing {
     pub version: u32,
     pub source: PathBuf,
     pub customized: bool,
-    pub recommended: Vec<Pick>,
+    pub profiles: Vec<Pick>,
+    /// The stable categories, in the catalog's order.
+    pub categories: Vec<Heading>,
     /// Every `scx_*` scheduler installed in systemd's default search
-    /// path that the catalog does not hide, by name.
+    /// path that the catalog does not hide, in the order [`shown`]
+    /// gives.
     pub all: Vec<Installed>,
     /// The unit's environment file that starting a scheduler writes,
     /// for clients to watch. Absent when the unit declares none.
@@ -77,7 +92,7 @@ pub struct Listing {
 /// `available` and `path` say the same thing for both.
 pub fn picks(catalog: &Catalog, installed: &[(String, PathBuf)]) -> Vec<Pick> {
     catalog
-        .recommended
+        .profiles
         .iter()
         .map(|entry| {
             let path = entry.sched().and_then(|sched| {
@@ -99,14 +114,25 @@ pub fn picks(catalog: &Catalog, installed: &[(String, PathBuf)]) -> Vec<Pick> {
         .collect()
 }
 
-/// The installed schedulers minus the hidden ones: the featured ones
-/// first, in `featured`'s order, then the other stable ones by name,
-/// then the experimental ones by name, then the ones the catalog does
-/// not name. The full list is what a user who skipped the recommended
-/// view scrolls through: the maintainers' picks should be the first
-/// thing in it and what nobody vouches for the last. The order is
-/// upstream's list, not the profiles: an override that rewrites the
-/// profiles does not reorder what upstream features.
+/// The stable categories, in the catalog's order.
+pub fn headings(catalog: &Catalog) -> Vec<Heading> {
+    catalog
+        .stable
+        .iter()
+        .map(|c| Heading {
+            id: c.id.clone(),
+            label: c.label.clone(),
+            description: c.description.clone(),
+        })
+        .collect()
+}
+
+/// The installed schedulers minus the hidden ones: the stable ones by
+/// category, in the catalog's order of categories, then the
+/// experimental ones, then the ones the catalog does not name, and by
+/// name within each. The order of categories is the catalog's layout;
+/// by name within each, so that no list in the file ranks one scheduler
+/// above another.
 pub fn shown(catalog: &Catalog, installed: &[(String, PathBuf)]) -> Vec<Installed> {
     let mut shown: Vec<Installed> = installed
         .iter()
@@ -114,21 +140,21 @@ pub fn shown(catalog: &Catalog, installed: &[(String, PathBuf)]) -> Vec<Installe
         .map(|(name, path)| Installed {
             name: name.clone(),
             path: path.clone(),
-            recommended: catalog.is_recommended(name),
-            featured: catalog.is_featured(name),
             tier: catalog.tier(name),
+            category: catalog.category(name).map(|c| c.id.clone()),
+            description: catalog.description(name).unwrap_or_default().to_owned(),
+            updated: catalog.updated.get(name).cloned(),
         })
         .collect();
-    // By tier, rank and then name, not by rank alone: the scan happens
-    // to come sorted, but the order is this function's contract, not
-    // the scan's.
-    let featured = catalog.featured();
+    // By tier, category and then name: the scan happens to come sorted,
+    // but the order is this function's contract, not the scan's.
     shown.sort_by_cached_key(|s| {
-        let rank = featured
+        let category = catalog
+            .stable
             .iter()
-            .position(|f| *f == s.name)
+            .position(|c| s.category.as_ref() == Some(&c.id))
             .unwrap_or(usize::MAX);
-        (s.tier, rank, s.name.clone())
+        (s.tier, category, s.name.clone())
     });
     shown
 }
@@ -165,7 +191,8 @@ pub fn list_from(loaded: &Loaded) -> Result<Listing> {
         version: OUTPUT_VERSION,
         source: loaded.source.clone(),
         customized: crate::catalog::is_customized(),
-        recommended: picks(&loaded.catalog, &installed),
+        profiles: picks(&loaded.catalog, &installed),
+        categories: headings(&loaded.catalog),
         all: shown(&loaded.catalog, &installed),
         config,
         current,
@@ -217,25 +244,25 @@ mod tests {
             ]
         );
         assert!(picks.iter().all(|p| p.sched.is_none() && p.args.is_empty()));
-        // Recommended first, in the catalog's order (eevdf before cosmos
-        // although it sorts after it), then the other stable ones by
-        // name, then the experimental ones by name, then what the catalog
-        // does not name; hidden ones (layered, and nitosis although
+        // The stable ones by name, the plain profiles' schedulers among
+        // them (eevdf after cosmos, although its profile comes first),
+        // then the experimental ones by name, then what the catalog does
+        // not name; hidden ones (layered, and nitosis although
         // experimental too) not at all.
         let ordered = shown(&catalog, &installed);
         assert_eq!(
             ordered
                 .iter()
-                .map(|s| (s.name.as_str(), s.recommended, s.tier))
+                .map(|s| (s.name.as_str(), s.category.as_deref(), s.tier))
                 .collect::<Vec<_>>(),
             vec![
-                ("scx_eevdf", true, Tier::Stable),
-                ("scx_cosmos", true, Tier::Stable),
-                ("scx_bpfland", false, Tier::Stable),
-                ("scx_rusty", false, Tier::Stable),
-                ("scx_flow", false, Tier::Experimental),
-                ("scx_mlfq", false, Tier::Experimental),
-                ("scx_rake", false, Tier::Unknown),
+                ("scx_bpfland", Some("stable"), Tier::Stable),
+                ("scx_cosmos", Some("stable"), Tier::Stable),
+                ("scx_eevdf", Some("stable"), Tier::Stable),
+                ("scx_rusty", Some("stable"), Tier::Stable),
+                ("scx_flow", None, Tier::Experimental),
+                ("scx_mlfq", None, Tier::Experimental),
+                ("scx_rake", None, Tier::Unknown),
             ]
         );
         // The order does not depend on the scan's: reversed input, same
@@ -244,12 +271,11 @@ mod tests {
         assert_eq!(shown(&catalog, &reversed), ordered);
     }
 
-    /// With `featured` written out, it is what orders the full list,
-    /// not the profiles: an administrator's override that offers eevdf
-    /// profiles first still shows upstream's featured order, and a
-    /// scheduler with a profile but not featured sorts by its tier.
+    /// A version 2 file's featured order ranks nothing any more: its
+    /// featured and stable schedulers are one category, listed by name,
+    /// and the profiles order only the profiles.
     #[test]
-    fn featured_orders_the_full_list_not_the_profiles() {
+    fn a_version_2_file_lists_its_stable_schedulers_by_name() {
         let catalog = Catalog::parse(
             r#"{"version":2,"recommended":[
                 {"id":"default","label":"Default"},
@@ -277,15 +303,15 @@ mod tests {
         assert_eq!(
             shown(&catalog, &installed)
                 .iter()
-                .map(|s| (s.name.as_str(), s.recommended, s.tier))
+                .map(|s| (s.name.as_str(), s.category.as_deref(), s.tier))
                 .collect::<Vec<_>>(),
             vec![
-                ("scx_cosmos", false, Tier::Stable),
-                ("scx_lavd", false, Tier::Stable),
-                ("scx_eevdf", true, Tier::Stable),
-                ("scx_bpfland", false, Tier::Stable),
-                ("scx_rusty", true, Tier::Stable),
-                ("scx_flow", false, Tier::Experimental),
+                ("scx_bpfland", Some("stable"), Tier::Stable),
+                ("scx_cosmos", Some("stable"), Tier::Stable),
+                ("scx_eevdf", Some("stable"), Tier::Stable),
+                ("scx_lavd", Some("stable"), Tier::Stable),
+                ("scx_rusty", Some("stable"), Tier::Stable),
+                ("scx_flow", None, Tier::Experimental),
             ]
         );
         // A plain profile's scheduler is still available through the
@@ -310,26 +336,95 @@ mod tests {
                 ["--slice-us".to_owned(), "1600".to_owned()].as_slice()
             )
         );
-        let shown = shown(&catalog, &installed);
-        assert_eq!(
-            shown
-                .iter()
-                .map(|s| (s.name.as_str(), s.featured))
-                .collect::<Vec<_>>(),
-            vec![
-                ("scx_cosmos", true),
-                ("scx_lavd", true),
-                ("scx_eevdf", true),
-                ("scx_bpfland", false),
-                ("scx_rusty", false),
-                ("scx_flow", false),
-            ]
-        );
         // The JSON carries the command and the mark; a plain profile
         // writes neither key.
         let json = serde_json::to_value(&picks).unwrap();
         assert_eq!(json[2]["sched"], "scx_eevdf");
         assert_eq!(json[2]["args"][1], "1600");
         assert!(json[1].get("sched").is_none() && json[1].get("args").is_none());
+    }
+
+    /// The stable ones by category, in the catalog's order of
+    /// categories, and by name within each, whatever order the file and
+    /// the profiles give them in; then the experimental ones by name,
+    /// then what the catalog does not name; hidden ones not at all, a
+    /// custom profile on one resolving it all the same. Each carries
+    /// what the catalog says of it, and what it does not say stays out
+    /// of the JSON.
+    #[test]
+    fn the_full_list_goes_by_category_then_by_name() {
+        let catalog = Catalog::parse(
+            r#"{"version":3,"profiles":[
+                {"id":"default","label":"Default"},
+                {"id":"scx_eevdf","label":"EEVDF"},
+                {"id":"server-layered","label":"Server","sched":"scx_layered",
+                 "args":["--run-example"]}
+            ],"stable":[
+                {"id":"server","label":"Server","schedulers":["scx_rusty"]},
+                {"id":"general","label":"General",
+                 "schedulers":["scx_eevdf","scx_cosmos","scx_bpfland"]}
+            ],
+            "experimental":["scx_flow","scx_mlfq"],
+            "hidden":["scx_layered","scx_nitosis"],
+            "descriptions":{"scx_bpfland":"Prioritizes interactive tasks."},
+            "updated":{"scx_bpfland":"2026-11-30","scx_flow":"2024-02-29"}}"#,
+        )
+        .unwrap();
+        let installed: Vec<(String, PathBuf)> = [
+            "scx_bpfland",
+            "scx_cosmos",
+            "scx_eevdf",
+            "scx_flow",
+            "scx_layered",
+            "scx_mlfq",
+            "scx_nitosis",
+            "scx_rake",
+            "scx_rusty",
+        ]
+        .iter()
+        .map(|n| ((*n).to_owned(), PathBuf::from(format!("/usr/bin/{n}"))))
+        .collect();
+        let all = shown(&catalog, &installed);
+        assert_eq!(
+            all.iter()
+                .map(|s| (s.name.as_str(), s.category.as_deref(), s.tier))
+                .collect::<Vec<_>>(),
+            vec![
+                ("scx_rusty", Some("server"), Tier::Stable),
+                ("scx_bpfland", Some("general"), Tier::Stable),
+                ("scx_cosmos", Some("general"), Tier::Stable),
+                ("scx_eevdf", Some("general"), Tier::Stable),
+                ("scx_flow", None, Tier::Experimental),
+                ("scx_mlfq", None, Tier::Experimental),
+                ("scx_rake", None, Tier::Unknown),
+            ]
+        );
+        assert_eq!(
+            headings(&catalog)
+                .iter()
+                .map(|h| h.id.as_str())
+                .collect::<Vec<_>>(),
+            ["server", "general"]
+        );
+        assert_eq!(
+            picks(&catalog, &installed)
+                .iter()
+                .map(|p| (p.id.as_str(), p.path.as_deref()))
+                .collect::<Vec<_>>(),
+            [
+                ("default", None),
+                ("scx_eevdf", Some(Path::new("/usr/bin/scx_eevdf"))),
+                ("server-layered", Some(Path::new("/usr/bin/scx_layered"))),
+            ]
+        );
+        assert_eq!(all[1].description, "Prioritizes interactive tasks.");
+        assert_eq!(all[1].updated.as_deref(), Some("2026-11-30"));
+        assert_eq!(all[4].updated.as_deref(), Some("2024-02-29"));
+        assert_eq!(all[3].description, "");
+        let json = serde_json::to_value(&all).unwrap();
+        assert!(json[4].get("category").is_none());
+        assert!(json[3].get("updated").is_none());
+        let reversed: Vec<(String, PathBuf)> = installed.iter().rev().cloned().collect();
+        assert_eq!(shown(&catalog, &reversed), all);
     }
 }

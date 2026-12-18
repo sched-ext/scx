@@ -24,9 +24,8 @@ const USAGE: &str = "\
 scxcli - sched_ext schedulers through scx.service
 
 USAGE:
-    scxcli list [--json]              The recommended schedulers and the
-                                      current state
-    scxcli list recommended [--json]  The same
+    scxcli list [--json]              The profiles and the current state
+    scxcli list profiles [--json]     The same
     scxcli list all [--json]          Every installed scheduler
       --catalog PATH                  List with this catalog file instead
                                       of the installed one
@@ -94,7 +93,7 @@ enum CatalogOp {
 /// What `list` shows.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ListWhat {
-    Recommended,
+    Profiles,
     All,
 }
 
@@ -129,9 +128,9 @@ fn parse(args: &[String]) -> Result<Command> {
     match command.as_str() {
         "list" => {
             let (what, rest) = match rest.split_first() {
-                Some((word, tail)) if word == "recommended" => (ListWhat::Recommended, tail),
+                Some((word, tail)) if word == "profiles" => (ListWhat::Profiles, tail),
                 Some((word, tail)) if word == "all" => (ListWhat::All, tail),
-                _ => (ListWhat::Recommended, rest),
+                _ => (ListWhat::Profiles, rest),
             };
             // `--json` and `--catalog PATH`, each at most once, in any
             // order. `list` is the one command that takes a catalog of
@@ -245,7 +244,7 @@ fn execute(command: Command) -> Result<()> {
                 writeln!(out, "{}", serde_json::to_string_pretty(&listing)?)?;
             } else {
                 match what {
-                    ListWhat::Recommended => write!(out, "{}", render_recommended(&listing))?,
+                    ListWhat::Profiles => write!(out, "{}", render_profiles(&listing))?,
                     ListWhat::All => write!(out, "{}", render_all(&listing))?,
                 }
                 write!(out, "{}", render_current(&listing.current))?;
@@ -295,7 +294,7 @@ fn execute(command: Command) -> Result<()> {
                 "saved {} with {} profiles; a running profile whose command changed is \
 started again with `start ID`",
                 scx_catalog::catalog::ADMIN_PATH,
-                catalog.recommended.len()
+                catalog.profiles.len()
             )?;
         }
         Command::Catalog(CatalogOp::Reset) => {
@@ -432,9 +431,9 @@ fn pick_running(pick: &scx_catalog::Pick, current: &Current) -> bool {
             .is_some_and(|r| r.args == pick.args)
 }
 
-fn render_recommended(listing: &Listing) -> String {
+fn render_profiles(listing: &Listing) -> String {
     let mut text = String::new();
-    for pick in &listing.recommended {
+    for pick in &listing.profiles {
         let mark = if pick_running(pick, &listing.current) {
             '*'
         } else if pick.available {
@@ -482,22 +481,27 @@ fn render_all(listing: &Listing) -> String {
         } else {
             ' '
         };
+        let category = sched
+            .category
+            .as_ref()
+            .and_then(|id| listing.categories.iter().find(|c| &c.id == id))
+            .map_or("", |c| c.label.as_str());
         text.push_str(&format!(
-            "{mark} {:<20} {:<13} {:<12} {}\n",
+            "{mark} {:<20} {:<13} {:<16} {}\n",
             sched.name,
             match sched.tier {
                 Tier::Stable => "stable",
                 Tier::Experimental => "experimental",
                 Tier::Unknown => "unknown",
             },
-            if sched.featured { "featured" } else { "" },
+            category,
             sched.path.display()
         ));
     }
     text.push_str(&format!(
-        "\n* running; featured schedulers first, then the other stable ones, experimental \
-ones after them, then those the catalog does not name; the catalog from {} hides schedulers \
-that need a configuration of their own, which `run` or a profile starts\n",
+        "\n* running; stable schedulers first, by category, then the experimental ones, then \
+those the catalog does not name, each by name; the catalog from {} hides schedulers that need \
+a configuration of their own, which `run` or a profile starts\n",
         listing.source.display()
     ));
     text
@@ -522,20 +526,20 @@ mod tests {
             json,
             catalog: None,
         };
-        assert_eq!(p(&["list"]).unwrap(), list(ListWhat::Recommended, false));
+        assert_eq!(p(&["list"]).unwrap(), list(ListWhat::Profiles, false));
         assert_eq!(
             p(&["list", "--json"]).unwrap(),
-            list(ListWhat::Recommended, true)
+            list(ListWhat::Profiles, true)
         );
         assert_eq!(
-            p(&["list", "recommended"]).unwrap(),
-            list(ListWhat::Recommended, false)
+            p(&["list", "profiles"]).unwrap(),
+            list(ListWhat::Profiles, false)
         );
         assert_eq!(
             p(&["list", "all", "--json"]).unwrap(),
             list(ListWhat::All, true)
         );
-        assert!(is_usage(p(&["list", "profiles"])));
+        assert!(is_usage(p(&["list", "recommended"])));
         assert!(is_usage(p(&["list", "all", "x"])));
         assert_eq!(
             p(&[
@@ -555,7 +559,7 @@ mod tests {
         assert_eq!(
             p(&["list", "--json", "--catalog", "c.json"]).unwrap(),
             Command::List {
-                what: ListWhat::Recommended,
+                what: ListWhat::Profiles,
                 json: true,
                 catalog: Some("c.json".into()),
             }
@@ -683,9 +687,9 @@ mod tests {
     /// to every profile on that scheduler, and a custom profile shows
     /// its command.
     #[test]
-    fn the_recommended_list_marks_the_profile_whose_command_runs() {
-        let json = r#"{"version":2,"source":"/etc/scx/catalog.json","customized":true,
-            "recommended":[
+    fn the_profiles_list_marks_the_profile_whose_command_runs() {
+        let json = r#"{"version":3,"source":"/etc/scx/catalog.json","customized":true,
+            "profiles":[
                 {"id":"default","label":"Default","available":true},
                 {"id":"scx_eevdf","label":"EEVDF","path":"/usr/bin/scx_eevdf",
                  "available":true},
@@ -693,22 +697,23 @@ mod tests {
                  "args":["--slice-us","1600"],"path":"/usr/bin/scx_eevdf",
                  "available":true}
             ],
+            "categories":[{"id":"general","label":"General"}],
             "all":[{"name":"scx_eevdf","path":"/usr/bin/scx_eevdf",
-                    "recommended":true,"featured":true,"tier":"stable"}],
-            "current":{"version":2,"scheduler":"scx_eevdf",
+                    "tier":"stable","category":"general"}],
+            "current":{"version":3,"scheduler":"scx_eevdf",
               "unit":{"active":true,"enabled":true},
               "running":{"sched":"scx_eevdf","args":["--slice-us","1600"]},
               "next":{"sched":"/usr/bin/scx_eevdf","args":["--slice-us","1600"],
                       "override":false},
               "kernel":{"state":"enabled","ops":"eevdf"},"failure":null}}"#;
         let listing: Listing = serde_json::from_str(json).unwrap();
-        let text = render_recommended(&listing);
+        let text = render_profiles(&listing);
         assert!(text.contains("* latency"), "{text}");
         assert!(text.contains("  scx_eevdf"), "{text}");
         assert!(text.contains("  default"), "{text}");
         assert!(text.contains("[scx_eevdf --slice-us 1600]"), "{text}");
         let all = render_all(&listing);
-        assert!(all.contains("featured"), "{all}");
+        assert!(all.contains("General"), "{all}");
 
         // `default` runs with no process to compare: the kernel's own
         // scheduler, `running` null. It keeps its mark, and no profile
@@ -717,7 +722,7 @@ mod tests {
         stopped.current.scheduler = Some(DEFAULT_ID.into());
         stopped.current.running = None;
         stopped.current.unit.active = false;
-        let text = render_recommended(&stopped);
+        let text = render_profiles(&stopped);
         assert!(text.contains("* default"), "{text}");
         assert!(
             !text.contains("* latency") && !text.contains("* scx_eevdf"),

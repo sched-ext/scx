@@ -74,6 +74,8 @@ This roughly looks like:
 ```
 # bump crate versions and all cross dependencies
 $ cargo xtask bump-versions --all
+# write the catalog's release day and each scheduler's last change
+$ cargo xtask catalog-dates
 # update Cargo.lock
 $ cargo build --all-targets
 $ git commit -S -s -am 'versions: bump versions for X.Y.Z release'
@@ -82,6 +84,12 @@ $ git commit -S -s -am 'versions: bump versions for X.Y.Z release'
 Note we signed this commit. This isn't strictly necessary as we sign the tag below,
 but this should be a GPG key that CachyOS is aware of. It's required for their
 packaging.
+
+`cargo xtask catalog-dates` writes each scheduler's last change of its own from git
+into `services/catalog.json` and the catalog crate's copy of it; the rule is in
+`services/CATALOG.md`. It needs a clone with the whole history. It prints each day
+that moved, and stops on a scheduler in the tree that the catalog does not list
+yet.
 
 Now it gets a bit tricky. Cargo is still _really_ racy when publishing a
 monorepo. We can do our best to make it less painful, but there will always be

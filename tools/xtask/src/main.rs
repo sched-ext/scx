@@ -10,6 +10,7 @@ use clap::{Args, Parser, Subcommand};
 use once_cell::sync::OnceCell;
 
 mod bump_versions;
+mod catalog_dates;
 mod install;
 mod versions;
 
@@ -52,6 +53,9 @@ enum Commands {
     /// Install scx.service, /etc/default/scx, the shipped scheduler
     /// catalog and the scxcli polkit policy; copies files only, no binaries
     Install(install::InstallArgs),
+    /// Write the day each scheduler's source code last changed into the
+    /// shipped catalog, from git, for a release
+    CatalogDates(catalog_dates::CatalogDatesArgs),
 }
 
 fn main() {
@@ -78,6 +82,7 @@ fn main() {
             min_version,
         } => bump_versions::bump_versions_command(target.packages, target.all, min_version),
         Commands::Install(args) => install::install_command(args),
+        Commands::CatalogDates(args) => catalog_dates::catalog_dates_command(args),
     };
 
     if let Err(e) = res {

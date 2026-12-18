@@ -21,13 +21,13 @@
 //! - `expected`: what `scxcli get --json` prints.
 //!
 //! Detection does not read the catalog: which scheduler runs is a fact
-//! about the unit and the kernel, and whether it is recommended or
-//! hidden is the listing's business.
+//! about the unit and the kernel, and whether it is stable or hidden is
+//! the listing's business.
 
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use scx_catalog::catalog::{Catalog, Tier};
+use scx_catalog::catalog::{Catalog, DEFAULT_ID, Tier};
 use scx_catalog::failure::verdict;
 use scx_catalog::state::{Current, detect};
 use scx_catalog::systemd::{Process, parse_manager_environment, parse_unit_info, unit_environment};
@@ -81,6 +81,16 @@ fn the_shipped_catalog_is_the_valid_fixture() {
     );
 }
 
+/// The shipped file is written in the crate's own layout, so that the
+/// release step that rewrites its days (`cargo xtask catalog-dates`)
+/// changes the days and nothing else.
+#[test]
+fn the_shipped_catalog_is_written_as_the_crate_renders_it() {
+    let shipped = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../services/catalog.json");
+    let text = fs::read_to_string(&shipped).unwrap();
+    assert_eq!(Catalog::parse(&text).unwrap().render().unwrap(), text);
+}
+
 /// The `scx_*` directories directly under `scheds/<dir>` in this
 /// checkout.
 fn schedulers_under(dir: &str) -> Vec<String> {
@@ -100,17 +110,16 @@ fn schedulers_under(dir: &str) -> Vec<String> {
 
 /// The tiers in the shipped catalog follow the tree, in the direction
 /// that keeps the labels honest. Every scheduler under
-/// `scheds/experimental` is experimental; a scheduler under
+/// `scheds/experimental` is experimental or hidden; a scheduler under
 /// `scheds/rust` may be experimental too when its own README says so
 /// (scx_chaos exists to misbehave), so the list may hold more, never
-/// less. Every `featured` and `stable` entry and every recommended
-/// scheduler lives under `scheds/rust`, and a place there is not
-/// stability: what the catalog calls stable it says by name. Adding or
-/// moving a scheduler without updating the catalog fails here, so the
-/// file cannot drift from the layout it describes, and the extras are
-/// recorded so that each is a decision rather than an oversight. The
-/// shipped catalog has no custom profiles: options are the
-/// administrator's.
+/// less. Every scheduler in a `stable` category lives under
+/// `scheds/rust`, and a place there is not stability: what the catalog
+/// calls stable it says by name. Adding or moving a scheduler without
+/// updating the catalog fails here, so the file cannot drift from the
+/// layout it describes, and the extras are recorded so that each is a
+/// decision rather than an oversight. The shipped catalog has no
+/// custom profiles: options are the administrator's.
 #[test]
 fn the_shipped_tiers_follow_the_tree() {
     let shipped = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../services/catalog.json");
@@ -120,7 +129,7 @@ fn the_shipped_tiers_follow_the_tree() {
 
     for sched in &experimental {
         assert!(
-            catalog.experimental.contains(sched),
+            catalog.experimental.contains(sched) || catalog.is_hidden(sched),
             "services/catalog.json: {sched} is under scheds/experimental but not experimental"
         );
     }
@@ -140,51 +149,76 @@ fn the_shipped_tiers_follow_the_tree() {
         ["scx_chaos"]
     );
 
-    for sched in &catalog.stable {
+    for sched in catalog.stable.iter().flat_map(|c| &c.schedulers) {
         assert!(
             rust.contains(sched),
             "stable {sched} is not under scheds/rust"
         );
     }
-    // Featured is written out, not left to the plain profiles: the
-    // shipped file says which schedulers upstream recommends in so many
-    // words, and an override that copies it keeps that list even after
-    // the administrator rewrites the profiles.
-    assert!(
-        catalog.featured.is_some(),
-        "the shipped catalog lists featured explicitly"
-    );
-    for sched in catalog.featured() {
-        assert!(
-            rust.contains(&sched.to_owned()),
-            "featured {sched} is not under scheds/rust"
-        );
-    }
     assert!(!catalog.has_custom_profiles());
-    for entry in &catalog.recommended {
-        if let Some(sched) = entry.sched() {
-            assert!(
-                rust.contains(&sched.to_owned()),
-                "recommended {sched} is not under scheds/rust"
-            );
-            assert!(
-                catalog.is_featured(sched),
-                "recommended {sched} is not featured: the shipped profiles are upstream's picks"
-            );
-        }
-    }
-    for list in [&catalog.stable, &catalog.experimental] {
+    for list in catalog
+        .stable
+        .iter()
+        .map(|c| &c.schedulers)
+        .chain([&catalog.experimental])
+    {
         let mut sorted = list.clone();
         sorted.sort();
         assert_eq!(list, &sorted, "the tier lists are kept sorted");
     }
-    // Every scheduler in the tree has a tier on record; nothing under
-    // scheds/rust is left for the default to decide.
+    // Every scheduler in the tree has a tier on record or is hidden;
+    // nothing under scheds/rust is left for the default to decide.
     for sched in rust.iter().chain(&experimental) {
-        assert_ne!(
-            catalog.tier(sched),
-            Tier::Unknown,
+        assert!(
+            catalog.tier(sched) != Tier::Unknown || catalog.is_hidden(sched),
             "{sched} is in the tree but the catalog says nothing about it"
+        );
+    }
+}
+
+/// The shipped catalog offers no profile but `default`: upstream says
+/// what each scheduler is for and leaves the choice to the user and the
+/// administrator. Its categories and lists are kept sorted, so that no
+/// order in the file reads as a ranking. Every scheduler in the tree
+/// has a line of its own and the day its source code last changed, and
+/// every hidden one is in the tree.
+#[test]
+fn the_shipped_catalog_ranks_nothing_and_dates_every_scheduler() {
+    let shipped = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../services/catalog.json");
+    let catalog = Catalog::parse(&fs::read_to_string(shipped).unwrap()).unwrap();
+    let rust = schedulers_under("rust");
+    let experimental = schedulers_under("experimental");
+
+    assert_eq!(
+        catalog
+            .profiles
+            .iter()
+            .map(|p| p.id.as_str())
+            .collect::<Vec<_>>(),
+        [DEFAULT_ID],
+        "the shipped catalog offers no profile but default"
+    );
+    let ids: Vec<&String> = catalog.stable.iter().map(|c| &c.id).collect();
+    let mut sorted_ids = ids.clone();
+    sorted_ids.sort();
+    assert_eq!(ids, sorted_ids, "the categories are kept sorted");
+    let mut sorted = catalog.hidden.clone();
+    sorted.sort();
+    assert_eq!(catalog.hidden, sorted, "hidden is kept sorted");
+    for sched in &catalog.hidden {
+        assert!(
+            rust.contains(sched) || experimental.contains(sched),
+            "{sched} is hidden but not in the tree"
+        );
+    }
+    for sched in rust.iter().chain(&experimental) {
+        assert!(
+            catalog.description(sched).is_some(),
+            "{sched} has no description in the catalog"
+        );
+        assert!(
+            catalog.updated.contains_key(sched),
+            "{sched} has no updated day in the catalog"
         );
     }
 }

@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0
 
 //! scxcli's public JSON, as scxtui reads it: the `list --json` output
-//! (version 2). Defined here, against `services/CATALOG.md`, rather
+//! (version 3). Defined here, against `services/CATALOG.md`, rather
 //! than borrowed from the `scx_catalog` crate: scxtui is a client of
 //! scxcli like any other and depends on the published contract, not on
 //! the crate's API. The fixture test at the bottom reads the shared
@@ -17,7 +17,7 @@ use anyhow::{Result, bail};
 use serde::{Deserialize, Serialize};
 
 /// `list --json` and `get --json` version this scxtui reads.
-pub const OUTPUT_VERSION: u32 = 2;
+pub const OUTPUT_VERSION: u32 = 3;
 pub const DEFAULT_ID: &str = "default";
 pub const ADMIN_PATH: &str = "/etc/scx/catalog.json";
 pub const SHIPPED_PATH: &str = "/usr/share/scx/catalog.json";
@@ -67,22 +67,33 @@ impl Pick {
     }
 }
 
+/// A stable category, for the list's headings.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Heading {
+    pub id: String,
+    pub label: String,
+    #[serde(default)]
+    pub description: String,
+}
+
 /// One installed scheduler the catalog does not hide.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Installed {
     pub name: String,
     pub path: String,
-    /// A plain profile names it.
-    pub recommended: bool,
-    /// The catalog features it: the maintainers' pick, shown first.
-    /// Absent in older output reads as not featured.
-    #[serde(default)]
-    pub featured: bool,
     /// What the catalog says: `stable`, `experimental`, or `unknown`
     /// when it names the scheduler nowhere. Absent in older output
     /// reads as unknown, since that output made no such statement.
     #[serde(default)]
     pub tier: Tier,
+    /// The id of its stable category.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub category: Option<String>,
+    #[serde(default)]
+    pub description: String,
+    /// The day its source code last changed, by the catalog.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub updated: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -167,7 +178,10 @@ pub struct Listing {
     pub version: u32,
     pub source: PathBuf,
     pub customized: bool,
-    pub recommended: Vec<Pick>,
+    pub profiles: Vec<Pick>,
+    /// The stable categories, in the catalog's order.
+    #[serde(default)]
+    pub categories: Vec<Heading>,
     #[serde(default)]
     pub all: Vec<Installed>,
     #[serde(default)]
