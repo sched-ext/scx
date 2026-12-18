@@ -1070,7 +1070,7 @@ pub fn select_cid(
 
     // WF_CURRENT_CPU: the waker is about to hand the wakee the CPU it
     // is on.
-    if wake_flags.contains(WakeFlags::CURRENT_CPU) {
+    if wake_flags.current_cpu() {
         let this = Cid::current();
         if cid_idle::allowed_by_mask(task, this) {
             return Placement::Queued(this.raw());
