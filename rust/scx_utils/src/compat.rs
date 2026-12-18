@@ -732,6 +732,32 @@ pub fn function_tracer_available() -> bool {
     std::path::Path::new("/proc/sys/kernel/ftrace_enabled").exists()
 }
 
+/// Whether common.bpf.h's scx_lib_init_probe affects scheduling. Only the
+/// slow path of is_migration_disabled() reads its result, on pre-v6.18
+/// kernels without CONFIG_PREEMPT_RCU. Answers true when the kernel can't
+/// be inspected.
+pub fn prolog_probe_needed() -> bool {
+    match kernel_major_minor() {
+        Some(ver) if ver >= (6, 18) => return false,
+        Some(_) => {}
+        None => return true,
+    }
+    // From v6.12, the first with sched_ext, through v6.17,
+    // task_struct.rcu_read_lock_nesting exists only with CONFIG_PREEMPT_RCU.
+    !matches!(
+        struct_has_field("task_struct", "rcu_read_lock_nesting"),
+        Ok(true)
+    )
+}
+
+fn kernel_major_minor() -> Option<(u32, u32)> {
+    let release = std::fs::read_to_string("/proc/sys/kernel/osrelease").ok()?;
+    let mut nums = release.trim().split(|c: char| !c.is_ascii_digit());
+    let major = nums.next()?.parse().ok()?;
+    let minor = nums.next()?.parse().ok()?;
+    Some((major, minor))
+}
+
 pub fn cond_kprobe_enable<T>(sym: &str, prog_ptr: &OpenProgramImpl<T>) -> Result<bool> {
     if in_kallsyms(sym)? {
         unsafe {
@@ -1086,7 +1112,16 @@ macro_rules! __scx_ops_load {
             }
 
             if !scx_utils::compat::function_tracer_available() {
-                break 'block Err(anyhow::anyhow!("kernel is missing CONFIG_FUNCTION_TRACER"));
+                if scx_utils::compat::prolog_probe_needed() {
+                    break 'block Err(anyhow::anyhow!(
+                        "kernel is missing CONFIG_FUNCTION_TRACER, which pre-v6.18 \
+                         kernels without CONFIG_PREEMPT_RCU need for scx_lib_init_probe"
+                    ));
+                }
+                ::scx_utils::info!(
+                    "kernel is missing CONFIG_FUNCTION_TRACER; skipping scx_lib_init_probe, which it doesn't need"
+                );
+                $skel.progs.scx_lib_init_probe.set_autoload(false);
             }
 
             scx_utils::uei_set_size!($skel, $ops, $uei);
