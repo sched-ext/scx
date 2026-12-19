@@ -908,9 +908,18 @@ static s32 try_sync_wakeup(struct task_struct *p, struct task_ctx *taskc,
 
 	has_idle = bpf_cpumask_intersects(cast_mask(d_cpumask), idle_cpumask);
 
+	/*
+	 * Don't stack @p on the waker's local DSQ while tasks wait in the
+	 * waker's domain DSQ. The kernel doesn't call ops.dispatch() while the
+	 * local DSQ is not empty, so two tasks waking each other up here would
+	 * keep this CPU from consuming the domain DSQ, and a task that only
+	 * this CPU can run (e.g. a per-CPU kworker) would wait for as long as
+	 * the pair keeps going.
+	 */
 	if (has_idle && bpf_cpumask_test_cpu(cpu, p->cpus_ptr) &&
 	    !(current->flags & PF_EXITING) && taskc->target_dom < MAX_DOMS &&
-	    scx_bpf_dsq_nr_queued(SCX_DSQ_LOCAL_ON | cpu) == 0) {
+	    scx_bpf_dsq_nr_queued(SCX_DSQ_LOCAL_ON | cpu) == 0 &&
+	    scx_bpf_dsq_nr_queued(pcpuc->dom_id) == 0) {
 		stat_add(RUSTY_STAT_WAKE_SYNC, 1);
 		goto out;
 	}
