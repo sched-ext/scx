@@ -214,7 +214,8 @@ struct Opts {
     #[clap(long, action = clap::ArgAction::SetTrue)]
     enable_rebalancing: bool,
 
-    /// Utilization spread (max - min) that triggers rebalancing (default: 20%)
+    /// Utilization spread (max - min) that triggers rebalancing (default: 20%).
+    /// Conflicts with --rebalance-by-demand, which tracks changes in CPU demand.
     #[clap(long, default_value = "20.0")]
     rebalance_threshold: f64,
 
@@ -225,6 +226,23 @@ struct Opts {
     /// EWMA smoothing factor for demand tracking. Higher = more responsive (default: 0.3)
     #[clap(long, default_value = "0.3", value_parser = parse_ewma_factor)]
     demand_smoothing: f64,
+
+    /// Size --cell-parent-cgroup cells by estimated CPU demand. Each target
+    /// includes at least one CPU. Spare capacity follows demand; under
+    /// saturation, demands are met up to a common level. Cpuset assignments
+    /// and the cell-0 holdout take precedence over these targets.
+    /// Short-lived tasks may be underestimated.
+    /// A resize needs at least one CPU of demand change before spare capacity
+    /// is distributed. Changes below 10% of the larger of the old and new
+    /// demand must persist in the same direction for 15 seconds.
+    /// Requires --enable-rebalancing and --enable-borrowing.
+    #[clap(
+        long,
+        action = clap::ArgAction::SetTrue,
+        requires_all = ["enable_rebalancing", "enable_borrowing"],
+        conflicts_with_all = ["cell_config", "rebalance_threshold"]
+    )]
+    rebalance_by_demand: bool,
 
     /// Dynamically reassign multi-CPU affinitized tasks on each wake: prefer an
     /// idle CPU within the mask, fall back to random. Redistribute at enqueue if
@@ -355,6 +373,10 @@ struct Scheduler<'a> {
     demand_smoothing: f64,
     /// EWMA-smoothed utilization per cell
     smoothed_util: [f64; MAX_CELLS],
+    /// Whether parent-cgroup cells are sized by demand
+    rebalance_by_demand: bool,
+    /// Absolute demand sampling and resize history for each cell
+    cell_demand: [CellDemand; MAX_CELLS],
     /// EWMA-smoothed utilization per subcell
     smoothed_subcell_util: [[f64; MAX_SUBCELLS_PER_CELL]; MAX_CELLS],
     /// EWMA-smoothed load (average runnable tasks) per subcell
@@ -495,6 +517,9 @@ impl<'a> Scheduler<'a> {
 
         rodata.enable_borrowing = opts.enable_borrowing;
         rodata.use_lockless_peek = opts.use_lockless_peek;
+        if opts.rebalance_by_demand {
+            rodata.demand_frac_bits = 10;
+        }
 
         match *compat::SCX_OPS_ALLOW_QUEUED_WAKEUP {
             0 => info!("Kernel does not support queued wakeup optimization."),
@@ -600,6 +625,8 @@ impl<'a> Scheduler<'a> {
             rebalance_cooldown: Duration::from_secs(opts.rebalance_cooldown_s),
             demand_smoothing: opts.demand_smoothing,
             smoothed_util: [0.0; MAX_CELLS],
+            rebalance_by_demand: opts.rebalance_by_demand,
+            cell_demand: [CellDemand::default(); MAX_CELLS],
             smoothed_subcell_util: [[0.0; MAX_SUBCELLS_PER_CELL]; MAX_CELLS],
             smoothed_subcell_load: [[0.0; MAX_SUBCELLS_PER_CELL]; MAX_CELLS],
             smoothed_subcell_demand: [[0.0; MAX_SUBCELLS_PER_CELL]; MAX_CELLS],
@@ -793,10 +820,10 @@ impl<'a> Scheduler<'a> {
             )
         };
 
-        // Clear smoothed_util for destroyed cells so stale data doesn't
-        // leak if the cell ID is reused later.
+        // Clear sampling and resize history before a cell ID is reused.
         for &cell_id in &destroyed_cell_ids {
             self.smoothed_util[cell_id as usize] = 0.0;
+            self.cell_demand[cell_id as usize] = CellDemand::default();
             self.smoothed_subcell_util[cell_id as usize] = [0.0; MAX_SUBCELLS_PER_CELL];
             self.smoothed_subcell_load[cell_id as usize] = [0.0; MAX_SUBCELLS_PER_CELL];
             self.smoothed_subcell_demand[cell_id as usize] = [0.0; MAX_SUBCELLS_PER_CELL];
@@ -863,17 +890,18 @@ impl<'a> Scheduler<'a> {
                         );
                     }
 
-                    // Build demand map from smoothed_util for all active cells
-                    let cell_demands: HashMap<u32, f64> = all_cell_ids
-                        .iter()
-                        .map(|&id| (id, self.smoothed_util[id as usize]))
-                        .collect();
-
-                    self.cell_manager()?
+                    let cell_demands = self.parent_cell_demands(&all_cell_ids)?;
+                    let cpu_assignments = self
+                        .cell_manager()?
                         .compute_demand_cpu_assignments(&cell_demands, self.enable_borrowing)
-                        .context("computing demand-weighted CPU assignments")?
+                        .context("computing demand-weighted CPU assignments")?;
+                    self.record_demand_split(&all_cell_ids);
+                    cpu_assignments
                 } else {
                     // No utilization data yet (e.g., initial startup) — equal weight
+                    for demand in &mut self.cell_demand {
+                        demand.clear_split();
+                    }
                     self.cell_manager()?
                         .compute_cpu_assignments(self.enable_borrowing)
                         .context("computing equal-weight CPU assignments (no utilization data)")?
@@ -969,6 +997,44 @@ impl<'a> Scheduler<'a> {
             .collect()
     }
 
+    /// Weights for sizing parent-cgroup cells: smoothed utilization, or with
+    /// --rebalance-by-demand the CPUs each cell is to get beyond its floor
+    /// CPU.
+    ///
+    /// Utilization falls as a cell grows, so a split in proportion to it
+    /// settles near the square root of each cell's load, and it reads the
+    /// same for every cell that is out of CPUs, whatever the cell wants.
+    /// Demand has neither problem but does not add up to the CPUs there are,
+    /// so demand_weights() fits it.
+    fn parent_cell_demands(&self, cell_ids: &[u32]) -> Result<HashMap<u32, f64>> {
+        if !self.rebalance_by_demand {
+            return Ok(cell_ids
+                .iter()
+                .map(|&id| (id, self.smoothed_util[id as usize]))
+                .collect());
+        }
+
+        let mut demands: Vec<f64> = cell_ids
+            .iter()
+            .map(|&id| self.cell_demand[id as usize].smoothed.unwrap_or(0.0))
+            .collect();
+        let nr_cpus = self.cell_manager()?.nr_cpus();
+        demand_weights(&mut demands, nr_cpus);
+
+        Ok(cell_ids.iter().copied().zip(demands).collect())
+    }
+
+    /// Record even an unchanged allocation, so capped or pinned cells do not
+    /// repeatedly request the same split. Compare demand before distributing
+    /// spare CPUs, which would amplify noise on a lightly loaded machine.
+    fn record_demand_split(&mut self, cell_ids: &[u32]) {
+        if self.rebalance_by_demand {
+            for &id in cell_ids {
+                self.cell_demand[id as usize].record_split();
+            }
+        }
+    }
+
     /// Check if rebalancing should be triggered and apply demand-weighted CPU assignments.
     fn maybe_rebalance(&mut self) -> Result<()> {
         // Check cooldown
@@ -995,7 +1061,17 @@ impl<'a> Scheduler<'a> {
         }
 
         let spread = max_util - min_util;
-        if spread < self.rebalance_threshold {
+        if self.rebalance_by_demand {
+            // The spread is zero when every cell is out of CPUs, whatever
+            // each of them wants.
+            let now = Instant::now();
+            if !active_cells
+                .iter()
+                .any(|&id| self.cell_demand[id as usize].changed(now))
+            {
+                return Ok(());
+            }
+        } else if spread < self.rebalance_threshold {
             return Ok(());
         }
 
@@ -1007,11 +1083,7 @@ impl<'a> Scheduler<'a> {
 
     /// Recompute demand-weighted CPU assignments for parent-cgroup cells.
     fn rebalance_parent_cells(&mut self, spread: f64, active_cells: &[u32]) -> Result<()> {
-        // Build demand map from smoothed utilization
-        let cell_demands: HashMap<u32, f64> = active_cells
-            .iter()
-            .map(|&cell_id| (cell_id, self.smoothed_util[cell_id as usize]))
-            .collect();
+        let cell_demands = self.parent_cell_demands(active_cells)?;
 
         // Compute new assignments and check if they differ from current
         let (cell_assignments, cpu_assignments) = {
@@ -1019,6 +1091,7 @@ impl<'a> Scheduler<'a> {
                 .cell_manager()?
                 .compute_demand_cpu_assignments(&cell_demands, self.enable_borrowing)
                 .context("computing demand-weighted CPU assignments for rebalance")?;
+            self.record_demand_split(active_cells);
 
             let changed = cpu_assignments.iter().any(|a| {
                 self.cells
@@ -1724,11 +1797,21 @@ impl<'a> Scheduler<'a> {
             lent_ns[owner] += total_on_cpu.saturating_sub(owner_on_cpu);
         }
 
+        let demand_sums = if self.rebalance_by_demand {
+            self.read_cell_demand_sums()
+                .context("reading cell demand sums")?
+        } else {
+            [None; MAX_CELLS]
+        };
+
         // the first call only seeds the deltas
         let Some(interval_ns) = interval_ns else {
             self.prev_cell_running_ns = total_running_ns;
             self.prev_cell_own_ns = on_own_ns;
             self.prev_cell_lent_ns = lent_ns;
+            for (demand, sum) in self.cell_demand.iter_mut().zip(demand_sums) {
+                demand.previous_sum = sum;
+            }
             return Ok(());
         };
 
@@ -1749,6 +1832,13 @@ impl<'a> Scheduler<'a> {
 
             // Borrowed = ran somewhere other than own CPUs
             let delta_borrowed = delta_running.saturating_sub(delta_on_own);
+
+            self.cell_demand[cell].sample(
+                demand_sums[cell],
+                delta_running,
+                interval_ns,
+                self.demand_smoothing,
+            );
 
             // After a cell is destroyed, BPF may still report residual
             // running_ns from the previous interval. Skip stale cells.
@@ -1788,13 +1878,11 @@ impl<'a> Scheduler<'a> {
                 .or_default()
                 .update_demand(util_pct, demand_borrow_pct, lent_pct);
 
-            // Update smoothed_util_pct in metrics
+            // Update the smoothed values in metrics
             if self.enable_rebalancing {
-                self.metrics
-                    .cells
-                    .entry(cell as u32)
-                    .or_default()
-                    .smoothed_util_pct = self.smoothed_util[cell];
+                let cell_metrics = self.metrics.cells.entry(cell as u32).or_default();
+                cell_metrics.smoothed_util_pct = self.smoothed_util[cell];
+                cell_metrics.smoothed_demand = self.cell_demand[cell].smoothed.unwrap_or(0.0);
             }
 
             global_running_delta = global_running_delta.saturating_add(delta_running);
@@ -1823,6 +1911,24 @@ impl<'a> Scheduler<'a> {
             .update_demand(global_util_pct, global_borrow_pct, global_lent_pct);
 
         Ok(())
+    }
+
+    /// Read each cell's demand counter: BPF adds every task's demand times the
+    /// time it measured it over to the slot of its subcell, and a
+    /// parent-cgroup cell has the one subcell.
+    fn read_cell_demand_sums(&self) -> Result<[Option<u64>; MAX_CELLS]> {
+        let accounts =
+            read_subcell_accounts(&self.skel, self.cells.keys().map(|&id| (id as usize, 0)))?;
+
+        let mut sums = [None; MAX_CELLS];
+        for ((cell, _), per_cpu_accounts) in &accounts {
+            let sum = per_cpu_accounts
+                .iter()
+                .fold(0u64, |sum, account| sum.wrapping_add(account.demand_sum));
+            sums[*cell] = Some(sum);
+        }
+
+        Ok(sums)
     }
 
     /// Compute per-subcell demand metrics from BPF running_ns counters.
@@ -2136,6 +2242,103 @@ impl<'a> Scheduler<'a> {
         self.last_configuration_seq = Some(applied_configuration);
 
         Ok(())
+    }
+}
+
+/// Fit total demands to the CPU budget, then remove the allocator's floor.
+///
+/// A cell needs at least one CPU. When these demands fit, divide spare
+/// capacity proportionally. Otherwise, meet each demand up to the highest
+/// common level that fits. Flooring demands before fitting also keeps idle
+/// cells from moving CPUs in response to noise below one CPU of demand.
+fn demand_weights(demands: &mut [f64], nr_cpus: usize) {
+    demands.iter_mut().for_each(|d| *d = d.max(1.0));
+    let capacity = nr_cpus as f64;
+    let total: f64 = demands.iter().sum();
+
+    if total <= capacity {
+        demands.iter_mut().for_each(|d| *d *= capacity / total);
+    } else {
+        let mut sorted = demands.to_vec();
+        sorted.sort_by(|a, b| a.total_cmp(b));
+        let mut left = capacity;
+        for (i, &demand) in sorted.iter().enumerate() {
+            let level = left / (sorted.len() - i) as f64;
+            if demand > level {
+                demands.iter_mut().for_each(|d| *d = d.min(level));
+                break;
+            }
+            left -= demand;
+        }
+    }
+
+    // compute_targets() adds one CPU per cell before distributing by weight.
+    demands.iter_mut().for_each(|d| *d = (*d - 1.0).max(0.0));
+}
+
+/// Sampling and resize history share the lifetime of one cell, not its ID.
+#[derive(Clone, Copy, Default)]
+struct CellDemand {
+    previous_sum: Option<u64>,
+    smoothed: Option<f64>,
+    split: Option<f64>,
+    pending: Option<(bool, Instant)>,
+}
+
+impl CellDemand {
+    fn sample(&mut self, sum: Option<u64>, running_ns: u64, interval_ns: u64, alpha: f64) {
+        let previous = self.previous_sum;
+        self.previous_sum = sum;
+        // Counters survive cell ID reuse. The first sample only seeds the
+        // baseline, including when a replacement already has runtime.
+        if let (Some(sum), Some(previous)) = (sum, previous) {
+            let estimate = sum.wrapping_sub(previous) as f64 / (DEMAND_ONE * interval_ns as f64);
+            // New and short-lived tasks can contribute little to the
+            // estimator. Runtime supplies a lower bound, but cannot reveal
+            // their unmet demand when the machine is saturated.
+            let demand = estimate.max(running_ns as f64 / interval_ns as f64);
+            self.smoothed = Some(match self.smoothed {
+                Some(old) => alpha * demand + (1.0 - alpha) * old,
+                None => demand,
+            });
+        }
+    }
+
+    fn clear_split(&mut self) {
+        self.split = None;
+        self.pending = None;
+    }
+
+    fn record_split(&mut self) {
+        self.split = Some(self.smoothed.unwrap_or(0.0).max(1.0));
+        self.pending = None;
+    }
+
+    fn changed(&mut self, now: Instant) -> bool {
+        let Some(was) = self.split else {
+            return true;
+        };
+        let demand = self.smoothed.unwrap_or(0.0).max(1.0);
+        let delta = demand - was;
+        if delta.abs() < 1.0 {
+            self.pending = None;
+            return false;
+        }
+        // Demand is measured before scaling up spare capacity. Large
+        // changes use the normal cooldown; smaller ones must persist so
+        // large cells do not resize on each brief measurement fluctuation.
+        if delta.abs() >= 0.1 * was.max(demand) {
+            return true;
+        }
+
+        let increasing = delta > 0.0;
+        let pending = self.pending.get_or_insert((increasing, now));
+        if pending.0 != increasing {
+            *pending = (increasing, now);
+        }
+        // A fixed relative deadband would ignore a lasting small change
+        // forever. Only its response time, not its size, is bounded here.
+        now.duration_since(pending.1) >= Duration::from_secs(15)
     }
 }
 
@@ -2526,8 +2729,12 @@ fn main() -> Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::{CpuAssignment, Cpumask, Opts, validate_subcell_assignments};
+    use super::{
+        CellDemand, CellManager, CpuAssignment, CpuRecipient, Cpumask, DEMAND_ONE, Opts,
+        demand_weights, validate_subcell_assignments,
+    };
     use clap::Parser;
+    use std::time::{Duration, Instant};
 
     fn cpumask(cpus: &[usize]) -> Cpumask {
         let mut mask = Cpumask::new();
@@ -2567,6 +2774,294 @@ mod tests {
             ])
             .is_err()
         );
+    }
+
+    #[test]
+    fn demand_sizing_needs_rebalancing_borrowing_and_parent_mode() {
+        let parent = ["scx_mitosis", "--cell-parent-cgroup", "/workloads"];
+        let config = ["scx_mitosis", "--cell-config", "/tmp/cells.json"];
+        let flags = [
+            "--enable-rebalancing",
+            "--enable-borrowing",
+            "--rebalance-by-demand",
+        ];
+
+        assert!(Opts::try_parse_from(parent.iter().chain(&flags)).is_ok());
+        assert!(Opts::try_parse_from(parent.iter().chain(&flags[1..])).is_err());
+        assert!(Opts::try_parse_from(parent.iter().chain([&flags[0], &flags[2]])).is_err());
+        assert!(Opts::try_parse_from(config.iter().chain(&flags)).is_err());
+        assert!(
+            Opts::try_parse_from(
+                parent
+                    .iter()
+                    .chain(&flags)
+                    .chain(["--rebalance-threshold", "20"].iter())
+            )
+            .is_err()
+        );
+        assert!(
+            Opts::try_parse_from(
+                parent
+                    .iter()
+                    .chain(["--enable-rebalancing", "--rebalance-threshold", "20"].iter())
+            )
+            .is_ok()
+        );
+    }
+
+    #[test]
+    fn demand_split_counts_the_floor_once() {
+        // The two single-worker cells must not keep a second CPU idle
+        // while the other cells have runnable work.
+        assert_eq!(
+            demand_counts(8, &[8.0, 1.0, 1.0, 8.0, 32.0]),
+            [2, 1, 1, 2, 2]
+        );
+        assert_eq!(demand_counts(5, &[8.0, 1.0, 1.0, 8.0, 32.0]), [1; 5]);
+    }
+
+    #[test]
+    fn demand_split_follows_steady_and_reversed_imbalance() {
+        assert_eq!(demand_counts(72, &[3.0, 60.0]), [3, 69]);
+        assert_eq!(demand_counts(72, &[60.0, 3.0]), [69, 3]);
+    }
+
+    #[test]
+    fn demand_split_grows_a_cell_on_a_saturated_machine() {
+        assert_eq!(demand_counts(64, &[3.0, 80.0]), [3, 61]);
+        assert_eq!(demand_counts(64, &[8.0, 80.0]), [8, 56]);
+        assert!(demand_changed(&[3.0, 80.0], &[8.0, 80.0]));
+    }
+
+    #[test]
+    fn demand_split_serves_a_late_contender() {
+        let initial = demand_counts(64, &[0.3, 40.0, 0.0]);
+        let contended = demand_counts(64, &[0.3, 40.0, 40.0]);
+        assert!(initial[1] > initial[2]);
+        assert_eq!(contended[0], 1);
+        assert!(contended[1].abs_diff(contended[2]) <= 1);
+        assert!(demand_changed(&[0.3, 40.0, 0.0], &[0.3, 40.0, 40.0]));
+    }
+
+    #[test]
+    fn demand_targets_include_an_unsampled_cells_floor() {
+        assert_eq!(demand_counts(64, &[3.0, 80.0, 0.0]), [3, 60, 1]);
+        assert_eq!(demand_counts(64, &[3.0, 80.0]), [3, 61]);
+    }
+
+    #[test]
+    fn demand_split_does_not_ignore_a_shift_between_large_cells() {
+        let before = [0.3, 30.0, 30.0];
+        let after = [0.3, 35.0, 25.0];
+        assert!(demand_changed(&before, &after));
+        let counts = demand_counts(64, &after);
+        assert!(counts[1] >= 35 && counts[2] >= 25);
+    }
+
+    #[test]
+    fn demand_split_ignores_idle_and_small_measurement_noise() {
+        assert!(!demand_changed(&[0.0; 3], &[0.3, 0.1, 0.7]));
+        assert!(!demand_changed(&[3.0, 60.0], &[3.06, 58.8]));
+    }
+
+    fn demand_changed(before: &[f64], after: &[f64]) -> bool {
+        let now = Instant::now();
+        before.iter().zip(after).any(|(&before, &after)| {
+            let mut demand = settled_demand(before);
+            demand.smoothed = Some(after);
+            demand.changed(now)
+        })
+    }
+
+    fn settled_demand(value: f64) -> CellDemand {
+        let mut demand = CellDemand {
+            smoothed: Some(value),
+            ..Default::default()
+        };
+        demand.record_split();
+        demand
+    }
+
+    #[test]
+    fn demand_noise_is_not_amplified_by_spare_cpus() {
+        for (cpus, before, after) in [
+            (64, [0.3, 2.0, 2.0], [0.3, 2.14, 2.0]),
+            (128, [0.3, 2.0, 2.0], [0.3, 2.07, 2.0]),
+            (256, [0.3, 4.0, 4.0], [0.3, 4.07, 4.0]),
+            (256, [0.3, 30.0, 30.0], [0.3, 30.6, 29.4]),
+        ] {
+            // The allocator really would move CPUs, but this change in
+            // spare capacity is not a reason to reconfigure the scheduler.
+            assert_ne!(demand_counts(cpus, &before), demand_counts(cpus, &after));
+            let mut state = before.map(settled_demand);
+            let now = Instant::now();
+            for second in 0..120 {
+                let sample = if second % 10 < 5 { after } else { before };
+                for (demand, value) in state.iter_mut().zip(sample) {
+                    demand.smoothed = Some(value);
+                    assert!(!demand.changed(now + Duration::from_secs(second)));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn large_cell_noise_must_persist_in_one_direction() {
+        assert_ne!(
+            demand_counts(128, &[0.3, 60.0, 90.0]),
+            demand_counts(128, &[0.3, 61.1, 90.0])
+        );
+        let mut demand = settled_demand(60.0);
+        let now = Instant::now();
+        for second in 0..120 {
+            // Every excursion exceeds one CPU, but reversals reset its age.
+            demand.smoothed = Some(if second % 20 < 10 { 61.1 } else { 58.9 });
+            assert!(!demand.changed(now + Duration::from_secs(second)));
+        }
+        demand.smoothed = Some(60.0);
+        assert!(!demand.changed(now + Duration::from_secs(120)));
+        assert!(demand.pending.is_none());
+    }
+
+    #[test]
+    fn lasting_small_changes_are_delayed_instead_of_ignored() {
+        let now = Instant::now();
+        for value in [55.0, 65.0] {
+            let mut demand = settled_demand(60.0);
+            demand.smoothed = Some(value);
+            for second in 0..15 {
+                assert!(!demand.changed(now + Duration::from_secs(second)));
+            }
+            assert!(demand.changed(now + Duration::from_secs(15)));
+            demand.record_split();
+            assert!(!demand.changed(now + Duration::from_secs(16)));
+        }
+        // Large changes still respond as soon as the scheduler's cooldown
+        // permits, including growth on a saturated machine.
+        assert!(demand_changed(&[60.0], &[80.0]));
+        assert!(demand_changed(&[30.0], &[35.0]));
+        assert!(demand_changed(&[3.0], &[8.0]));
+    }
+
+    #[test]
+    fn demand_history_tracks_and_clears_the_split_baseline() {
+        assert_eq!(
+            demand_counts(64, &[0.3, 80.0, 80.0]),
+            demand_counts(64, &[0.3, 100.0, 80.0])
+        );
+        let now = Instant::now();
+        let mut demand = CellDemand::default();
+        assert!(demand.changed(now));
+        demand.smoothed = Some(80.0);
+        demand.record_split();
+        demand.smoothed = Some(100.0);
+        assert!(demand.changed(now));
+        // Both demands can be capped at the same share. Recording that
+        // attempted split stops it from being requested on every iteration.
+        demand.record_split();
+        assert!(!demand.changed(now));
+        demand.clear_split();
+        assert!(demand.changed(now));
+    }
+
+    #[test]
+    fn demand_sampling_wraps_and_seeds_a_fresh_cell() {
+        let interval = 1_000_000_000;
+        let unit = DEMAND_ONE as u64 * interval;
+        let mut sum = u64::MAX - unit;
+        let mut demand = CellDemand::default();
+        demand.sample(Some(sum), 40 * interval, interval, 0.3);
+        assert!(demand.smoothed.is_none());
+        sum = sum.wrapping_add(2 * unit);
+        demand.sample(Some(sum), 3 * interval, interval, 0.3);
+        assert_eq!(demand.smoothed, Some(3.0)); // runtime lower bound
+        sum = sum.wrapping_add(5 * unit);
+        demand.sample(Some(sum), 0, interval, 0.25);
+        assert_eq!(demand.smoothed, Some(3.5));
+        demand.record_split();
+
+        // process_cell_events replaces this entire state on destruction.
+        demand = CellDemand::default();
+        sum = sum.wrapping_add(40 * unit);
+        demand.sample(Some(sum), 40 * interval, interval, 0.3);
+        assert!(demand.smoothed.is_none());
+        assert!(demand.split.is_none());
+        demand.sample(Some(sum), 0, interval, 0.3);
+        assert_eq!(demand.smoothed, Some(0.0));
+    }
+
+    fn demand_counts(nr_cpus: usize, demands: &[f64]) -> Vec<usize> {
+        scx_utils::set_cpumask_test_width(nr_cpus);
+        let domain = cpumask(&(0..nr_cpus).collect::<Vec<_>>());
+        let mut weights = demands.to_vec();
+        demand_weights(&mut weights, nr_cpus);
+        assert!((weights.iter().sum::<f64>() - (nr_cpus - weights.len()) as f64).abs() < 1e-8);
+        let recipients: Vec<_> = weights
+            .iter()
+            .enumerate()
+            .map(|(id, &weight)| CpuRecipient::unpinned(id as u32, weight, &domain))
+            .collect();
+        let assignments =
+            CellManager::compute_cpu_assignments_for(&domain, &recipients, true).unwrap();
+        let mut counts = vec![0; weights.len()];
+        for assignment in assignments {
+            counts[assignment.id as usize] = assignment.primary.weight();
+        }
+        assert_eq!(counts.iter().sum::<usize>(), nr_cpus);
+        assert!(counts.iter().all(|&count| count >= 1));
+        scx_utils::set_cpumask_test_width(0);
+        counts
+    }
+
+    #[test]
+    fn demand_split_respects_cpusets_and_root_holdout() {
+        scx_utils::set_cpumask_test_width(16);
+        let domain = cpumask(&(0..16).collect::<Vec<_>>());
+        for overlap in [false, true] {
+            let a = cpumask(&(4..10).collect::<Vec<_>>());
+            let b = cpumask(&((if overlap { 6 } else { 10 })..16).collect::<Vec<_>>());
+            for (mut demands, expected) in [
+                ([0.3, 2.0, 30.0], [4, 2, 10]),
+                ([0.3, 30.0, 2.0], [4, 6, 6]),
+            ] {
+                demand_weights(&mut demands, 16);
+                let recipients = [
+                    CpuRecipient::root(0, demands[0], &domain, 4),
+                    CpuRecipient::pinned(1, demands[1], &a),
+                    CpuRecipient::pinned(2, demands[2], &b),
+                ];
+                let assignments =
+                    CellManager::compute_cpu_assignments_for(&domain, &recipients, true).unwrap();
+                let mut assigned = Cpumask::new();
+                for assignment in assignments {
+                    let allowed = match assignment.id {
+                        0 => &domain,
+                        1 => &a,
+                        _ => &b,
+                    };
+                    assert_eq!(assigned.and(&assignment.primary).weight(), 0);
+                    assert_eq!(assignment.primary.and(&allowed.not()).weight(), 0);
+                    assert!(assignment.primary.weight() >= 1);
+                    if assignment.id == 0 {
+                        assert_eq!(assignment.primary.weight(), 4);
+                    }
+                    if !overlap && assignment.id != 0 {
+                        assert_eq!(&assignment.primary, allowed);
+                    }
+                    if overlap {
+                        assert_eq!(
+                            assignment.primary.weight(),
+                            expected[assignment.id as usize]
+                        );
+                    }
+                    let borrowable = assignment.borrowable.unwrap();
+                    assert_eq!(borrowable.and(&allowed.not()).weight(), 0);
+                    assigned = assigned.or(&assignment.primary);
+                }
+                assert_eq!(assigned, domain);
+            }
+        }
+        scx_utils::set_cpumask_test_width(0);
     }
 
     #[test]

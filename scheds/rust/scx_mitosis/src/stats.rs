@@ -130,6 +130,9 @@ pub struct CellMetrics {
     pub lent_pct: f64,
     #[stat(desc = "EWMA-smoothed utilization %")]
     pub smoothed_util_pct: f64,
+    #[stat(desc = "EWMA-smoothed demand in CPUs (zero without --rebalance-by-demand)")]
+    #[serde(default)]
+    pub smoothed_demand: f64,
     #[stat(desc = "Per-subcell metrics")]
     pub subcells: BTreeMap<u32, SubcellMetrics>,
 }

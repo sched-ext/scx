@@ -50,6 +50,8 @@ const volatile bool exiting_task_workaround_enabled = true;
 const volatile bool reject_multicpu_pinning = false;
 const volatile bool enable_borrowing = false;
 const volatile bool use_lockless_peek = false;
+/* Fractional bits a task's demand estimate keeps below DEMAND_SHIFT. */
+const volatile u32 demand_frac_bits = 0;
 const volatile bool dynamic_affinity_cpu_selection = false;
 
 /*
@@ -1092,6 +1094,14 @@ static __always_inline bool pinned_dsq_overdue(struct cpu_ctx *cctx)
  * time constant. Closing on every extension would split a run across two
  * windows and leave the one holding the sleep with only part of the run,
  * biasing the ratio low; that path exists for long runs that never stop.
+ *
+ * A window much shorter than the time constant moves the estimate by a small
+ * part of the difference, and the division drops a step under one unit. At
+ * 1 << DEMAND_SHIFT units to 1.0, a task that runs under about 100 us per
+ * wakeup never leaves its starting value, and one that wakes from a long
+ * sleep is charged a whole unit times the sleep. demand_frac_bits makes the
+ * unit smaller. Up to 10 keep the products within 64 bits: the estimate then
+ * has 20 bits and a window at most 40.
  */
 static __always_inline void update_task_demand(struct task_ctx *tctx, struct subcell_account *account, u64 now,
 					       bool stopping)
@@ -1113,7 +1123,7 @@ static __always_inline void update_task_demand(struct task_ctx *tctx, struct sub
 
 	active = tctx->window_run_ns + tctx->window_sleep_ns;
 	if (active) {
-		u64 sample = (tctx->window_run_ns << DEMAND_SHIFT) / active;
+		u64 sample = (tctx->window_run_ns << (DEMAND_SHIFT + demand_frac_bits)) / active;
 		u64 demand = tctx->demand;
 
 		/* BPF has no signed division; move toward the sample by hand. */
@@ -1124,7 +1134,7 @@ static __always_inline void update_task_demand(struct task_ctx *tctx, struct sub
 		tctx->demand = demand;
 	}
 
-	account->demand_sum += (u64)tctx->demand * window;
+	account->demand_sum += ((u64)tctx->demand * window) >> demand_frac_bits;
 	tctx->demand_window_at = now;
 	tctx->window_run_ns = 0;
 	tctx->window_sleep_ns = 0;
