@@ -1,61 +1,72 @@
 {
-  "version": 2,
-  "recommended": [
+  "version": 3,
+  "profiles": [
     {
       "id": "default",
       "label": "Default",
       "description": "The kernel's built-in scheduler (no sched_ext scheduler active)."
-    },
-    {
-      "id": "scx_cosmos",
-      "label": "Cosmos",
-      "description": "Keeps the system responsive under load."
-    },
-    {
-      "id": "scx_lavd",
-      "label": "LAVD",
-      "description": "Prioritizes tasks based on their latency criticality."
-    },
-    {
-      "id": "scx_eevdf",
-      "label": "EEVDF",
-      "description": "Brings newer kernel scheduler updates without requiring a kernel upgrade."
-    },
-    {
-      "id": "scx_cake",
-      "label": "Cake",
-      "description": "Improves gaming responsiveness."
     }
   ],
-  "featured": [
-    "scx_cosmos",
-    "scx_lavd",
-    "scx_eevdf",
-    "scx_cake"
-  ],
-  "hidden": [
-    "scx_layered",
-    "scx_mitosis",
-    "scx_nitosis"
-  ],
   "stable": [
-    "scx_bpfland",
-    "scx_layered",
-    "scx_mitosis",
-    "scx_p2dq",
-    "scx_pandemonium",
-    "scx_rusty"
+    {
+      "id": "gaming",
+      "label": "Gaming",
+      "description": "Specialized for games and other foreground interactive work.",
+      "schedulers": [
+        "scx_cake",
+        "scx_lavd"
+      ]
+    },
+    {
+      "id": "general",
+      "label": "General",
+      "description": "General-purpose schedulers for desktops and servers alike.",
+      "schedulers": [
+        "scx_bpfland",
+        "scx_cosmos",
+        "scx_eevdf",
+        "scx_p2dq",
+        "scx_pandemonium",
+        "scx_rusty"
+      ]
+    }
   ],
   "experimental": [
     "scx_chaos",
     "scx_flow",
     "scx_mavd",
     "scx_mlfq",
-    "scx_nitosis",
     "scx_panda",
     "scx_rburst",
     "scx_reevdf",
     "scx_rlocal",
     "scx_rvtime"
-  ]
+  ],
+  "hidden": [
+    "scx_layered",
+    "scx_mitosis",
+    "scx_nitosis"
+  ],
+  "descriptions": {
+    "scx_bpfland": "An EEVDF-style scheduler with one queue per CPU, virtual-time borrowing and requests sized by the CPU burst.",
+    "scx_cake": "A CPU scheduler tuned for games.",
+    "scx_chaos": "Designed to degrade performance to expose race conditions and timing-dependent bugs, and may cause system instability. Not for production use.",
+    "scx_cosmos": "A lightweight scheduler optimized for preserving task-to-CPU locality.",
+    "scx_eevdf": "A port of the kernel's EEVDF scheduler (fair.c) to sched_ext, addressing CPUs by their topological CPU ID (cid).",
+    "scx_flow": "Orders tasks by virtual deadline in one queue per last-level cache, with a queue per CPU for pinned tasks.",
+    "scx_lavd": "A Latency-criticality Aware Virtual Deadline (LAVD) scheduler, initially motivated by gaming workloads.",
+    "scx_layered": "A highly configurable multi-layer BPF / user space hybrid scheduler.",
+    "scx_mavd": "An arena-native cid fork of the Latency-criticality Aware Virtual Deadline (LAVD) scheduler.",
+    "scx_mitosis": "A cgroup-aware scheduler that isolates workloads into cells, aimed at overcommitting workloads on data center servers.",
+    "scx_mlfq": "A multilevel feedback queue scheduler.",
+    "scx_nitosis": "A fork of scx_mitosis targeting a cid-form, arena-based root scheduler with sub-scheduling support.",
+    "scx_p2dq": "A simple pick-two load balancing scheduler in BPF.",
+    "scx_panda": "Built from discarded ideas and unspent potential: CoDel sojourn ordering, measured distance pricing and a per-task run habit read as a price, every decision in BPF.",
+    "scx_pandemonium": "An adaptive scheduler: CoDel sojourn ordering, effective-resistance distance pricing and knobs derived each second from measured per-CPU queue behaviour.",
+    "scx_rburst": "An EEVDF-style scheduler with virtual-time borrowing and requests sized by the CPU burst, written in Rust BPF on scx_rustsched.",
+    "scx_reevdf": "An EEVDF scheduler written entirely in Rust, after scx_eevdf.",
+    "scx_rlocal": "A per-CPU queue scheduler written in Rust BPF on scx_rustsched.",
+    "scx_rusty": "A multi-domain, BPF / user space hybrid scheduler.",
+    "scx_rvtime": "A weighted vtime scheduler written in Rust BPF on scx_rustsched."
+  }
 }
