@@ -899,7 +899,8 @@ static s32 try_sync_wakeup(struct task_struct *p, struct task_ctx *taskc,
 	idle_cpumask = scx_bpf_get_idle_cpumask();
 
 	share_llc = bpf_cpumask_test_cpu(prev_cpu, cast_mask(d_cpumask));
-	if (share_llc && scx_bpf_test_and_clear_cpu_idle(prev_cpu)) {
+	if (share_llc && bpf_cpumask_test_cpu(prev_cpu, p->cpus_ptr) &&
+	    scx_bpf_test_and_clear_cpu_idle(prev_cpu)) {
 		stat_add(RUSTY_STAT_SYNC_PREV_IDLE, 1);
 
 		cpu = prev_cpu;
@@ -981,6 +982,7 @@ s32 BPF_STRUCT_OPS(rusty_select_cpu, struct task_struct *p, s32 prev_cpu,
 		 */
 		if (direct_greedy_cpumask &&
 		    bpf_cpumask_test_cpu(prev_cpu, cast_mask(direct_greedy_cpumask)) &&
+		    bpf_cpumask_test_cpu(prev_cpu, p->cpus_ptr) &&
 		    bpf_cpumask_test_cpu(prev_cpu, idle_smtmask) &&
 		    scx_bpf_test_and_clear_cpu_idle(prev_cpu)) {
 			stat_add(RUSTY_STAT_GREEDY_IDLE, 1);
