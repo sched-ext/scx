@@ -85,6 +85,7 @@ pub struct PerfCpuOrder {
 pub struct CpuOrder {
     pub all_cpus_mask: Cpumask,
     pub cpuids: Vec<CpuId>,
+    pub cpus_ps: Vec<usize>,
     pub perf_cpu_order: BTreeMap<usize, PerfCpuOrder>,
     pub cpdom_map: BTreeMap<ComputeDomainId, ComputeDomain>,
     pub nr_cpus: usize,
@@ -102,13 +103,22 @@ impl CpuOrder {
     /// When @no_use_em is set, ignore the energy model even if the kernel
     /// provides one, so the CPU preference order is built as on a machine
     /// without an energy model.
+    /// When @cpu_pref_order is non-empty (e.g. "12-15,4-11,0-3"), override
+    /// the topological CPU preference order with the given CPU list.
     pub fn new(
         topology_args: Option<&scx_utils::TopologyArgs>,
         no_use_em: bool,
+        cpu_pref_order: &str,
     ) -> Result<CpuOrder> {
         let ctx = CpuOrderCtx::new(topology_args, no_use_em)?;
-        let cpus_pf = ctx.build_topo_order(false).unwrap();
-        let cpus_ps = ctx.build_topo_order(true).unwrap();
+        let mut cpus_pf = ctx.build_topo_order(false).unwrap();
+        let mut cpus_ps = ctx.build_topo_order(true).unwrap();
+
+        if !cpu_pref_order.trim().is_empty() {
+            cpus_ps = apply_cpu_pref_order(cpu_pref_order, &cpus_ps)?;
+            cpus_pf = apply_cpu_pref_order(cpu_pref_order, &cpus_pf)?;
+        }
+
         let cpdom_map = CpuOrderCtx::build_cpdom(&cpus_pf).unwrap();
         let perf_cpu_order = if ctx.em.is_ok() {
             let em = ctx.em.unwrap();
@@ -117,10 +127,13 @@ impl CpuOrder {
             EnergyModelOptimizer::get_fake_perf_cpu_order_table(&cpus_pf, &cpus_ps)
         };
 
+        let cpus_ps_ids: Vec<usize> = cpus_ps.iter().map(|c| c.cpu_adx).collect();
+
         let nr_cpdoms = cpdom_map.len();
         Ok(CpuOrder {
             all_cpus_mask: ctx.topo.span,
             cpuids: cpus_pf,
+            cpus_ps: cpus_ps_ids,
             perf_cpu_order,
             cpdom_map,
             nr_cpus: ctx.topo.all_cpus.len(),
@@ -133,6 +146,72 @@ impl CpuOrder {
             has_energy_model: ctx.has_energy_model,
         })
     }
+}
+
+/// Parse a CPU preference order string (e.g. "12-15,4-11,0-3") and reorder
+/// @base accordingly. Any online CPUs not mentioned in @spec are appended
+/// in their existing order.
+fn apply_cpu_pref_order(spec: &str, base: &[CpuId]) -> Result<Vec<CpuId>> {
+    let mut requested = Vec::new();
+    let mut seen = HashSet::new();
+
+    for token in spec.split(',') {
+        let token = token.trim();
+        if token.is_empty() {
+            continue;
+        }
+        if let Some((start_s, end_s)) = token.split_once('-') {
+            let start: usize = start_s
+                .trim()
+                .parse()
+                .map_err(|_| anyhow!("Invalid CPU range start in --cpu-pref-order: {token}"))?;
+            let end: usize = end_s
+                .trim()
+                .parse()
+                .map_err(|_| anyhow!("Invalid CPU range end in --cpu-pref-order: {token}"))?;
+            if start <= end {
+                for cpu in start..=end {
+                    if seen.insert(cpu) {
+                        requested.push(cpu);
+                    }
+                }
+            } else {
+                for cpu in (end..=start).rev() {
+                    if seen.insert(cpu) {
+                        requested.push(cpu);
+                    }
+                }
+            }
+        } else {
+            let cpu: usize = token
+                .parse()
+                .map_err(|_| anyhow!("Invalid CPU ID in --cpu-pref-order: {token}"))?;
+            if seen.insert(cpu) {
+                requested.push(cpu);
+            }
+        }
+    }
+
+    let by_id: BTreeMap<usize, &CpuId> = base.iter().map(|c| (c.cpu_adx, c)).collect();
+    let mut ordered = Vec::with_capacity(base.len());
+    let mut added = HashSet::with_capacity(base.len());
+
+    for cpu in requested {
+        if let Some(&cpuid) = by_id.get(&cpu) {
+            ordered.push(cpuid.clone());
+            added.insert(cpu);
+        } else {
+            warn!("Ignoring unknown or offline CPU {cpu} in --cpu-pref-order");
+        }
+    }
+
+    for cpuid in base {
+        if added.insert(cpuid.cpu_adx) {
+            ordered.push(cpuid.clone());
+        }
+    }
+
+    Ok(ordered)
 }
 
 /// CpuOrderCtx is a helper struct used to build a CpuOrder
@@ -214,76 +293,7 @@ impl CpuOrderCtx {
         let mut cpu_ids = cpu_ids2;
 
         // Sort the cpu_ids
-        match (prefer_powersave, self.has_biglittle) {
-            // 1. powersave,      no  big/little
-            //     * within the same LLC domain
-            //         - numa_adx, llc_rdx,
-            //     * prefer more capable CPU with higher capacity
-            //       and larger cache
-            //         - ^cpu_cap (chip binning), ^cache_size,
-            //     * prefer the SMT core within the same performance domain
-            //         - pd_adx, core_rdx, ^smt_level, cpu_rdx
-            (true, false) => {
-                cpu_ids.sort_by(|a, b| {
-                    a.numa_adx
-                        .cmp(&b.numa_adx)
-                        .then_with(|| a.llc_rdx.cmp(&b.llc_rdx))
-                        .then_with(|| b.cpu_cap.cmp(&a.cpu_cap))
-                        .then_with(|| b.cache_size.cmp(&a.cache_size))
-                        .then_with(|| a.pd_adx.cmp(&b.pd_adx))
-                        .then_with(|| a.core_rdx.cmp(&b.core_rdx))
-                        .then_with(|| b.smt_level.cmp(&a.smt_level))
-                        .then_with(|| a.cpu_rdx.cmp(&b.cpu_rdx))
-                        .then_with(|| a.cpu_adx.cmp(&b.cpu_adx))
-                });
-            }
-            // 2. powersave,      yes big/little
-            //     * within the same LLC domain
-            //         - numa_adx, llc_rdx,
-            //     * prefer energy-efficient LITTLE CPU with a larger cache
-            //         - cpu_cap (big/little), ^cache_size,
-            //     * prefer the SMT core within the same performance domain
-            //         - pd_adx, core_rdx, ^smt_level, cpu_rdx
-            (true, true) => {
-                cpu_ids.sort_by(|a, b| {
-                    a.numa_adx
-                        .cmp(&b.numa_adx)
-                        .then_with(|| a.llc_rdx.cmp(&b.llc_rdx))
-                        .then_with(|| a.cpu_cap.cmp(&b.cpu_cap))
-                        .then_with(|| b.cache_size.cmp(&a.cache_size))
-                        .then_with(|| a.pd_adx.cmp(&b.pd_adx))
-                        .then_with(|| a.core_rdx.cmp(&b.core_rdx))
-                        .then_with(|| b.smt_level.cmp(&a.smt_level))
-                        .then_with(|| a.cpu_rdx.cmp(&b.cpu_rdx))
-                        .then_with(|| a.cpu_adx.cmp(&b.cpu_adx))
-                });
-            }
-            // 3. performance,    no  big/little
-            // 4. performance,    yes big/little
-            //     * prefer the non-SMT core
-            //         - cpu_rdx,
-            //     * fill the same LLC domain first
-            //         - numa_adx, llc_rdx,
-            //     * prefer more capable CPU with higher capacity
-            //       (chip binning or big/little) and larger cache
-            //         - ^cpu_cap, ^cache_size, smt_level
-            //     * within the same power domain
-            //         - pd_adx, core_rdx
-            _ => {
-                cpu_ids.sort_by(|a, b| {
-                    a.cpu_rdx
-                        .cmp(&b.cpu_rdx)
-                        .then_with(|| a.numa_adx.cmp(&b.numa_adx))
-                        .then_with(|| a.llc_rdx.cmp(&b.llc_rdx))
-                        .then_with(|| b.cpu_cap.cmp(&a.cpu_cap))
-                        .then_with(|| b.cache_size.cmp(&a.cache_size))
-                        .then_with(|| a.smt_level.cmp(&b.smt_level))
-                        .then_with(|| a.pd_adx.cmp(&b.pd_adx))
-                        .then_with(|| a.core_rdx.cmp(&b.core_rdx))
-                        .then_with(|| a.cpu_adx.cmp(&b.cpu_adx))
-                });
-            }
-        }
+        sort_topo_order(&mut cpu_ids, prefer_powersave, self.has_biglittle);
 
         Some(cpu_ids)
     }
@@ -454,6 +464,80 @@ impl CpuOrderCtx {
             }
         }
         d
+    }
+}
+
+/// Sort @cpu_ids by topological preference order for powersave or performance mode.
+fn sort_topo_order(cpu_ids: &mut [CpuId], prefer_powersave: bool, has_biglittle: bool) {
+    match (prefer_powersave, has_biglittle) {
+        // 1. powersave,      no  big/little
+        //     * within the same LLC domain
+        //         - numa_adx, llc_rdx,
+        //     * prefer more capable CPU with higher capacity
+        //       and larger cache
+        //         - ^cpu_cap (chip binning), ^cache_size,
+        //     * prefer the SMT core within the same performance domain
+        //         - pd_adx, core_rdx, ^smt_level, cpu_rdx
+        (true, false) => {
+            cpu_ids.sort_by(|a, b| {
+                a.numa_adx
+                    .cmp(&b.numa_adx)
+                    .then_with(|| a.llc_rdx.cmp(&b.llc_rdx))
+                    .then_with(|| b.cpu_cap.cmp(&a.cpu_cap))
+                    .then_with(|| b.cache_size.cmp(&a.cache_size))
+                    .then_with(|| a.pd_adx.cmp(&b.pd_adx))
+                    .then_with(|| a.core_rdx.cmp(&b.core_rdx))
+                    .then_with(|| b.smt_level.cmp(&a.smt_level))
+                    .then_with(|| a.cpu_rdx.cmp(&b.cpu_rdx))
+                    .then_with(|| a.cpu_adx.cmp(&b.cpu_adx))
+            });
+        }
+        // 2. powersave,      yes big/little
+        //     * within the same NUMA node, prefer the lowest-capacity tier
+        //       first (e.g., LP-E island on a separate LLC before E/P cores
+        //       on the main compute tile), then pack within each LLC domain
+        //         - numa_adx, cpu_cap (LP-E -> E -> P), llc_rdx, ^cache_size,
+        //     * prefer the SMT core within the same performance domain
+        //         - pd_adx, core_rdx, ^smt_level, cpu_rdx
+        (true, true) => {
+            cpu_ids.sort_by(|a, b| {
+                a.numa_adx
+                    .cmp(&b.numa_adx)
+                    .then_with(|| a.cpu_cap.cmp(&b.cpu_cap))
+                    .then_with(|| a.llc_rdx.cmp(&b.llc_rdx))
+                    .then_with(|| b.cache_size.cmp(&a.cache_size))
+                    .then_with(|| a.pd_adx.cmp(&b.pd_adx))
+                    .then_with(|| a.core_rdx.cmp(&b.core_rdx))
+                    .then_with(|| b.smt_level.cmp(&a.smt_level))
+                    .then_with(|| a.cpu_rdx.cmp(&b.cpu_rdx))
+                    .then_with(|| a.cpu_adx.cmp(&b.cpu_adx))
+            });
+        }
+        // 3. performance,    no  big/little
+        // 4. performance,    yes big/little
+        //     * prefer the non-SMT core
+        //         - cpu_rdx,
+        //     * fill the same LLC domain first
+        //         - numa_adx, llc_rdx,
+        //     * prefer more capable CPU with higher capacity
+        //       (chip binning or big/little) and larger cache
+        //         - ^cpu_cap, ^cache_size, smt_level
+        //     * within the same power domain
+        //         - pd_adx, core_rdx
+        _ => {
+            cpu_ids.sort_by(|a, b| {
+                a.cpu_rdx
+                    .cmp(&b.cpu_rdx)
+                    .then_with(|| a.numa_adx.cmp(&b.numa_adx))
+                    .then_with(|| a.llc_rdx.cmp(&b.llc_rdx))
+                    .then_with(|| b.cpu_cap.cmp(&a.cpu_cap))
+                    .then_with(|| b.cache_size.cmp(&a.cache_size))
+                    .then_with(|| a.smt_level.cmp(&b.smt_level))
+                    .then_with(|| a.pd_adx.cmp(&b.pd_adx))
+                    .then_with(|| a.core_rdx.cmp(&b.core_rdx))
+                    .then_with(|| a.cpu_adx.cmp(&b.cpu_adx))
+            });
+        }
     }
 }
 
@@ -1552,5 +1636,77 @@ mod tests {
             cpus.sort();
             assert_eq!(cpus, (0..nr_cpus).collect::<Vec<_>>(), "{nr_cpus} CPUs");
         }
+    }
+
+    /// On a 3-tier hybrid processor whose LP-E island sits in a separate LLC
+    /// (like Intel Panther Lake / Meteor Lake / Arrow Lake-H: LLC 0 = P + E,
+    /// LLC 1 = LP-E), powersave order must prefer LP-E -> E -> P while
+    /// performance order keeps P -> E -> LP-E.
+    #[test]
+    fn test_powersave_prefers_lpe_across_llcs() {
+        let make_cpu = |cpu_adx: usize, llc_rdx: usize, cpu_cap: usize, big_core: bool| CpuId {
+            numa_adx: 0,
+            pd_adx: cpu_adx,
+            llc_adx: llc_rdx,
+            llc_rdx,
+            llc_kernel_id: llc_rdx,
+            core_rdx: cpu_adx,
+            cpu_rdx: 0,
+            cpu_adx,
+            smt_level: 1,
+            cache_size: if llc_rdx == 0 { 18_000_000 } else { 4_000_000 },
+            cpu_cap,
+            big_core,
+            turbo_core: cpu_adx == 2,
+            cpu_sibling: cpu_adx,
+        };
+
+        let mut ptl = Vec::new();
+        for c in 0..4 {
+            ptl.push(make_cpu(c, 0, if c == 2 { 1024 } else { 1006 }, true));
+        }
+        for c in 4..12 {
+            ptl.push(make_cpu(c, 0, 718, false));
+        }
+        for c in 12..16 {
+            ptl.push(make_cpu(c, 1, 664, false));
+        }
+
+        let mut ps = ptl.clone();
+        sort_topo_order(&mut ps, true, true);
+        let ps_ids: Vec<usize> = ps.iter().map(|c| c.cpu_adx).collect();
+        assert_eq!(
+            ps_ids,
+            vec![12, 13, 14, 15, 4, 5, 6, 7, 8, 9, 10, 11, 0, 1, 3, 2]
+        );
+
+        let mut pf = ptl;
+        sort_topo_order(&mut pf, false, true);
+        let pf_ids: Vec<usize> = pf.iter().map(|c| c.cpu_adx).collect();
+        assert_eq!(
+            pf_ids,
+            vec![2, 0, 1, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15]
+        );
+    }
+
+    #[test]
+    fn test_apply_cpu_pref_order() {
+        let base = cpu_pref_order(&(0..16).collect::<Vec<_>>());
+        let ordered = apply_cpu_pref_order("12-15,4-11,0-3", &base).unwrap();
+        let ids: Vec<usize> = ordered.iter().map(|c| c.cpu_adx).collect();
+        assert_eq!(
+            ids,
+            vec![12, 13, 14, 15, 4, 5, 6, 7, 8, 9, 10, 11, 0, 1, 2, 3]
+        );
+
+        // Partial list appends remaining CPUs in base order, and handles reverse ranges.
+        let partial = apply_cpu_pref_order("15-12, 12", &base).unwrap();
+        let ids: Vec<usize> = partial.iter().map(|c| c.cpu_adx).collect();
+        assert_eq!(
+            ids,
+            vec![15, 14, 13, 12, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]
+        );
+
+        assert!(apply_cpu_pref_order("foo", &base).is_err());
     }
 }
