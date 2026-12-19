@@ -1227,23 +1227,22 @@ fn main(mut opts: Opts) -> Result<()> {
     .context("Error setting Ctrl-C handler")?;
 
     if let Some(nr_samples) = opts.monitor_sched_samples {
-        let shutdown_copy = shutdown.clone();
-        let jh = std::thread::spawn(move || {
-            stats::monitor_sched_samples(nr_samples, shutdown_copy).unwrap()
-        });
-        let _ = jh.join();
-        return Ok(());
+        return stats::monitor_sched_samples(nr_samples, shutdown)
+            .context("Failed to monitor LAVD scheduler samples");
     }
 
     if let Some(intv) = opts.monitor.or(opts.stats) {
-        let shutdown_copy = shutdown.clone();
-        let jh = std::thread::spawn(move || {
-            stats::monitor(Duration::from_secs_f64(intv), shutdown_copy).unwrap()
-        });
+        let interval = Duration::try_from_secs_f64(intv).context("Invalid monitor interval")?;
         if opts.monitor.is_some() {
-            let _ = jh.join();
-            return Ok(());
+            return stats::monitor(interval, shutdown).context("Failed to monitor LAVD statistics");
         }
+
+        let shutdown_copy = shutdown.clone();
+        std::thread::spawn(move || {
+            if let Err(err) = stats::monitor(interval, shutdown_copy) {
+                warn!("LAVD statistics monitor stopped: {err:#}");
+            }
+        });
     }
 
     let mut open_object = MaybeUninit::uninit();
