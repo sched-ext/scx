@@ -1788,7 +1788,7 @@ s32 BPF_STRUCT_OPS(eevdf_select_cid, struct task_struct *p, s32 prev_cid, u64 wa
 	 * hand this task the CPU it is on. record_wakee() still runs first
 	 * there, so the waker's flips count this wakeup too.
 	 */
-	if ((wake_flags & SCX_WAKE_TTWU) && (wake_flags & SCX_WAKE_CURRENT_CPU) &&
+	if ((wake_flags & SCX_WAKE_TTWU) && (wake_flags & __COMPAT_SCX_WAKE_CURRENT_CPU) &&
 	    cid_valid(this_cid) && cid_allowed(p, this_cid)) {
 		const struct task_struct *waker = (void *)bpf_get_current_task_btf();
 

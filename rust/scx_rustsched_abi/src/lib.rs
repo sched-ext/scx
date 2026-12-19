@@ -256,6 +256,8 @@ pub const OPS_FLAGS: usize = 51;
 /// task_struct.se.sum_exec_runtime: the runtime the kernel has accounted
 /// to a task.
 pub const SUM_EXEC_RUNTIME: usize = 52;
+/// SCX_WAKE_CURRENT_CPU, 0 where the kernel does not name the flag.
+pub const WAKE_CURRENT_CPU: usize = 53;
 
 /// The bits of RUNTIME_OPTIONS: what a scheduler asks of the runtime's
 /// topology, idle scans and clock, rather than of its own policy.

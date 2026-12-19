@@ -629,6 +629,9 @@ pub fn configuration(dump_len: u32, runtime_options: u64) -> Result<[u64; config
     ] {
         values[index] = enumerator(&btf, name).unwrap_or(0);
     }
+    // The wake flag that asks for the waking CPU, 0 where the kernel does
+    // not name it.
+    values[config::WAKE_CURRENT_CPU] = enumerator(&btf, "SCX_WAKE_CURRENT_CPU").unwrap_or(0);
     // Whether a task is a proxy-execution donor, on a kernel that has it.
     if let Ok((blocked, offset)) = member(&btf, task, "is_blocked")
         && Int::try_from(blocked).is_ok_and(|blocked| blocked.size() == 1)
