@@ -11,6 +11,40 @@
 
 ---
 
+## Queue repair handoff (2026-12-20)
+
+The November snapshot below is historical. At review the nightly branch
+was at `3a5895531` (1.4.7) with uncommitted 1.4.8 changes. The host ran
+7.3.9-2-cachyos with sched_ext disabled. No scheduler was attached for
+this review. Preserve the dirty BPF, loader and benchmark changes.
+
+- **Queue progress.** In 1.4.7 a stale reset of the separate unserved
+  count can erase new credits after two inserts. The working tree packs
+  pending and unserved together in `src/bpf/cake.bpf.c`. The untracked
+  `bench/pool_aba_ordering.py` reproduced the failure in the old model
+  (96 states explored) and found none in 37 packed states. The current
+  `bench/pool_regressions.py` passed the extracted callback checks for
+  cancellation, deferred insertion, tag residue, lane safety and fallback.
+  These checks cover specific interleavings. Recheck competing claims,
+  lost moves and the multi-LLC wake marker before promotion.
+- **Build and verifier.** Package formatting passed. An offline locked
+  release build using copied release artifacts finished warm. This does
+  not establish verifier acceptance. Recheck the ranked two-CCD case on
+  CachyOS 6.18.67 LTS and the current host separately. Inspect the IRQ
+  exclusion race, calibration affinity and capacity classification using
+  the [1.4.7 review](docs/research/cake-1.4.7-review/README.md).
+- **Performance baseline.** The prior review found +3.68 FPS in ordinary
+  ShadowGate play and −0.24 FPS with eight workers, where the 0.1% low
+  rose 20.42 FPS. Those numbers compare 1.4.7 with 1.4.6. Repeat matched
+  pairs before claiming any 1.4.8 change. Record executable hashes,
+  compiler flags, kernel, topology, tail frame times and callback costs.
+- **Removed optimizations.** Commit `08ac4cab` explicitly retired
+  lean-idle, native-ring and native-hist after reported losing comparisons.
+  It also removed the nested Cargo target-cpu=native setting. The later
+  1.4.7 review used native code generation explicitly. Check the effective
+  flags of each build before attributing differences to scheduling policy.
+  No evidence ties the current uncommitted changes to a specific assistant.
+
 ## Now (2026-11-07)
 
 | | |
