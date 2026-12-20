@@ -3241,6 +3241,14 @@ void BPF_STRUCT_OPS(p2dq_update_idle, s32 cpu, bool idle)
 	int priority;
 	u32 percent_idle;
 
+	/*
+	 * A CPU may become online after p2dq has restarted with a topology
+	 * that did not include it. It has no initialized cpu_ctx or llc_ctx,
+	 * so ignore its idle transition instead of aborting the scheduler.
+	 */
+	if (!cpu_is_online(cpu))
+		return;
+
 	idle_cpumask = scx_bpf_get_idle_cpumask();
 
 	percent_idle = idle_cpu_percent(idle_cpumask);
