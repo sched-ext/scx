@@ -40,10 +40,20 @@ this review. Preserve the dirty BPF, loader and benchmark changes.
   compiler flags, kernel, topology, tail frame times and callback costs.
 - **Removed optimizations.** Commit `08ac4cab` explicitly retired
   lean-idle, native-ring and native-hist after reported losing comparisons.
-  It also removed the nested Cargo target-cpu=native setting. The later
-  1.4.7 review used native code generation explicitly. Check the effective
-  flags of each build before attributing differences to scheduling policy.
   No evidence ties the current uncommitted changes to a specific assistant.
+- **Cargo verification (2026-12-20).** Although `08ac4cab` removed the
+  crate-local Cargo config, this host's `~/.cargo/config.toml` supplies
+  `-C target-cpu=native` (znver5). Fresh verbose builds at `94d869573`
+  with local changes confirmed native tuning for all three invocations.
+  Release builds and release test binaries used opt-level 3 and ThinLTO.
+  Default test binaries were unoptimized. Both profiles compiled the BPF
+  scheduler separately with Clang `-O2 -target bpf -mcpu=v4`. These were
+  compile checks only. No timing regression was established.
+  The December 15 cost run `20261215T180939_appsim` used ordinary release
+  builds. Arm B matched the retained native build by SHA-256. Arm A's
+  compiler flags were not independently recovered. The separate
+  `scx_cake_receipt_builder.py` isolates Cargo home and clears Rust flags.
+  Record compiler invocations for both arms before comparing build paths.
 
 ## Now (2026-11-07)
 
