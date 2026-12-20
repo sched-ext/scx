@@ -879,6 +879,27 @@ static bool task_set_domain(struct task_struct *p __arg_trusted,
 	 * here and @p might not be able to run in @dom_id anymore. Verify.
 	 */
 	if (!bpf_cpumask_intersects(cast_mask(d_cpumask), p->cpus_ptr)) {
+		/*
+		 * A stale userspace migration request can target a domain
+		 * excluded by the task's affinity. Keep the current domain
+		 * when it is still allowed instead of detaching the task.
+		 */
+		if (old_domc) {
+			struct lb_domain *old_lb_domain;
+			struct bpf_cpumask *old_d_cpumask;
+
+			if ((old_lb_domain = lb_domain_get(old_domc->id)) &&
+			    (old_d_cpumask = old_lb_domain->cpumask) &&
+			    bpf_cpumask_intersects(cast_mask(old_d_cpumask),
+						   p->cpus_ptr)) {
+				taskc->target_dom = old_domc->id;
+				bpf_cpumask_and(t_cpumask,
+						cast_mask(old_d_cpumask),
+						p->cpus_ptr);
+				return false;
+			}
+		}
+
 		task_detach_domain(taskc, t_cpumask);
 		return false;
 	}
@@ -1182,10 +1203,10 @@ enoent:
 }
 
 static void place_task_dl(struct task_struct *p, struct task_ctx *taskc,
-			  u64 enq_flags)
+			  u32 dom_id, u64 enq_flags)
 {
 	clamp_task_vtime(p, taskc, enq_flags);
-	scx_bpf_dsq_insert_vtime(p, taskc->target_dom, slice_ns, taskc->deadline,
+	scx_bpf_dsq_insert_vtime(p, dom_id, slice_ns, taskc->deadline,
 				 enq_flags);
 }
 
@@ -1195,6 +1216,7 @@ void BPF_STRUCT_OPS(rusty_enqueue, struct task_struct *p __arg_trusted, u64 enq_
 	dom_ptr domc;
 	struct bpf_cpumask *p_cpumask;
 	s32 cpu = -1;
+	u32 dom_id, target_dom;
 
 	if (!(taskc = lookup_task_ctx_mask(p, &p_cpumask)) || !p_cpumask)
 		return;
@@ -1205,12 +1227,15 @@ void BPF_STRUCT_OPS(rusty_enqueue, struct task_struct *p __arg_trusted, u64 enq_
 		scx_bpf_dsq_insert(p, SCX_DSQ_GLOBAL, slice_ns, enq_flags);
 		return;
 	}
+	dom_id = domc->id;
 
 	/*
 	 * Migrate @p to a new domain if requested by userland by setting target_dom.
 	 */
-	if (domc->id != taskc->target_dom) {
-		if (task_set_domain(p, domc->id, false)) {
+	target_dom = READ_ONCE(taskc->target_dom);
+	if (dom_id != target_dom) {
+		if (task_set_domain(p, target_dom, false)) {
+			dom_id = target_dom;
 			stat_add(RUSTY_STAT_LOAD_BALANCE, 1);
 			taskc->dispatch_local = false;
 			cpu = bpf_cpumask_any_distribute(cast_mask(p_cpumask));
@@ -1219,9 +1244,15 @@ void BPF_STRUCT_OPS(rusty_enqueue, struct task_struct *p __arg_trusted, u64 enq_
 			goto dom_queue;
 		}
 
+		domc = task_domain(taskc);
+		if (!domc) {
+			taskc->dispatch_local = false;
+			scx_bpf_dsq_insert(p, SCX_DSQ_GLOBAL, slice_ns, enq_flags);
+			return;
+		}
+		dom_id = domc->id;
+		taskc->target_dom = dom_id;
 		taskc->dispatch_local = false;
-		scx_bpf_dsq_insert(p, SCX_DSQ_GLOBAL, slice_ns, enq_flags);
-		return;
 	}
 
 	if (taskc->dispatch_local) {
@@ -1247,9 +1278,9 @@ void BPF_STRUCT_OPS(rusty_enqueue, struct task_struct *p __arg_trusted, u64 enq_
 
 dom_queue:
 	if (fifo_sched)
-		scx_bpf_dsq_insert(p, taskc->target_dom, slice_ns, enq_flags);
+		scx_bpf_dsq_insert(p, dom_id, slice_ns, enq_flags);
 	else
-		place_task_dl(p, taskc, enq_flags);
+		place_task_dl(p, taskc, dom_id, enq_flags);
 
 	/*
 	 * If there are CPUs which are idle and not saturated, wake them up to
