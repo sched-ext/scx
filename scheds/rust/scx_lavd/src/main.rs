@@ -1226,6 +1226,8 @@ fn main(mut opts: Opts) -> Result<()> {
     })
     .context("Error setting Ctrl-C handler")?;
 
+    // Run --monitor-sched-samples on this thread without starting the
+    // scheduler so monitoring errors reach the process exit status.
     if let Some(nr_samples) = opts.monitor_sched_samples {
         return stats::monitor_sched_samples(nr_samples, shutdown)
             .context("Failed to monitor LAVD scheduler samples");
@@ -1233,10 +1235,14 @@ fn main(mut opts: Opts) -> Result<()> {
 
     if let Some(intv) = opts.monitor.or(opts.stats) {
         let interval = Duration::try_from_secs_f64(intv).context("Invalid monitor interval")?;
+        // Run --monitor on this thread without starting the scheduler
+        // so monitoring errors reach the process exit status.
         if opts.monitor.is_some() {
             return stats::monitor(interval, shutdown).context("Failed to monitor LAVD statistics");
         }
 
+        // Run --stats alongside the scheduler in a separate thread so
+        // a monitoring error does not stop the scheduler.
         let shutdown_copy = shutdown.clone();
         std::thread::spawn(move || {
             if let Err(err) = stats::monitor(interval, shutdown_copy) {
