@@ -2122,6 +2122,8 @@ void BPF_STRUCT_OPS(lavd_cpu_online, s32 cpu)
 	__sync_fetch_and_add(&nr_cpus_onln, 1);
 	__sync_fetch_and_add(&total_max_capacity, cpuc->max_capacity);
 	update_autopilot_high_cap();
+	if (power_mode == LAVD_PM_PERFORMANCE)
+		reinit_cpumask_for_performance = true;
 	update_sys_stat();
 }
 
@@ -2144,6 +2146,8 @@ void BPF_STRUCT_OPS(lavd_cpu_offline, s32 cpu)
 	__sync_fetch_and_sub(&nr_cpus_onln, 1);
 	__sync_fetch_and_sub(&total_max_capacity, cpuc->max_capacity);
 	update_autopilot_high_cap();
+	if (power_mode == LAVD_PM_PERFORMANCE)
+		reinit_cpumask_for_performance = true;
 	update_sys_stat();
 }
 
