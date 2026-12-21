@@ -771,7 +771,6 @@ int reinit_active_cpumask_for_performance(void)
 {
 	struct cpu_ctx *cpuc;
 	struct bpf_cpumask *active, *ovrflw;
-	const struct cpumask *online_cpumask;
 	struct cpdom_ctx *cpdomc;
 	u64 cpdom_id;
 	u32 nr_active_cpdoms = 0;
@@ -834,11 +833,11 @@ int reinit_active_cpumask_for_performance(void)
 			}
 		}
 	} else {
-		online_cpumask = scx_bpf_get_online_cpumask();
-		nr_cpus_onln = bpf_cpumask_weight(online_cpumask);
-		bpf_cpumask_copy(active, online_cpumask);
-		scx_bpf_put_cpumask(online_cpumask);
-
+		/*
+		 * Go by is_online. During hotplug, the kernel's online mask
+		 * already has a CPU that ops.cpu_online() will count, and
+		 * still has a CPU that ops.cpu_offline() removed.
+		 */
 		bpf_for(cpu, 0, nr_cpu_ids) {
 			/*
 			 * Clear overflow bits one by one (rather than the
@@ -848,9 +847,12 @@ int reinit_active_cpumask_for_performance(void)
 			ovrflw_test_and_clear(ovrflw, cpu);
 
 			cpuc = get_cpu_ctx_id(cpu);
-			if (!cpuc || !cpuc->is_online)
+			if (!cpuc || !cpuc->is_online) {
+				bpf_cpumask_clear_cpu(cpu, active);
 				continue;
+			}
 
+			bpf_cpumask_set_cpu(cpu, active);
 			scx_bpf_kick_cpu(cpu, SCX_KICK_IDLE);
 
 			cpdomc = MEMBER_VPTR(cpdom_ctxs, [cpuc->cpdom_id]);
