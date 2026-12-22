@@ -49,6 +49,7 @@
   "experimental": [
     "scx_chaos",
     "scx_flow",
+    "scx_lertick",
     "scx_mavd",
     "scx_mlfq",
     "scx_nitosis",
