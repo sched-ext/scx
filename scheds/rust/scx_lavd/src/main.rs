@@ -809,6 +809,9 @@ impl<'a> Scheduler<'a> {
         rodata.no_slice_boost = opts.no_slice_boost;
         rodata.per_cpu_dsq = opts.per_cpu_dsq;
         rodata.enable_cpu_bw = opts.enable_cpu_bw;
+        // BPF cannot read the struct_ops value. scx_ops_open!() has already
+        // applied SCX_TIMEOUT_MS to it.
+        rodata.watchdog_timeout_ms = skel.struct_ops.lavd_ops_mut().timeout_ms;
         // Use LAVD's idle masks for replenishment kicks.
         rodata.bw_kick_builtin_idle = false;
 
