@@ -766,9 +766,9 @@ comp_time_gain(u64 svc_invr, u64 ct_s, struct cpdom_ctx *sticky,
  * migrate_to_neighbor()'s frame, which is on the picker's deepest stack chain.
  */
 static __noinline
-void debug_neighbor_migration(u32 pid, u64 from, u64 to, s32 cid, bool via_idle)
+void debug_neighbor_migration(u64 from, u64 to, s32 cid, bool via_idle)
 {
-	debugln("migrate: neighbor pid%d cpdom%llu -> cpdom%llu cpu%d via=%s", pid, from, to,
+	debugln("migrate: neighbor cpdom%llu -> cpdom%llu cpu%d via=%s", from, to,
 		scx_bpf_cid_to_cpu(cid), via_idle ? "idle-cpu" : "queue");
 }
 
@@ -867,7 +867,7 @@ found:
 		WRITE_ONCE(mig_cpdc->is_stealer, false);
 		WRITE_ONCE(cpdc->is_stealee, false);
 	}
-	debug_neighbor_migration(ctx->taskc->pid, cpdc->id, mig_cpdc->id, cpu, via_idle);
+	debug_neighbor_migration(cpdc->id, mig_cpdc->id, cpu, via_idle);
 	return cpu;
 }
 
