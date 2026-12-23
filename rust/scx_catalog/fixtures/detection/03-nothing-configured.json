@@ -10,7 +10,7 @@
     "ops": null
   },
   "expected": {
-    "version": 2,
+    "version": 3,
     "scheduler": "default",
     "unit": {
       "active": false,

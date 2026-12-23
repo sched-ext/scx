@@ -1,23 +1,23 @@
 // SPDX-License-Identifier: GPL-2.0
 
-//! The catalog file: the profiles a user picks from, the schedulers the
-//! maintainers feature, the ones the catalog keeps out of the lists,
-//! and where the file lives. See `services/CATALOG.md` for the
-//! contract.
+//! The catalog file: the profiles a user starts with one command, the
+//! stable schedulers by what they are for, the experimental ones, the
+//! ones it hides, and where the file lives. See `services/CATALOG.md`
+//! for the contract.
 
+use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 
 use crate::files::{check_trusted, open_config};
 
 /// The newest file format version this crate reads and the one it
-/// writes. Version 1 still loads; what is new in version 2 is
-/// [`Catalog::featured`] and the custom profiles, and a version 1 file
-/// may use neither.
-pub const FORMAT_VERSION: u32 = 2;
+/// writes. Versions 1 and 2 still load, read into this version's form;
+/// see [`Catalog::parse`].
+pub const FORMAT_VERSION: u32 = 3;
 /// The oldest version that loads.
 pub const OLDEST_VERSION: u32 = 1;
 
@@ -33,8 +33,8 @@ pub const SHIPPED_PATH: &str = "/usr/share/scx/catalog.json";
 /// sched_ext scheduler runs.
 pub const DEFAULT_ID: &str = "default";
 
-/// One profile in `recommended`: what a user picks and `start ID`
-/// starts without a password.
+/// One profile: what a user picks and `start ID` starts without a
+/// password.
 ///
 /// A plain profile has no `sched`: its `id` is `default` or a
 /// scheduler name, and it starts that scheduler with its own defaults.
@@ -43,7 +43,7 @@ pub const DEFAULT_ID: &str = "default";
 /// may hold one, since the options then run as root on a user's say-so.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct Recommendation {
+pub struct Profile {
     pub id: String,
     pub label: String,
     #[serde(default)]
@@ -57,7 +57,7 @@ pub struct Recommendation {
     pub args: Vec<String>,
 }
 
-impl Recommendation {
+impl Profile {
     /// The scheduler this profile starts, or `None` for `default`.
     pub fn sched(&self) -> Option<&str> {
         match &self.sched {
@@ -73,41 +73,47 @@ impl Recommendation {
     }
 }
 
+/// A group of stable schedulers, by what they are for: a heading in
+/// the lists, not a ranking. The lists show the schedulers in it by
+/// name, whatever order the file gives them in.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Category {
+    pub id: String,
+    pub label: String,
+    #[serde(default)]
+    pub description: String,
+    pub schedulers: Vec<String>,
+}
+
 /// The whole file.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Catalog {
     pub version: u32,
     /// The profiles a user picks from, `default` first.
-    pub recommended: Vec<Recommendation>,
-    /// The schedulers the maintainers recommend, by name, in the order
-    /// the full list shows them. Separate from the profiles: the
-    /// profiles are what the catalog's author (the administrator, in an
-    /// override) offers to start, and this is upstream's word on which
-    /// schedulers are worth reaching for. A featured scheduler counts as
-    /// stable. Absent in a version 1 file, where it is the schedulers
-    /// of the plain profiles, in their order, which is what those files
-    /// meant.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub featured: Option<Vec<String>>,
-    /// Schedulers kept out of every list: ones that do not start
-    /// without a configuration file, or that are test tools. `run`
-    /// still starts them.
-    #[serde(default)]
-    pub hidden: Vec<String>,
-    /// Schedulers the maintainers call stable, by name, besides the
-    /// featured ones. Said explicitly, never assumed from where a
+    pub profiles: Vec<Profile>,
+    /// The schedulers the maintainers stand behind, in categories by
+    /// what they are for. Said explicitly, never assumed from where a
     /// scheduler lives in the tree or how it got installed: a scheduler
     /// the catalog does not name is unknown to it.
     #[serde(default)]
-    pub stable: Vec<String>,
+    pub stable: Vec<Category>,
     /// Schedulers the catalog does not call stable and says so: the
     /// ones under `scheds/experimental`, and any other whose authors
     /// say it is not for production. Listed after the stable ones and
     /// marked, so that the full list says what a user is reaching for.
-    /// A hidden scheduler may be experimental as well.
     #[serde(default)]
     pub experimental: Vec<String>,
+    /// Schedulers no list shows: they do not start without a
+    /// configuration of their own, which a custom profile or `run`
+    /// gives them, so `start NAME` refuses them. A hidden scheduler is
+    /// in no stable category and not in `experimental`.
+    #[serde(default)]
+    pub hidden: Vec<String>,
+    /// One line on each scheduler, by name, for the lists.
+    #[serde(default, deserialize_with = "unique_keys")]
+    pub descriptions: BTreeMap<String, String>,
 }
 
 /// What the catalog says about an installed scheduler, for the full
@@ -115,7 +121,7 @@ pub struct Catalog {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Tier {
-    /// Named in `stable` or featured.
+    /// In a stable category.
     Stable,
     /// Named in `experimental`.
     Experimental,
@@ -132,24 +138,32 @@ pub struct Loaded {
 }
 
 impl Catalog {
-    /// Parses and validates a file's text.
+    /// Parses and validates a file's text. A version 1 or 2 file is
+    /// checked by the rules of its version and read into this one's
+    /// form: its `recommended` entries are the profiles, its featured
+    /// and stable schedulers one category, `stable`, and its hidden
+    /// ones `hidden`. What such a file could not say (categories and
+    /// descriptions) is absent, and the catalog is written back as this
+    /// version.
     pub fn parse(text: &str) -> Result<Self> {
-        // The text is read twice: into the type, which is what refuses
-        // a duplicate or unknown key, and into a plain value, which is
-        // what still sees a key whose value the type reads as absent
-        // (`"args": []`, `"sched": null`, `"featured": null`). The
-        // files are small; the two readers each catch what the other
-        // cannot.
-        let catalog: Self = serde_json::from_str(text).context("invalid catalog file")?;
-        let raw: serde_json::Value = serde_json::from_str(text).context("invalid catalog file")?;
-        if catalog.version == 1
-            && let Some(key) = version_2_key(&raw)
-        {
+        // The version alone first, since it decides which form the rest
+        // is read in. A key repeated here is refused like anywhere else.
+        #[derive(Deserialize)]
+        struct Version {
+            version: u32,
+        }
+        let Version { version } = serde_json::from_str(text).context("invalid catalog file")?;
+        if !(OLDEST_VERSION..=FORMAT_VERSION).contains(&version) {
             bail!(
-                "a version 1 catalog cannot have {key:?}: featured schedulers and custom \
-profiles (sched, args) make a file version 2"
+                "catalog file version {version} is not supported (expected {OLDEST_VERSION} to \
+{FORMAT_VERSION})"
             );
         }
+        let catalog = if version < FORMAT_VERSION {
+            crate::legacy::parse(text)?
+        } else {
+            serde_json::from_str(text).context("invalid catalog file")?
+        };
         catalog.validate()?;
         Ok(catalog)
     }
@@ -161,62 +175,36 @@ profiles (sched, args) make a file version 2"
         Ok(text)
     }
 
-    pub fn get(&self, id: &str) -> Option<&Recommendation> {
-        self.recommended.iter().find(|r| r.id == id)
+    pub fn get(&self, id: &str) -> Option<&Profile> {
+        self.profiles.iter().find(|p| p.id == id)
     }
 
-    /// Whether a plain profile names the scheduler: `start NAME` is
-    /// then a pick from the recommended list.
-    pub fn is_recommended(&self, name: &str) -> bool {
-        self.get(name).is_some_and(|r| !r.is_custom())
+    /// Whether a plain profile names the scheduler, which then starts
+    /// with its own defaults from the profiles as well.
+    pub fn has_plain_profile(&self, name: &str) -> bool {
+        self.get(name).is_some_and(|p| !p.is_custom())
     }
 
     /// Whether any profile, plain or custom, starts the scheduler.
     pub fn is_profiled(&self, name: &str) -> bool {
-        self.recommended.iter().any(|r| r.sched() == Some(name))
-    }
-
-    /// The featured schedulers: the list as written, or, when the file
-    /// has none, the schedulers of the plain profiles in their order.
-    pub fn featured(&self) -> Vec<&str> {
-        match &self.featured {
-            Some(featured) => featured.iter().map(String::as_str).collect(),
-            None => self
-                .recommended
-                .iter()
-                .filter(|r| !r.is_custom())
-                .filter_map(Recommendation::sched)
-                .collect(),
-        }
-    }
-
-    pub fn is_featured(&self, name: &str) -> bool {
-        self.featured().contains(&name)
+        self.profiles.iter().any(|p| p.sched() == Some(name))
     }
 
     /// Whether the catalog holds a custom profile, which only the
     /// administrator's file may.
     pub fn has_custom_profiles(&self) -> bool {
-        self.recommended.iter().any(Recommendation::is_custom)
+        self.profiles.iter().any(Profile::is_custom)
     }
 
-    /// Whether the catalog holds anything version 1 did not have. On
-    /// the values: [`Self::parse`] checks the keys of the text, so that
-    /// an empty or null one counts too.
-    fn uses_version_2(&self) -> bool {
-        self.featured.is_some()
-            || self
-                .recommended
-                .iter()
-                .any(|r| r.sched.is_some() || !r.args.is_empty())
-    }
-
-    pub fn is_hidden(&self, name: &str) -> bool {
-        self.hidden.iter().any(|h| h == name)
+    /// The stable category that holds the scheduler.
+    pub fn category(&self, name: &str) -> Option<&Category> {
+        self.stable
+            .iter()
+            .find(|c| c.schedulers.iter().any(|s| s == name))
     }
 
     pub fn tier(&self, name: &str) -> Tier {
-        if self.is_featured(name) || self.stable.iter().any(|e| e == name) {
+        if self.category(name).is_some() {
             Tier::Stable
         } else if self.experimental.iter().any(|e| e == name) {
             Tier::Experimental
@@ -225,83 +213,62 @@ profiles (sched, args) make a file version 2"
         }
     }
 
+    /// Whether the catalog hides the scheduler: no list shows it, and
+    /// `start NAME` refuses it.
+    pub fn is_hidden(&self, name: &str) -> bool {
+        self.hidden.iter().any(|n| n == name)
+    }
+
+    pub fn description(&self, name: &str) -> Option<&str> {
+        self.descriptions.get(name).map(String::as_str)
+    }
+
+    /// Whether a stable category, the experimental list or the hidden
+    /// list names the scheduler.
+    fn lists(&self, name: &str) -> bool {
+        self.tier(name) != Tier::Unknown || self.is_hidden(name)
+    }
+
     /// The rules of `services/CATALOG.md`, all of them, so that a file
     /// that passes here is one every tool accepts.
     pub fn validate(&self) -> Result<()> {
-        if !(OLDEST_VERSION..=FORMAT_VERSION).contains(&self.version) {
+        if self.version != FORMAT_VERSION {
             bail!(
-                "catalog file version {} is not supported (expected {OLDEST_VERSION} to \
-{FORMAT_VERSION})",
+                "a catalog is written as version {FORMAT_VERSION}, this one says {}",
                 self.version
             );
         }
-        if self.version < 2 && self.uses_version_2() {
-            bail!(
-                "a version {} catalog cannot have featured schedulers or custom profiles \
-(sched, args); make it version 2",
-                self.version
-            );
-        }
-        let Some(first) = self.recommended.first() else {
-            bail!("the recommended list is empty");
+        let Some(first) = self.profiles.first() else {
+            bail!("the profiles list is empty");
         };
         if first.id != DEFAULT_ID {
             bail!(
-                "the first recommended entry must be {DEFAULT_ID:?}, found {:?}",
+                "the first profile must be {DEFAULT_ID:?}, found {:?}",
                 first.id
             );
         }
-        for (idx, entry) in self.recommended.iter().enumerate() {
-            validate_entry(entry)
-                .with_context(|| format!("recommended entry {} ({:?})", idx + 1, entry.id))?;
-            if self.recommended[..idx].iter().any(|r| r.id == entry.id) {
-                bail!("recommended entry {:?} appears more than once", entry.id);
+        for (idx, profile) in self.profiles.iter().enumerate() {
+            validate_entry(profile)
+                .with_context(|| format!("profile {} ({:?})", idx + 1, profile.id))?;
+            if self.profiles[..idx].iter().any(|p| p.id == profile.id) {
+                bail!("profile {:?} appears more than once", profile.id);
             }
         }
-        for (idx, name) in self.hidden.iter().enumerate() {
-            validate_name(name).with_context(|| format!("hidden entry {}", idx + 1))?;
-            if self.hidden[..idx].contains(name) {
-                bail!("hidden entry {name:?} appears more than once");
+        // A scheduler has one place at most: one stable category, the
+        // experimental list, or the hidden one.
+        for (idx, category) in self.stable.iter().enumerate() {
+            validate_category(category)
+                .with_context(|| format!("stable category {} ({:?})", idx + 1, category.id))?;
+            if self.stable[..idx].iter().any(|c| c.id == category.id) {
+                bail!("stable category {:?} appears more than once", category.id);
             }
-            // A custom profile may use a hidden scheduler: that is how
-            // one gets the configuration it needs. A plain profile
-            // would start it bare.
-            if self.is_recommended(name) {
-                bail!("{name:?} is both recommended and hidden");
-            }
-        }
-        if let Some(featured) = &self.featured {
-            for (idx, name) in featured.iter().enumerate() {
-                validate_name(name).with_context(|| format!("featured entry {}", idx + 1))?;
-                if featured[..idx].contains(name) {
-                    bail!("featured entry {name:?} appears more than once");
+            for name in &category.schedulers {
+                if let Some(other) = self.stable[..idx]
+                    .iter()
+                    .find(|c| c.schedulers.contains(name))
+                {
+                    bail!("{name:?} is in both {:?} and {:?}", other.id, category.id);
                 }
-                if self.is_hidden(name) {
-                    bail!("{name:?} is both featured and hidden");
-                }
-                if self.stable.contains(name) {
-                    bail!("{name:?} is both featured and stable; featured counts as stable");
-                }
-            }
-        } else if self.version >= 2 {
-            // The list is derived from the plain profiles, and what it
-            // derives is held to the same rule: a scheduler is in one
-            // tier list at most. Version 1 files are read as they
-            // were, where a recommended scheduler could be listed as
-            // stable too.
-            for name in self.featured() {
-                if self.stable.iter().any(|s| s == name) {
-                    bail!(
-                        "{name:?} is both recommended (so featured) and stable; featured \
-counts as stable"
-                    );
-                }
-            }
-        }
-        for (idx, name) in self.stable.iter().enumerate() {
-            validate_name(name).with_context(|| format!("stable entry {}", idx + 1))?;
-            if self.stable[..idx].contains(name) {
-                bail!("stable entry {name:?} appears more than once");
             }
         }
         for (idx, name) in self.experimental.iter().enumerate() {
@@ -309,38 +276,94 @@ counts as stable"
             if self.experimental[..idx].contains(name) {
                 bail!("experimental entry {name:?} appears more than once");
             }
-            if self.is_recommended(name) {
-                bail!("{name:?} is both recommended and experimental");
-            }
-            if self.is_featured(name) {
-                bail!("{name:?} is both featured and experimental");
-            }
-            if self.stable.contains(name) {
+            if self.category(name).is_some() {
                 bail!("{name:?} is both stable and experimental");
             }
+        }
+        for (idx, name) in self.hidden.iter().enumerate() {
+            validate_name(name).with_context(|| format!("hidden entry {}", idx + 1))?;
+            if self.hidden[..idx].contains(name) {
+                bail!("hidden entry {name:?} appears more than once");
+            }
+            if self.category(name).is_some() {
+                bail!("{name:?} is both stable and hidden");
+            }
+            if self.experimental.contains(name) {
+                bail!("{name:?} is both experimental and hidden");
+            }
+            // A custom profile may use a hidden scheduler: that is how
+            // it gets the configuration it needs. A plain profile would
+            // start it bare.
+            if self.has_plain_profile(name) {
+                bail!("{name:?} is both a plain profile and hidden");
+            }
+        }
+        for (name, text) in &self.descriptions {
+            self.check_listed("descriptions", name)?;
+            validate_text(&format!("the description of {name}"), text, 1, 256)?;
+        }
+        Ok(())
+    }
+
+    fn check_listed(&self, key: &str, name: &str) -> Result<()> {
+        validate_name(name).with_context(|| format!("{key} entry {name:?}"))?;
+        if !self.lists(name) {
+            bail!("{key} names {name:?}, which the catalog does not list");
         }
         Ok(())
     }
 }
 
-/// The first version 2 key in a file's JSON, whatever its value.
-fn version_2_key(raw: &serde_json::Value) -> Option<&'static str> {
-    let obj = raw.as_object()?;
-    if obj.contains_key("featured") {
-        return Some("featured");
-    }
-    let entries = obj.get("recommended")?.as_array()?;
-    for entry in entries.iter().filter_map(serde_json::Value::as_object) {
-        for key in ["sched", "args"] {
-            if entry.contains_key(key) {
-                return Some(key);
+/// A map of names whose keys are unique: a key given twice is an
+/// error, as a struct's field given twice is, never the last one
+/// winning.
+fn unique_keys<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> std::result::Result<BTreeMap<String, String>, D::Error> {
+    struct Unique;
+    impl<'de> serde::de::Visitor<'de> for Unique {
+        type Value = BTreeMap<String, String>;
+
+        fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+            f.write_str("a map of scheduler names to strings")
+        }
+
+        fn visit_map<A: serde::de::MapAccess<'de>>(
+            self,
+            mut map: A,
+        ) -> std::result::Result<Self::Value, A::Error> {
+            let mut out = BTreeMap::new();
+            while let Some((key, value)) = map.next_entry::<String, String>()? {
+                if out.contains_key(&key) {
+                    return Err(serde::de::Error::custom(format_args!(
+                        "duplicate field `{key}`"
+                    )));
+                }
+                out.insert(key, value);
             }
+            Ok(out)
         }
     }
-    None
+    deserializer.deserialize_map(Unique)
 }
 
-fn validate_entry(entry: &Recommendation) -> Result<()> {
+fn validate_category(category: &Category) -> Result<()> {
+    validate_id("category id", &category.id)?;
+    validate_text("label", &category.label, 1, 64)?;
+    validate_text("description", &category.description, 0, 256)?;
+    if category.schedulers.is_empty() {
+        bail!("a category holds at least one scheduler");
+    }
+    for (idx, name) in category.schedulers.iter().enumerate() {
+        validate_name(name).with_context(|| format!("scheduler {}", idx + 1))?;
+        if category.schedulers[..idx].contains(name) {
+            bail!("{name:?} appears more than once");
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn validate_entry(entry: &Profile) -> Result<()> {
     match &entry.sched {
         None => {
             if entry.id != DEFAULT_ID {
@@ -388,6 +411,19 @@ pub fn validate_start_id(id: &str) -> Result<()> {
 /// an option, at most 64 characters, not `default`, and not an `scx_*`
 /// name, so that `start ID` can never be read as a scheduler's name.
 pub fn validate_profile_id(id: &str) -> Result<()> {
+    validate_id("profile id", id)?;
+    if id == DEFAULT_ID {
+        bail!("a custom profile cannot be called {DEFAULT_ID:?}");
+    }
+    if id.starts_with("scx_") {
+        bail!("a custom profile id cannot start with \"scx_\": that is a scheduler's name");
+    }
+    Ok(())
+}
+
+/// The id of a custom profile or a category: 1 to 64 lowercase ASCII
+/// letters, digits, `-` and `_`, starting with a letter or digit.
+fn validate_id(what: &str, id: &str) -> Result<()> {
     let ok = id.len() <= 64
         && id
             .chars()
@@ -398,15 +434,9 @@ pub fn validate_profile_id(id: &str) -> Result<()> {
             .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_' || c == '-');
     if !ok {
         bail!(
-            "invalid profile id {id:?}: 1 to 64 lowercase ASCII letters, digits, '_' and '-', \
+            "invalid {what} {id:?}: 1 to 64 lowercase ASCII letters, digits, '_' and '-', \
 starting with a letter or digit"
         );
-    }
-    if id == DEFAULT_ID {
-        bail!("a custom profile cannot be called {DEFAULT_ID:?}");
-    }
-    if id.starts_with("scx_") {
-        bail!("a custom profile id cannot start with \"scx_\": that is a scheduler's name");
     }
     Ok(())
 }
@@ -610,8 +640,8 @@ fn load_checked(paths: &[&Path], trusted: Option<&Path>) -> Result<Loaded> {
 mod tests {
     use super::*;
 
-    fn entry(id: &str) -> Recommendation {
-        Recommendation {
+    fn entry(id: &str) -> Profile {
+        Profile {
             id: id.into(),
             label: id.into(),
             description: String::new(),
@@ -620,8 +650,8 @@ mod tests {
         }
     }
 
-    fn profile(id: &str, sched: &str, args: &[&str]) -> Recommendation {
-        Recommendation {
+    fn profile(id: &str, sched: &str, args: &[&str]) -> Profile {
+        Profile {
             sched: Some(sched.into()),
             args: args.iter().map(|a| (*a).to_owned()).collect(),
             ..entry(id)
@@ -631,21 +661,16 @@ mod tests {
     fn catalog(ids: &[&str], hidden: &[&str]) -> Catalog {
         Catalog {
             version: FORMAT_VERSION,
-            recommended: ids.iter().map(|id| entry(id)).collect(),
-            featured: None,
-            hidden: hidden.iter().map(|s| (*s).to_owned()).collect(),
+            profiles: ids.iter().map(|id| entry(id)).collect(),
             stable: Vec::new(),
             experimental: Vec::new(),
+            hidden: hidden.iter().map(|s| (*s).to_owned()).collect(),
+            descriptions: BTreeMap::new(),
         }
     }
 
-    fn with_featured(mut c: Catalog, names: &[&str]) -> Catalog {
-        c.featured = Some(names.iter().map(|s| (*s).to_owned()).collect());
-        c
-    }
-
-    fn with_profile(mut c: Catalog, p: Recommendation) -> Catalog {
-        c.recommended.push(p);
+    fn with_profile(mut c: Catalog, p: Profile) -> Catalog {
+        c.profiles.push(p);
         c
     }
 
@@ -671,16 +696,14 @@ mod tests {
         assert_eq!(latency.sched(), Some("scx_eevdf"));
         assert_eq!(latency.args, ["--slice-us", "1600"]);
         assert!(c.has_custom_profiles());
-        // `recommended` stays "a plain profile names it", as the
-        // listing marks it; `profiled` is any profile.
-        assert!(c.is_recommended("scx_eevdf"));
-        assert!(!c.is_recommended("scx_layered"));
+        // A plain profile names its scheduler; `profiled` is any profile.
+        assert!(c.has_plain_profile("scx_eevdf"));
+        assert!(!c.has_plain_profile("scx_layered"));
         assert!(c.is_profiled("scx_layered"));
         assert!(!c.is_profiled("scx_cosmos"));
-        // Featured is derived from the plain profiles when absent, so
-        // the hidden scheduler behind a custom profile is not featured.
-        assert_eq!(c.featured(), ["scx_eevdf"]);
-        assert_eq!(c.tier("scx_eevdf"), Tier::Stable);
+        // A profile says nothing about a scheduler's tier: that is the
+        // stable categories' and the experimental list's to say.
+        assert_eq!(c.tier("scx_eevdf"), Tier::Unknown);
         assert_eq!(c.tier("scx_layered"), Tier::Unknown);
         assert_eq!(Catalog::parse(&c.render().unwrap()).unwrap(), c);
         assert!(!catalog(&["default"], &[]).has_custom_profiles());
@@ -757,58 +780,50 @@ mod tests {
 
     #[test]
     fn featured_is_upstreams_list_and_counts_as_stable() {
-        let c = with_stable(
-            with_experimental(
-                with_featured(
-                    catalog(&["default", "scx_cosmos"], &["scx_layered"]),
-                    &["scx_lavd", "scx_cosmos"],
-                ),
-                &["scx_flow"],
-            ),
-            &["scx_bpfland"],
+        let c = Catalog::parse(
+            r#"{"version":2,"recommended":[{"id":"default","label":"D"},
+                {"id":"scx_cosmos","label":"Cosmos"}],
+            "featured":["scx_lavd","scx_cosmos"],"hidden":["scx_layered"],
+            "stable":["scx_bpfland"],"experimental":["scx_flow"]}"#,
+        )
+        .unwrap();
+        // Featured and stable are read into one category, by name: the
+        // order `featured` gave them ranked them, and the current form
+        // ranks nothing.
+        assert_eq!(
+            c.stable,
+            [Category {
+                id: "stable".into(),
+                label: "Stable".into(),
+                description: String::new(),
+                schedulers: vec!["scx_bpfland".into(), "scx_cosmos".into(), "scx_lavd".into()],
+            }]
         );
-        c.validate().unwrap();
-        assert_eq!(c.featured(), ["scx_lavd", "scx_cosmos"]);
-        assert!(c.is_featured("scx_lavd"));
         assert_eq!(c.tier("scx_lavd"), Tier::Stable);
         assert_eq!(c.tier("scx_bpfland"), Tier::Stable);
         // Written explicitly, the list is what it says: a plain
         // profile's scheduler left out of it is not featured, and its
         // tier is whatever the other lists say.
-        let c2 = with_featured(catalog(&["default", "scx_cosmos"], &[]), &["scx_lavd"]);
-        c2.validate().unwrap();
-        assert!(!c2.is_featured("scx_cosmos"));
+        let c2 = Catalog::parse(
+            r#"{"version":2,"recommended":[{"id":"default","label":"D"},
+                {"id":"scx_cosmos","label":"Cosmos"}],"featured":["scx_lavd"]}"#,
+        )
+        .unwrap();
         assert_eq!(c2.tier("scx_cosmos"), Tier::Unknown);
         // Names, unique, and in one tier list only.
         for (what, bad) in [
-            (
-                "not a name",
-                with_featured(catalog(&["default"], &[]), &["lavd"]),
-            ),
-            (
-                "twice",
-                with_featured(catalog(&["default"], &[]), &["scx_lavd", "scx_lavd"]),
-            ),
-            (
-                "hidden",
-                with_featured(catalog(&["default"], &["scx_lavd"]), &["scx_lavd"]),
-            ),
-            (
-                "stable",
-                with_stable(
-                    with_featured(catalog(&["default"], &[]), &["scx_lavd"]),
-                    &["scx_lavd"],
-                ),
-            ),
+            ("not a name", r#""featured":["lavd"]"#),
+            ("twice", r#""featured":["scx_lavd","scx_lavd"]"#),
+            ("hidden", r#""featured":["scx_lavd"],"hidden":["scx_lavd"]"#),
+            ("stable", r#""featured":["scx_lavd"],"stable":["scx_lavd"]"#),
             (
                 "experimental",
-                with_experimental(
-                    with_featured(catalog(&["default"], &[]), &["scx_lavd"]),
-                    &["scx_lavd"],
-                ),
+                r#""featured":["scx_lavd"],"experimental":["scx_lavd"]"#,
             ),
         ] {
-            assert!(bad.validate().is_err(), "{what}");
+            let text =
+                format!(r#"{{"version":2,"recommended":[{{"id":"default","label":"D"}}],{bad}}}"#);
+            assert!(Catalog::parse(&text).is_err(), "{what}");
         }
         assert_eq!(Catalog::parse(&c.render().unwrap()).unwrap(), c);
     }
@@ -818,38 +833,52 @@ mod tests {
     /// file, where that overlap was the norm, is read as it was.
     #[test]
     fn a_derived_featured_list_is_held_to_the_same_rule_in_version_2() {
-        let overlap = with_stable(catalog(&["default", "scx_cosmos"], &[]), &["scx_cosmos"]);
-        let err = overlap.validate().unwrap_err();
-        assert!(err.to_string().contains("featured"), "{err:#}");
-        let mut v1 = overlap.clone();
-        v1.version = 1;
-        v1.validate().unwrap();
+        let overlap = |version: u32| {
+            format!(
+                r#"{{"version":{version},"recommended":[{{"id":"default","label":"D"}},
+                    {{"id":"scx_cosmos","label":"C"}}],"stable":["scx_cosmos"]}}"#
+            )
+        };
+        let err = Catalog::parse(&overlap(2)).unwrap_err();
+        assert!(format!("{err:#}").contains("featured"), "{err:#}");
+        let v1 = Catalog::parse(&overlap(1)).unwrap();
         assert_eq!(v1.tier("scx_cosmos"), Tier::Stable);
         // The same under the written form, so the two agree.
-        assert!(with_featured(overlap, &["scx_cosmos"]).validate().is_err());
-        with_stable(catalog(&["default", "scx_cosmos"], &[]), &["scx_bpfland"])
-            .validate()
-            .unwrap();
+        assert!(
+            Catalog::parse(
+                &overlap(2).replace(r#""stable""#, r#""featured":["scx_cosmos"],"stable""#)
+            )
+            .is_err()
+        );
+        Catalog::parse(&overlap(2).replace(r#"["scx_cosmos"]}"#, r#"["scx_bpfland"]}"#)).unwrap();
     }
 
-    /// Version 1 files load unchanged, and stay version 1: the new
-    /// keys make a file version 2, so that an older tool reports an
-    /// unsupported version rather than an unknown key.
+    /// Version 1 files load, and what version 2 added makes a file
+    /// version 2, so that an older tool reports an unsupported version
+    /// rather than an unknown key.
     #[test]
     fn version_1_loads_and_cannot_use_what_is_new_in_2() {
-        let mut v1 = catalog(&["default", "scx_cosmos"], &[]);
-        v1.version = 1;
-        v1.validate().unwrap();
-        assert_eq!(v1.featured(), ["scx_cosmos"]);
+        let v1 = Catalog::parse(
+            r#"{"version":1,"recommended":[{"id":"default","label":"D"},
+                {"id":"scx_cosmos","label":"C"}]}"#,
+        )
+        .unwrap();
+        // Its plain profiles were its featured schedulers, so stable.
+        assert_eq!(v1.tier("scx_cosmos"), Tier::Stable);
         for (what, bad) in [
-            ("featured", with_featured(v1.clone(), &["scx_cosmos"])),
+            (
+                "featured",
+                r#"{"version":1,"recommended":[{"id":"default","label":"D"},
+                    {"id":"scx_cosmos","label":"C"}],"featured":["scx_cosmos"]}"#,
+            ),
             (
                 "custom profile",
-                with_profile(v1.clone(), profile("latency", "scx_cosmos", &["-v"])),
+                r#"{"version":1,"recommended":[{"id":"default","label":"D"},
+                    {"id":"latency","label":"L","sched":"scx_cosmos","args":["-v"]}]}"#,
             ),
         ] {
-            let err = bad.validate().unwrap_err();
-            assert!(err.to_string().contains("version 1"), "{what}: {err:#}");
+            let err = Catalog::parse(bad).unwrap_err();
+            assert!(format!("{err:#}").contains("version 1"), "{what}: {err:#}");
         }
         let text = r#"{"version":1,"recommended":[{"id":"default","label":"D"}],
             "featured":["scx_cosmos"]}"#;
@@ -886,13 +915,64 @@ mod tests {
         }
     }
 
+    /// The catalog that 1.1.5 shipped, which is what an override copied
+    /// from it holds: its profiles stay what it offered, its featured
+    /// and stable schedulers are one category by name, and its hidden
+    /// ones stay hidden, out of the other lists. Written back, it is a
+    /// version 3 file.
+    #[test]
+    fn the_catalog_shipped_in_1_1_5_reads_in_this_form() {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("fixtures/catalog/valid/version-2-shipped.json");
+        let catalog = Catalog::parse(&fs::read_to_string(path).unwrap()).unwrap();
+        assert_eq!(catalog.version, FORMAT_VERSION);
+        assert_eq!(
+            catalog
+                .profiles
+                .iter()
+                .map(|p| p.id.as_str())
+                .collect::<Vec<_>>(),
+            ["default", "scx_cosmos", "scx_lavd", "scx_eevdf", "scx_cake"]
+        );
+        assert_eq!(catalog.stable.len(), 1);
+        assert_eq!(
+            catalog.stable[0].schedulers,
+            [
+                "scx_beerland",
+                "scx_bpfland",
+                "scx_cake",
+                "scx_cosmos",
+                "scx_eevdf",
+                "scx_flash",
+                "scx_lavd",
+                "scx_p2dq",
+                "scx_pandemonium",
+                "scx_rusty"
+            ]
+        );
+        assert_eq!(
+            catalog.hidden,
+            ["scx_layered", "scx_mitosis", "scx_nitosis"]
+        );
+        assert_eq!(catalog.tier("scx_nitosis"), Tier::Unknown);
+        assert!(catalog.descriptions.is_empty());
+        let text = catalog.render().unwrap();
+        assert!(text.contains("\"version\": 3"), "{text}");
+        assert_eq!(Catalog::parse(&text).unwrap(), catalog);
+    }
+
     fn with_experimental(mut c: Catalog, names: &[&str]) -> Catalog {
         c.experimental = names.iter().map(|s| (*s).to_owned()).collect();
         c
     }
 
     fn with_stable(mut c: Catalog, names: &[&str]) -> Catalog {
-        c.stable = names.iter().map(|s| (*s).to_owned()).collect();
+        c.stable = vec![Category {
+            id: "general".into(),
+            label: "General".into(),
+            description: String::new(),
+            schedulers: names.iter().map(|s| (*s).to_owned()).collect(),
+        }];
         c
     }
 
@@ -908,8 +988,8 @@ mod tests {
         c.validate().unwrap();
         assert_eq!(
             c.tier("scx_cosmos"),
-            Tier::Stable,
-            "recommended counts as stable"
+            Tier::Unknown,
+            "a profile is not a tier"
         );
         assert_eq!(c.tier("scx_bpfland"), Tier::Stable);
         assert_eq!(c.tier("scx_flow"), Tier::Experimental);
@@ -926,7 +1006,7 @@ mod tests {
         let err = with_stable(catalog(&["default"], &[]), &["scx_bpfland", "scx_bpfland"])
             .validate()
             .unwrap_err();
-        assert!(err.to_string().contains("more than once"));
+        assert!(format!("{err:#}").contains("more than once"), "{err:#}");
         let err = with_stable(
             with_experimental(catalog(&["default"], &[]), &["scx_flow"]),
             &["scx_flow"],
@@ -937,16 +1017,26 @@ mod tests {
     }
 
     #[test]
-    fn experimental_entries_are_names_unique_and_not_recommended() {
+    fn experimental_entries_are_names_unique_and_not_hidden() {
         let c = with_experimental(
             catalog(&["default", "scx_cosmos"], &["scx_nitosis"]),
-            &["scx_flow", "scx_nitosis"],
+            &["scx_flow"],
         );
         c.validate().unwrap();
         assert_eq!(c.tier("scx_flow"), Tier::Experimental);
-        assert_eq!(c.tier("scx_cosmos"), Tier::Stable);
-        // Hidden and experimental may overlap (nitosis is both); a
-        // recommended scheduler is stable by definition.
+        // A hidden scheduler has no other place, so it is not
+        // experimental as well; a plain profile's may be, since a
+        // profile is the catalog author's offer, not a tier.
+        let err = with_experimental(catalog(&["default"], &["scx_nitosis"]), &["scx_nitosis"])
+            .validate()
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("both experimental and hidden"),
+            "{err:#}"
+        );
+        with_experimental(catalog(&["default", "scx_flow"], &[]), &["scx_flow"])
+            .validate()
+            .unwrap();
         for bad in ["default", "flow", "/usr/bin/scx_flow"] {
             assert!(
                 with_experimental(catalog(&["default"], &[]), &[bad])
@@ -959,13 +1049,6 @@ mod tests {
             .validate()
             .unwrap_err();
         assert!(err.to_string().contains("more than once"));
-        let err = with_experimental(catalog(&["default", "scx_flow"], &[]), &["scx_flow"])
-            .validate()
-            .unwrap_err();
-        assert!(
-            err.to_string()
-                .contains("both recommended and experimental")
-        );
         // Round trip keeps the field; it may be left out.
         assert_eq!(Catalog::parse(&c.render().unwrap()).unwrap(), c);
     }
@@ -977,8 +1060,8 @@ mod tests {
         assert_eq!(Catalog::parse(&text).unwrap(), c);
         assert_eq!(c.get("scx_lavd").unwrap().sched(), Some("scx_lavd"));
         assert_eq!(c.get("default").unwrap().sched(), None);
-        assert!(c.is_recommended("scx_cosmos"));
-        assert!(!c.is_recommended("scx_bpfland"));
+        assert!(c.has_plain_profile("scx_cosmos"));
+        assert!(!c.has_plain_profile("scx_bpfland"));
         assert!(c.is_hidden("scx_layered"));
         assert!(!c.is_hidden("scx_cosmos"));
     }
@@ -1043,6 +1126,22 @@ mod tests {
             .validate()
             .unwrap_err();
         assert!(err.to_string().contains("both"));
+    }
+
+    #[test]
+    fn descriptions_are_one_bounded_line_on_a_listed_scheduler() {
+        let with = |text: &str| {
+            Catalog::parse(&format!(
+                r#"{{"version":3,"profiles":[{{"id":"default","label":"D"}}],
+                    "experimental":["scx_flow"],"descriptions":{{"scx_flow":{}}}}}"#,
+                serde_json::to_string(text).unwrap()
+            ))
+        };
+        with("Orders tasks by virtual deadline.").unwrap();
+        with(&"ż".repeat(256)).unwrap();
+        for bad in ["", &"x".repeat(257), "two\nlines"] {
+            assert!(with(bad).is_err(), "{bad:?}");
+        }
     }
 
     #[test]
@@ -1151,7 +1250,7 @@ mod tests {
         .unwrap();
         let loaded = load_file(&path).unwrap();
         assert_eq!(
-            (loaded.source.as_path(), loaded.catalog.recommended.len()),
+            (loaded.source.as_path(), loaded.catalog.profiles.len()),
             (path.as_path(), 2)
         );
         assert!(load_file(&dir.path().join("absent.json")).is_err());

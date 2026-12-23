@@ -106,7 +106,7 @@ impl Input {
 /// Which screen is shown.
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum View {
-    Recommended,
+    Profiles,
     All,
     Logs,
 }
@@ -175,8 +175,8 @@ impl App {
             all_warned: false,
             message: None,
             last_action: None,
-            view: View::Recommended,
-            logs_from: View::Recommended,
+            view: View::Profiles,
+            logs_from: View::Profiles,
             log_previous_boot: false,
             log_lines: Vec::new(),
             log_scroll: 0,
@@ -190,10 +190,8 @@ impl App {
         self.backend.label()
     }
 
-    pub fn recommended(&self) -> &[Pick] {
-        self.listing
-            .as_ref()
-            .map_or(&[], |l| l.recommended.as_slice())
+    pub fn profiles(&self) -> &[Pick] {
+        self.listing.as_ref().map_or(&[], |l| l.profiles.as_slice())
     }
 
     pub fn all(&self) -> &[Installed] {
@@ -201,7 +199,7 @@ impl App {
     }
 
     pub fn selected_pick(&self) -> Option<&Pick> {
-        self.recommended().get(self.selected)
+        self.profiles().get(self.selected)
     }
 
     pub fn selected_scheduler(&self) -> Option<&Installed> {
@@ -220,6 +218,7 @@ impl App {
                 primed = true;
                 self.refresh();
                 self.sync_selection_to_running();
+                self.open_first_view();
                 self.start_watching();
                 last_refresh = Instant::now();
                 continue;
@@ -349,7 +348,7 @@ scxtop, or your distro's scx tools package)",
             return;
         }
         match self.view {
-            View::Recommended => self.on_key_recommended(key),
+            View::Profiles => self.on_key_profiles(key),
             View::All => self.on_key_all(key),
             View::Logs => self.on_key_logs(key),
         }
@@ -384,7 +383,7 @@ scxtop, or your distro's scx tools package)",
         }
     }
 
-    fn on_key_recommended(&mut self, key: KeyEvent) {
+    fn on_key_profiles(&mut self, key: KeyEvent) {
         match key.code {
             KeyCode::Char('q') | KeyCode::Esc => self.should_quit = true,
             KeyCode::Char('l') => self.open_logs(),
@@ -395,10 +394,10 @@ scxtop, or your distro's scx tools package)",
                 }
             }
             KeyCode::Down | KeyCode::Char('j') => {
-                self.selected = step(self.selected, self.recommended().len(), true);
+                self.selected = step(self.selected, self.profiles().len(), true);
             }
             KeyCode::Up | KeyCode::Char('k') => {
-                self.selected = step(self.selected, self.recommended().len(), false);
+                self.selected = step(self.selected, self.profiles().len(), false);
             }
             KeyCode::Enter => self.start_selected_pick(),
             KeyCode::Char('s') => self.stop_running(),
@@ -415,7 +414,7 @@ scxtop, or your distro's scx tools package)",
     fn on_key_all(&mut self, key: KeyEvent) {
         match key.code {
             KeyCode::Char('q') | KeyCode::Esc | KeyCode::Char('A') => {
-                self.view = View::Recommended;
+                self.view = View::Profiles;
             }
             KeyCode::Char('l') => self.open_logs(),
             KeyCode::Char('t') => {
@@ -472,13 +471,23 @@ scxtop, or your distro's scx tools package)",
         }
     }
 
+    /// With `default` as the only profile, the profiles view offers
+    /// nothing to pick, so the full list is the one shown first.
+    fn open_first_view(&mut self) {
+        if let [only] = self.profiles()
+            && only.id == DEFAULT_ID
+        {
+            self.open_all();
+        }
+    }
+
     fn open_all(&mut self) {
         self.view = View::All;
         if !self.all_warned {
             self.all_warned = true;
             self.info(
                 "all schedulers: one unsuited to the workload can perform worse than the \
-kernel's default; the recommended ones are marked",
+kernel's default",
             );
         }
     }
@@ -527,10 +536,10 @@ kernel's default; the recommended ones are marked",
         // `latency` lands on `latency`, not on the plain `scx_eevdf`
         // above it. With no such profile (a `run`), the plain one.
         let by_command = listing
-            .recommended
+            .profiles
             .iter()
             .position(|p| is_running_pick(listing, p));
-        let by_name = listing.recommended.iter().position(|p| p.id == name);
+        let by_name = listing.profiles.iter().position(|p| p.id == name);
         if let Some(idx) = by_command.or(by_name) {
             self.selected = idx;
         }
@@ -551,7 +560,7 @@ kernel's default; the recommended ones are marked",
         true
     }
 
-    /// Enter in the recommended list: `scxcli start ID`. The same call
+    /// Enter in the profiles list: `scxcli start ID`. The same call
     /// whether the entry is stopped, failed or running something else;
     /// scxcli rewrites the file and restarts the unit either way.
     fn start_selected_pick(&mut self) {
@@ -605,11 +614,8 @@ decides what `start {}` runs, so start it from scxtui without --catalog",
                 let pick = self.selected_pick().map(|p| p.id.clone());
                 let sched = self.selected_scheduler().map(|s| s.name.clone());
                 self.selected = pick
-                    .and_then(|id| listing.recommended.iter().position(|p| p.id == id))
-                    .unwrap_or(
-                        self.selected
-                            .min(listing.recommended.len().saturating_sub(1)),
-                    );
+                    .and_then(|id| listing.profiles.iter().position(|p| p.id == id))
+                    .unwrap_or(self.selected.min(listing.profiles.len().saturating_sub(1)));
                 self.sched_selected = sched
                     .and_then(|name| listing.all.iter().position(|s| s.name == name))
                     .unwrap_or(self.sched_selected.min(listing.all.len().saturating_sub(1)));
@@ -736,7 +742,7 @@ pub fn is_selected(listing: &Listing, name: &str) -> bool {
                 && next.name() == name
                 && (next.args.is_empty()
                     || listing
-                        .recommended
+                        .profiles
                         .iter()
                         .any(|p| p.is_command(name, &next.args)))
         }
@@ -788,13 +794,13 @@ mod tests {
         }
     }
 
-    fn installed(name: &str, recommended: bool) -> Installed {
+    fn installed(name: &str) -> Installed {
         Installed {
             name: name.into(),
             path: format!("/usr/bin/{name}"),
-            recommended,
-            featured: recommended,
             tier: crate::model::Tier::Stable,
+            category: None,
+            description: String::new(),
         }
     }
 
@@ -803,16 +809,14 @@ mod tests {
             version: crate::model::OUTPUT_VERSION,
             source: "/usr/share/scx/catalog.json".into(),
             customized: false,
-            recommended: vec![
+            profiles: vec![
                 pick("default", true),
                 pick("scx_cosmos", true),
                 pick("scx_eevdf", false),
                 profile("latency", "scx_cosmos", &["--slice-us", "1600"]),
             ],
-            all: vec![
-                installed("scx_bpfland", false),
-                installed("scx_cosmos", true),
-            ],
+            categories: Vec::new(),
+            all: vec![installed("scx_bpfland"), installed("scx_cosmos")],
             config: Some("/etc/default/scx".into()),
             current: Current {
                 version: crate::model::OUTPUT_VERSION,
@@ -973,16 +977,16 @@ mod tests {
         app.on_key(key(KeyCode::Up));
         assert_eq!(app.selected_scheduler().unwrap().name, "scx_bpfland");
 
-        // Another catalog: eevdf moves to the top of the recommended
+        // Another catalog: eevdf moves to the top of the profiles
         // list, a new scheduler lands before bpfland in the full one.
         {
             let mut l = listing.borrow_mut();
-            l.recommended = vec![
+            l.profiles = vec![
                 pick("scx_eevdf", true),
                 pick("default", true),
                 pick("scx_cosmos", true),
             ];
-            l.all.insert(0, installed("scx_aaa", false));
+            l.all.insert(0, installed("scx_aaa"));
         }
         app.refresh();
         assert_eq!(app.selected_pick().unwrap().id, "scx_eevdf");
@@ -991,7 +995,7 @@ mod tests {
         // An entry that is gone: the cursor stays where it was, clamped.
         {
             let mut l = listing.borrow_mut();
-            l.recommended.retain(|p| p.id != "scx_eevdf");
+            l.profiles.retain(|p| p.id != "scx_eevdf");
             l.all.retain(|s| s.name != "scx_bpfland");
         }
         app.refresh();
@@ -1074,12 +1078,12 @@ mod tests {
         l.current.next.as_mut().unwrap().args = vec!["-v".into()];
         assert!(!is_selected(&l, "scx_cosmos"), "a run is not a selection");
         // A profile's options are a selection: of the profile in the
-        // recommended list, and of its scheduler in the full one.
+        // profiles list, and of its scheduler in the full one.
         l.current.next.as_mut().unwrap().args = vec!["--slice-us".into(), "1600".into()];
         assert!(is_selected(&l, "scx_cosmos"));
-        assert!(is_selected_pick(&l, &l.recommended[3]));
+        assert!(is_selected_pick(&l, &l.profiles[3]));
         assert!(
-            !is_selected_pick(&l, &l.recommended[1]),
+            !is_selected_pick(&l, &l.profiles[1]),
             "not the plain profile"
         );
         l.current.next.as_mut().unwrap().args.clear();
@@ -1106,9 +1110,9 @@ mod tests {
         app.sync_selection_to_running();
         assert_eq!(app.selected_pick().unwrap().id, "latency");
         let l = app.listing.as_ref().unwrap();
-        assert!(is_running_pick(l, &l.recommended[3]));
+        assert!(is_running_pick(l, &l.profiles[3]));
         assert!(
-            !is_running_pick(l, &l.recommended[1]),
+            !is_running_pick(l, &l.profiles[1]),
             "cosmos with defaults is not running"
         );
         assert!(
@@ -1125,7 +1129,7 @@ mod tests {
         app.sync_selection_to_running();
         assert_eq!(app.selected_pick().unwrap().id, "scx_cosmos");
         let l = app.listing.as_ref().unwrap();
-        assert!(l.recommended.iter().all(|p| !is_running_pick(l, p)));
+        assert!(l.profiles.iter().all(|p| !is_running_pick(l, p)));
     }
 
     /// With `--catalog`, Enter on a custom profile is refused, since
@@ -1186,6 +1190,21 @@ mod tests {
         assert!(app.args.is_none());
     }
 
+    /// The shipped catalog offers `default` alone, so scxtui opens on
+    /// the full list; a catalog with more profiles opens on them.
+    #[test]
+    fn the_full_list_opens_first_when_default_is_the_only_profile() {
+        let Harness {
+            mut app, listing, ..
+        } = app();
+        app.open_first_view();
+        assert_eq!(app.view, View::Profiles);
+        listing.borrow_mut().profiles.truncate(1);
+        app.refresh();
+        app.open_first_view();
+        assert_eq!(app.view, View::All);
+    }
+
     #[test]
     fn closing_the_logs_goes_back_to_the_list_they_were_opened_from() {
         let Harness { mut app, .. } = app();
@@ -1193,7 +1212,7 @@ mod tests {
             app.on_key(key(KeyCode::Char('l')));
             assert_eq!(app.view, View::Logs);
             app.on_key(key(close));
-            assert_eq!(app.view, View::Recommended);
+            assert_eq!(app.view, View::Profiles);
         }
         app.on_key(key(KeyCode::Char('A')));
         for close in [KeyCode::Esc, KeyCode::Char('q'), KeyCode::Char('l')] {
@@ -1204,7 +1223,7 @@ mod tests {
         }
         // Leaving the advanced list is still one key away.
         app.on_key(key(KeyCode::Esc));
-        assert_eq!(app.view, View::Recommended);
+        assert_eq!(app.view, View::Profiles);
         assert!(!app.should_quit);
     }
 
@@ -1312,7 +1331,7 @@ mod tests {
         assert!(app.pending_action.is_none());
 
         *broken.borrow_mut() = false;
-        listing.borrow_mut().recommended.truncate(1);
+        listing.borrow_mut().profiles.truncate(1);
         app.selected = 2;
         app.refresh();
         assert_eq!(app.selected, 0);
@@ -1328,7 +1347,7 @@ mod tests {
 
         let Harness { mut app, .. } = app();
         let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
-        for view in [View::Recommended, View::All, View::Logs] {
+        for view in [View::Profiles, View::All, View::Logs] {
             app.view = view;
             terminal.draw(|frame| ui::draw(frame, &mut app)).unwrap();
         }
@@ -1364,13 +1383,13 @@ mod tests {
             let tiered = |name: &str, tier| Installed {
                 name: name.into(),
                 path: format!("/usr/bin/{name}"),
-                recommended: false,
-                featured: false,
                 tier,
+                category: None,
+                description: String::new(),
             };
             l.all = vec![
-                installed("scx_cosmos", true),
-                installed("scx_rusty", false),
+                installed("scx_cosmos"),
+                installed("scx_rusty"),
                 tiered("scx_flow", crate::model::Tier::Experimental),
                 tiered("scx_mlfq", crate::model::Tier::Experimental),
                 tiered("scx_rake", crate::model::Tier::Unknown),

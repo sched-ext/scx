@@ -14,7 +14,7 @@
     "ops": "layered"
   },
   "expected": {
-    "version": 2,
+    "version": 3,
     "scheduler": "scx_layered",
     "unit": {
       "active": true,

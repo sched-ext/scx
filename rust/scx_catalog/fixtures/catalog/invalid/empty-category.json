@@ -1,0 +1,16 @@
+{
+  "version": 3,
+  "profiles": [
+    {
+      "id": "default",
+      "label": "D"
+    }
+  ],
+  "stable": [
+    {
+      "id": "gaming",
+      "label": "Gaming",
+      "schedulers": []
+    }
+  ]
+}

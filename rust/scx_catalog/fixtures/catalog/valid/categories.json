@@ -1,0 +1,43 @@
+{
+  "version": 3,
+  "profiles": [
+    {
+      "id": "default",
+      "label": "Default",
+      "description": "The kernel's own scheduler."
+    },
+    {
+      "id": "latency",
+      "label": "Low latency",
+      "description": "EEVDF with a short slice.",
+      "sched": "scx_eevdf",
+      "args": ["--slice-us", "1600"]
+    },
+    {
+      "id": "server-layered",
+      "label": "Server (layered)",
+      "description": "A hidden scheduler, with the configuration it needs.",
+      "sched": "scx_layered",
+      "args": ["--run-example"]
+    }
+  ],
+  "stable": [
+    {
+      "id": "gaming",
+      "label": "Gaming",
+      "description": "Specialized for games and other foreground interactive work.",
+      "schedulers": ["scx_lavd"]
+    },
+    {
+      "id": "general",
+      "label": "General",
+      "schedulers": ["scx_eevdf", "scx_bpfland"]
+    }
+  ],
+  "experimental": ["scx_flow"],
+  "hidden": ["scx_layered", "scx_nitosis"],
+  "descriptions": {
+    "scx_bpfland": "Prioritizes interactive tasks.",
+    "scx_flow": "Planista z kolejką na każdą pamięć podręczną."
+  }
+}
