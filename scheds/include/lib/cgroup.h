@@ -21,6 +21,12 @@ struct scx_cgroup_bw_config {
 	 * never throttled.
 	 */
 	u64		root_cgrp_id;
+
+	/*
+	 * The scheduler's ops.timeout_ms. 0 means 30 seconds, the kernel's
+	 * default and maximum. A throttle lasts at most a third of it.
+	 */
+	u32		timeout_ms;
 };
 
 /**
@@ -196,10 +202,10 @@ int scx_cgroup_bw_cancel(u64 taskc, u64 flags);
 	__hidden int scx_cgroup_bw_enqueue_cb(u64 ctx)				\
 	{									\
 		extern int eqcb(struct task_struct * __arg_trusted, u64);	\
-		task_ctx *taskc = (task_ctx *)ctx;				\
+		scx_task_cgroup_bw_t *taskc = (scx_task_cgroup_bw_t *)ctx;	\
 		struct task_struct *p = bpf_task_from_pid(taskc->pid);		\
 		if (p) {							\
-			eqcb(p, (u64)taskc);					\
+			eqcb(p, ctx);						\
 			bpf_task_release(p);					\
 		}								\
 		/*								\
@@ -279,6 +285,9 @@ int scx_cgroup_bw_dump(u64 cgrp_id, bool descendent, bool accurate, bool indent)
  *                billing cgroup; carried here and billed on the next resolved
  *                call so no accounting is lost.
  * @last_llc_id:  LLC id for which @llcx_raw was cached.
+ * @pid:          The task's pid, stored when it is put aside so the enqueue
+ *                callback can look it up even after a non-leader execve()
+ *                changed it.
  */
 struct scx_task_cgroup_bw {
 	struct scx_task_common	common;		/* MUST be first */
@@ -288,6 +297,7 @@ struct scx_task_cgroup_bw {
 	u64			bill_gen;	/* cbw_bill_gen the cache was resolved against */
 	u64			pending_ns;	/* deferred consumed time, billed once resolved */
 	int			last_llc_id;
+	int			pid;
 };
 
 typedef struct scx_task_cgroup_bw __arena scx_task_cgroup_bw_t;

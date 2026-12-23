@@ -2413,7 +2413,6 @@ s32 BPF_STRUCT_OPS_SLEEPABLE(lavd_init_task, struct task_struct *p,
 	taskc->pinned_demand = 0;
 	WRITE_ONCE(taskc->queued_in_cpdom_id, LAVD_CPDOM_MAX_NR);
 	WRITE_ONCE(taskc->queued_on_cpu_id, -1);
-	taskc->pid = p->pid;
 	taskc->cgrp_id = args->cgroup->kn->id;
 
 	/* Per-CPU warmth is task+CPU private -- never inherit it. */
@@ -2999,6 +2998,7 @@ s32 BPF_STRUCT_OPS_SLEEPABLE(lavd_init)
 	if (enable_cpu_bw) {
 		struct scx_cgroup_bw_config bw_config = {
 			.verbose = verbose > 2,
+			.timeout_ms = watchdog_timeout_ms,
 		};
 		err = scx_cgroup_bw_lib_init(&bw_config);
 	}
