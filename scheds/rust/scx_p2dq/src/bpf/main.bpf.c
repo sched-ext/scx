@@ -785,7 +785,13 @@ static struct cpu_ctx *lookup_cpu_ctx(int cpu)
 
 static __always_inline bool cpu_is_online(s32 cpu)
 {
-	return cpu >= 0 && cpu < topo_config.nr_cpus && cpu_online[cpu];
+	/*
+	 * Mask the index as well as comparing it. The verifier can lose
+	 * the bounds of a compared index that the compiler spills and
+	 * reloads.
+	 */
+	return cpu >= 0 && cpu < topo_config.nr_cpus &&
+	       cpu_online[(u32)cpu & (MAX_CPUS - 1)];
 }
 
 struct {
@@ -815,7 +821,7 @@ static struct llc_ctx *lookup_cpu_llc_ctx(s32 cpu)
 		return NULL;
 	}
 
-	return lookup_llc_ctx(cpu_llc_ids[cpu]);
+	return lookup_llc_ctx(cpu_llc_ids[(u32)cpu & (MAX_CPUS - 1)]);
 }
 
 struct {
@@ -3235,6 +3241,14 @@ void BPF_STRUCT_OPS(p2dq_update_idle, s32 cpu, bool idle)
 	int priority;
 	u32 percent_idle;
 
+	/*
+	 * A CPU may become online after p2dq has restarted with a topology
+	 * that did not include it. It has no initialized cpu_ctx or llc_ctx,
+	 * so ignore its idle transition instead of aborting the scheduler.
+	 */
+	if (!cpu_is_online(cpu))
+		return;
+
 	idle_cpumask = scx_bpf_get_idle_cpumask();
 
 	percent_idle = idle_cpu_percent(idle_cpumask);
@@ -3512,9 +3526,9 @@ static int init_llc_nodes(void)
 	bpf_for(cpu, 0, topo_config.nr_cpus) {
 		if (!cpu_is_online(cpu))
 			continue;
-		llcx = lookup_llc_ctx(cpu_llc_ids[cpu]);
+		llcx = lookup_llc_ctx(cpu_llc_ids[(u32)cpu & (MAX_CPUS - 1)]);
 		if (!llcx) {
-			scx_bpf_error("No llc %llu for cpu %u", cpu_llc_ids[cpu], cpu);
+			scx_bpf_error("No llc %llu for cpu %u", cpu_llc_ids[(u32)cpu & (MAX_CPUS - 1)], cpu);
 			return -ENOENT;
 		}
 		llcx->node_id = cpu_node_ids[cpu];
@@ -3568,7 +3582,7 @@ static s32 init_cpu(int cpu)
 		return -ENOENT;
 
 	cpuc->id = cpu;
-	cpuc->llc_id = cpu_llc_ids[cpu];
+	cpuc->llc_id = cpu_llc_ids[(u32)cpu & (MAX_CPUS - 1)];
 	cpuc->node_id = cpu_node_ids[cpu];
 	cpuc->core_id = cpu_core_ids[cpu];
 	if (big_core_ids[cpu] == 1)
@@ -3585,7 +3599,7 @@ static s32 init_cpu(int cpu)
 
 	// copy for each cpu, doesn't matter if it gets overwritten.
 	llcx->nr_cpus += 1;
-	llcx->id = cpu_llc_ids[cpu];
+	llcx->id = cpu_llc_ids[(u32)cpu & (MAX_CPUS - 1)];
 	llcx->node_id = cpu_node_ids[cpu];
 	nodec->id = cpu_node_ids[cpu];
 	cpuc->mig_atq = llcx->mig_atq;
