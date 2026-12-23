@@ -106,6 +106,7 @@ enum consts_internal {
 	LAVD_RAVG_HALFLIFE_NS		= (128ULL * NSEC_PER_MSEC),
 
 	LAVD_SYS_STAT_INTERVAL_NS	= (10ULL * NSEC_PER_MSEC),
+	LAVD_SYS_STAT_INTERVAL_IDLE_NS	= (50ULL * NSEC_PER_MSEC),
 	LAVD_SYS_STAT_DECAY_TIMES	= ((2ULL * LAVD_TIME_ONE_SEC) / LAVD_SYS_STAT_INTERVAL_NS),
 
 	LAVD_CPU_UTIL_MAX_FOR_CPUPERF	= p2s(85), /* 85.0% */
@@ -117,6 +118,7 @@ enum consts_internal {
 
 	LAVD_CC_REQ_CAPACITY_HEADROOM	= p2s(25), /* 25%: inflate required capacity by 25% to handle sudden spikes */
 	LAVD_CC_PER_CPU_UTIL		= p2s(50), /* 50%: maximum per-CPU utilization */
+	LAVD_CC_PER_CPU_UTIL_PS		= p2s(75), /* 75%: tighter per-CPU packing in powersave mode to stay on LP islands */
 	LAVD_CC_UTIL_SPIKE		= p2s(90), /* When the CPU utilization is almost full (90%),
 						      it is likely that the actual utilization is even
 						      higher than that. */
