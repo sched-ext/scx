@@ -323,9 +323,20 @@ flags! {
         TTWU = 8,
         /// The waker is about to sleep.
         SYNC = 16,
-        /// The task is to stay on the CPU the wakeup runs on, the kernel's
-        /// WF_CURRENT_CPU.
-        CURRENT_CPU = 0x40,
+    }
+}
+
+impl WakeFlags {
+    /// Is the task to stay on the CPU the wakeup runs on, the kernel's
+    /// WF_CURRENT_CPU? The flag was 0x40 until v7.5 named it
+    /// SCX_WAKE_CURRENT_CPU.
+    #[inline(always)]
+    pub fn current_cpu(self) -> bool {
+        let bit = match crate::config::get(crate::config::WAKE_CURRENT_CPU) {
+            0 => 0x40,
+            bit => bit,
+        };
+        self.0 & bit != 0
     }
 }
 

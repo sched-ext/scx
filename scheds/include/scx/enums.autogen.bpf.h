@@ -109,6 +109,9 @@ const volatile u64 __SCX_KICK_PREEMPT_LAZY __weak;
 const volatile u64 __SCX_KICK_ALL_FLAGS __weak;
 #define SCX_KICK_ALL_FLAGS __SCX_KICK_ALL_FLAGS
 
+const volatile u64 __SCX_WAKE_CURRENT_CPU __weak;
+#define SCX_WAKE_CURRENT_CPU __SCX_WAKE_CURRENT_CPU
+
 const volatile u64 __SCX_ENQ_WAKEUP __weak;
 #define SCX_ENQ_WAKEUP __SCX_ENQ_WAKEUP
 
