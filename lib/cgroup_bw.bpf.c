@@ -394,13 +394,16 @@ static inline void cbw_freelist_push(u64 *head, void __arena *ptr)
  * reserves one spare set -- 1 cgx plus one llcx-with-BTQ per LLC -- during its
  * sleepable ops.cgroup_init(). cbw_nr_pending_reservations counts those
  * reservations; cbw_nr_free_{cgx,llcx} (declared with their free lists below)
- * count the objects currently parked on the lists. The invariant held at every
- * instant is
+ * count the objects currently parked on the lists. The invariant is
  *
  *     cbw_nr_free_cgx  >= cbw_nr_pending_reservations, and
  *     cbw_nr_free_llcx >= cbw_nr_pending_reservations * TOPO_NR(LLC),
  *
- * so a burst of concurrent materializations can never exhaust the reserve.
+ * counting only the reservations whose ops.cgroup_init() has returned and that
+ * no materialization is consuming: init raises the count before its spare is
+ * on the lists, and a materialization pops its spare before lowering the
+ * count. So a burst of concurrent materializations can never exhaust the
+ * reserve.
  *
  * Free-list discipline that makes the counters safe to act on: push the object
  * onto the list *before* incrementing the counter, and (atomically) decrement
@@ -473,28 +476,17 @@ static inline scx_cgroup_llc_ctx_t *cbw_alloc_llcx_sleepable(void)
 
 /*
  * Materialize (non-sleepable) allocation: claim a reserved llcx-with-BTQ, or
- * NULL when the reserve is empty. Never allocates. A rare BTQ-less spare (left
- * by a failed BTQ create) is discarded and the next tried.
+ * NULL when the reserve is empty. Never allocates.
  */
 static inline scx_cgroup_llc_ctx_t *cbw_alloc_llcx_atomic(void)
 {
-	scx_cgroup_llc_ctx_t *llcx;
+	if (cbw_claim_free(&cbw_nr_free_llcx, 0)) {
+		scx_cgroup_llc_ctx_t *llcx = cbw_freelist_pop(&cbw_llcx_free_head);
 
-	while (can_loop) {
-		if (!cbw_claim_free(&cbw_nr_free_llcx, 0))
-			return NULL;
-		llcx = cbw_freelist_pop(&cbw_llcx_free_head);
-		if (!llcx) {
-			/* Claimed a slot but the pop lost a CAS race; undo and bail. */
-			__sync_fetch_and_add(&cbw_nr_free_llcx, 1);
-			return NULL;
-		}
-		if (llcx->btq)
+		if (llcx)
 			return llcx;
-		/*
-		 * BTQ-less spare: its claim already removed it from the list, so
-		 * drop it (arena never frees) and try the next.
-		 */
+		/* Claimed a slot but the pop lost a CAS race; undo and bail. */
+		__sync_fetch_and_add(&cbw_nr_free_llcx, 1);
 	}
 	return NULL;
 }
@@ -579,22 +571,32 @@ static inline void cbw_free_cgx(scx_cgroup_ctx_t *cgx)
  * cbw_nr_free_* >= cbw_nr_pending invariant and later strand a correctly-
  * reserved cgroup; call scx_bpf_error() to eject. MUST run in a sleepable
  * context.
+ *
+ * @pending is the reservation count the caller got back when it published its
+ * own. A context-less cgroup that exits drops its reservation but leaves its
+ * spare on the free lists, so build only until the lists cover @pending.
+ * Running out of loop budget is as fatal as a failed allocation.
  */
-static void cbw_build_spare(void)
+static void cbw_build_spare(u64 pending)
 {
 	scx_cgroup_ctx_t *cgx;
 	scx_cgroup_llc_ctx_t *llcx;
-	int i;
 
-	cgx = scx_static_alloc(sizeof(*cgx), SCX_CACHELINE_SIZE);
-	if (!cgx) {
-		scx_bpf_error("cgroup_bw: failed to build spare cgx");
-		return;
+	while (READ_ONCE(cbw_nr_free_cgx) < pending) {
+		cgx = NULL;
+		if (can_loop)
+			cgx = scx_static_alloc(sizeof(*cgx), SCX_CACHELINE_SIZE);
+		if (!cgx) {
+			scx_bpf_error("cgroup_bw: failed to build spare cgx");
+			return;
+		}
+		cbw_free_cgx(cgx);
 	}
-	cbw_free_cgx(cgx);
 
-	bpf_for(i, 0, TOPO_NR(LLC)) {
-		llcx = scx_static_alloc(sizeof(*llcx), SCX_CACHELINE_SIZE);
+	while (READ_ONCE(cbw_nr_free_llcx) < pending * TOPO_NR(LLC)) {
+		llcx = NULL;
+		if (can_loop)
+			llcx = scx_static_alloc(sizeof(*llcx), SCX_CACHELINE_SIZE);
 		if (!llcx) {
 			scx_bpf_error("cgroup_bw: failed to build spare llcx");
 			return;
@@ -1077,7 +1079,11 @@ int __cbw_init_llcx_sleepable(struct cgroup *cgrp, scx_cgroup_ctx_t *cgx)
 			llcx->btq = (scx_atq_t *)scx_atq_create(false);
 			if (!llcx->btq) {
 				cbw_err("Fail to allocate a BTQ");
-				cbw_free_llcx(llcx);
+				/*
+				 * Orphan the llcx; arena never frees. On the
+				 * free list it would count towards the reserve,
+				 * but materialize cannot create its BTQ.
+				 */
 				llcx = NULL;
 			}
 		}
@@ -1539,6 +1545,7 @@ int scx_cgroup_bw_init(struct cgroup *cgrp __arg_trusted, struct scx_cgroup_init
 	struct cbw_cgrp_entry entry;
 	scx_cgroup_ctx_t *cgx;
 	u64 cgrp_id, quota_us;
+	s64 pending = 0;
 	bool is_root;
 	int ret;
 
@@ -1575,9 +1582,17 @@ int scx_cgroup_bw_init(struct cgroup *cgrp __arg_trusted, struct scx_cgroup_init
 	 * scx_cgroup_bw_exit() releases on context-absence alone. When
 	 * set_bandwidth is sleepable, materialize allocates on demand and
 	 * nothing is reserved.
+	 *
+	 * Keep the count as of this increment as the target for
+	 * cbw_build_spare(). A materialization pops its spare before it drops
+	 * its reservation, so one that dropped before this increment has
+	 * already lowered the free counts, and one that drops later is still
+	 * part of the target. Reading the count again while building could pair
+	 * a free count from before the pop with a count from after the drop, and
+	 * skip a spare that is needed.
 	 */
 	if (!bw_set_sleepable && !is_root)
-		__sync_fetch_and_add(&cbw_nr_pending_reservations, 1);
+		pending = __sync_fetch_and_add(&cbw_nr_pending_reservations, 1) + 1;
 
 	/*
 	 * Manage only cgroups that define a limit -- a finite cpu.max -- plus
@@ -1588,7 +1603,7 @@ int scx_cgroup_bw_init(struct cgroup *cgrp __arg_trusted, struct scx_cgroup_init
 	if (!is_root && args->bw_quota_us == CBW_RUNTUME_INF_RAW) {
 		/* Build the spare its reservation covers (non-sleepable path). */
 		if (!bw_set_sleepable)
-			cbw_build_spare();
+			cbw_build_spare(pending > 0 ? pending : 0);
 		return 0;
 	}
 

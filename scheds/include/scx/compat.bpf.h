@@ -318,6 +318,9 @@ static inline bool __COMPAT_is_enq_cpu_selected(u64 enq_flags)
 	(bpf_ksym_exists(scx_bpf_cgroup_nr_cpus) ?				\
 	 scx_bpf_cgroup_nr_cpus(cgrp) : scx_bpf_nr_cpu_ids())
 
+/* v7.5: Add SCX_WAKE_CURRENT_CPU. */
+#define __COMPAT_SCX_WAKE_CURRENT_CPU (SCX_WAKE_CURRENT_CPU ?: 0x40)
+
 /*
  * v6.18: Add a helper to retrieve the current task running on a CPU.
  *
