@@ -89,7 +89,7 @@ s32 BPF_STRUCT_OPS(mlfq_select_cpu, struct task_struct *p, s32 prev_cpu, u64 wak
 	/* The task starts a new activation, so it has not run yet. */
 	t->acc_runtime_ns = 0;
 	scx_bpf_task_set_dsq_vtime(p, mlfq_score_task(p, t));
-	scx_bpf_dsq_insert(p, SCX_DSQ_LOCAL, mlfq_calc_slice(t, cpu), 0);
+	scx_bpf_dsq_insert(p, SCX_DSQ_LOCAL, mlfq_calc_slice(t, cpu), SCX_ENQ_IMMED);
 	mlfq_stat_inc(MLFQ_STAT_DIRECT);
 	return cpu;
 }
