@@ -84,15 +84,15 @@ static u64 calc_delta_fair(const struct task_struct *p,
  */
 #define MIN_DL_WEIGHT	(NICE_0_WEIGHT / 4)
 
+static u64 dl_weight(u64 weight)
+{
+	return weight < MIN_DL_WEIGHT ? MIN_DL_WEIGHT : weight;
+}
+
 static u64 scale_by_dl_weight(const struct task_struct *p,
 			      const task_ctx_t *tctx, u64 value)
 {
-	u64 weight = task_weight(p, tctx);
-
-	if (weight < MIN_DL_WEIGHT)
-		weight = MIN_DL_WEIGHT;
-
-	return value * NICE_0_WEIGHT / weight;
+	return value * NICE_0_WEIGHT / dl_weight(task_weight(p, tctx));
 }
 
 /*
@@ -611,7 +611,8 @@ static void task_rescale(task_ctx_t *tctx, u64 w)
 
 	se->vlag = vdiv(se->vlag * (s64)old, w);
 	if (se->deadline && time_before(se->vruntime, se->deadline))
-		se->deadline = se->vruntime + (se->deadline - se->vruntime) * old / w;
+		se->deadline = se->vruntime + (se->deadline - se->vruntime) *
+			       dl_weight(old) / dl_weight(w);
 }
 
 /*
@@ -1165,6 +1166,7 @@ static void reweight_task(const struct task_struct *p, task_ctx_t *tctx,
 			  bool dequeued)
 {
 	u64 w, old = tctx->se.vw;
+	s64 limit;
 	s32 cid = scx_bpf_task_cid((struct task_struct *)p);
 
 	/*
@@ -1188,6 +1190,18 @@ static void reweight_task(const struct task_struct *p, task_ctx_t *tctx,
 	if (dequeued && tctx->se.vpack)
 		tctx->se.vlag = task_lag_at(p, tctx, tctx->se.vpack, scx_bpf_now());
 	task_rescale(tctx, w);
+
+	/*
+	 * The bound on the lag has a floor on the weight and grows less than
+	 * the lag does when the weight drops, see lag_limit(). Apply it again,
+	 * or a light task is placed so far ahead that it isn't eligible for
+	 * longer than the watchdog waits.
+	 */
+	limit = lag_limit(p, tctx);
+	if (tctx->se.vlag > limit)
+		tctx->se.vlag = limit;
+	else if (tctx->se.vlag < -limit)
+		tctx->se.vlag = -limit;
 
 	if (!dequeued || !old)
 		return;
