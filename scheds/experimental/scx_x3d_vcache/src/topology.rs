@@ -1,5 +1,7 @@
 use anyhow::{Context, Result, ensure};
-use std::{collections::BTreeMap, fs, path::Path};
+use std::{cmp::Reverse, collections::BTreeMap, fs, path::Path};
+
+pub const MAX_PHYS_PER_CCD: usize = 16;
 
 #[derive(Debug, PartialEq)]
 pub struct Topology {
@@ -7,6 +9,10 @@ pub struct Topology {
     pub ccd0: u64,
     pub ccd1: u64,
     pub physical: u64,
+    pub ccd0_phys_order: [u8; MAX_PHYS_PER_CCD],
+    pub ccd0_phys_cnt: u32,
+    pub ccd1_phys_order: [u8; MAX_PHYS_PER_CCD],
+    pub ccd1_phys_cnt: u32,
 }
 
 pub fn cpus(mut mask: u64) -> impl Iterator<Item = u32> {
@@ -69,6 +75,7 @@ struct Cpu {
     shared: u64,
     kib: u64,
     siblings: u64,
+    prefcore_rank: u32,
 }
 
 fn read(path: &Path) -> Result<String> {
@@ -79,11 +86,27 @@ fn read_cpu(root: &Path, cpu: u32) -> Result<Cpu> {
     let path = root.join(format!("cpu{cpu}"));
     let l3 = path.join("cache/index3");
     ensure!(read(&l3.join("level"))?.trim() == "3", "index3 is not L3");
+    let prefcore_rank = fs::read_to_string(path.join("cpufreq/amd_pstate_prefcore_ranking"))
+        .ok()
+        .and_then(|s| s.trim().parse::<u32>().ok())
+        .unwrap_or(0);
     Ok(Cpu {
         shared: cpu_list(&read(&l3.join("shared_cpu_list"))?)?,
         kib: cache_kib(&read(&l3.join("size"))?)?,
         siblings: cpu_list(&read(&path.join("topology/thread_siblings_list"))?)?,
+        prefcore_rank,
     })
+}
+
+fn build_phys_order(ccd_phys_mask: u64, ranks: &[u32; 64]) -> ([u8; MAX_PHYS_PER_CCD], u32) {
+    let mut list: Vec<u32> = cpus(ccd_phys_mask).collect();
+    list.sort_by_key(|&cpu| (Reverse(ranks[cpu as usize]), cpu));
+    let mut order = [0u8; MAX_PHYS_PER_CCD];
+    let cnt = list.len().min(MAX_PHYS_PER_CCD);
+    for (slot, &cpu) in order.iter_mut().zip(list.iter().take(cnt)) {
+        *slot = cpu as u8;
+    }
+    (order, cnt as u32)
 }
 
 impl Topology {
@@ -109,12 +132,14 @@ impl Topology {
         );
         let mut caches = BTreeMap::new();
         let mut siblings = [0; u64::BITS as usize];
+        let mut ranks = [0u32; u64::BITS as usize];
         let mut physical = 0;
         for cpu in cpus(online) {
             let Cpu {
                 shared,
                 kib,
                 siblings: threads,
+                prefcore_rank,
             } = read_cpu(cpu).with_context(|| format!("cpu{cpu}"))?;
             let bit = 1u64 << cpu;
             ensure!(
@@ -130,6 +155,7 @@ impl Topology {
                 "inconsistent L3 size on cpu{cpu}"
             );
             siblings[cpu as usize] = threads;
+            ranks[cpu as usize] = prefcore_rank;
             if threads.trailing_zeros() == cpu {
                 physical |= bit;
             }
@@ -154,11 +180,17 @@ impl Topology {
         );
         ensure!(a_kib != b_kib, "expected asymmetric L3 sizes");
         let (ccd0, ccd1) = if a_kib > b_kib { (a, b) } else { (b, a) };
+        let (ccd0_phys_order, ccd0_phys_cnt) = build_phys_order(ccd0 & physical, &ranks);
+        let (ccd1_phys_order, ccd1_phys_cnt) = build_phys_order(ccd1 & physical, &ranks);
         Ok(Self {
             online,
             ccd0,
             ccd1,
             physical,
+            ccd0_phys_order,
+            ccd0_phys_cnt,
+            ccd1_phys_order,
+            ccd1_phys_cnt,
         })
     }
 }
@@ -204,6 +236,7 @@ mod tests {
             shared,
             kib,
             siblings: shared,
+            prefcore_rank: 0,
         }
     }
 
@@ -243,6 +276,7 @@ mod tests {
                     shared: high,
                     kib: 98304,
                     siblings: high,
+                    prefcore_rank: 0,
                 },
                 _ => panic!("looked up absent CPU {cpu}"),
             })
@@ -254,7 +288,11 @@ mod tests {
                 online: mask,
                 ccd0: high,
                 ccd1: 5,
-                physical: high | 1
+                physical: high | 1,
+                ccd0_phys_order: [63, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+                ccd0_phys_cnt: 1,
+                ccd1_phys_order: [0; MAX_PHYS_PER_CCD],
+                ccd1_phys_cnt: 1,
             }
         );
         assert_eq!(t.cpu_limit(), 64);
@@ -272,6 +310,12 @@ mod tests {
                 shared,
                 kib,
                 siblings: 0x10001u64 << (cpu % 16),
+                prefcore_rank: match cpu {
+                    3 => 200,
+                    1 => 190,
+                    10 => 220,
+                    _ => 150,
+                },
             })
         })
         .unwrap();
@@ -279,6 +323,10 @@ mod tests {
             (t.ccd0, t.ccd1, t.physical, t.cpu_limit()),
             (0x00ff_00ff, 0xff00_ff00, 0xffff, 32)
         );
+        assert_eq!(t.ccd0_phys_cnt, 8);
+        assert_eq!(&t.ccd0_phys_order[..3], &[3, 1, 0]);
+        assert_eq!(t.ccd1_phys_cnt, 8);
+        assert_eq!(&t.ccd1_phys_order[..2], &[10, 8]);
     }
 
     #[test]

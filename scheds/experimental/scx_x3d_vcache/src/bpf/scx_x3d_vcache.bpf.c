@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0-only
-/* Dual-CCD X3D placement and service policy from scx_x3d_vcache v4.2. */
+/* Dual-CCD X3D placement and service policy for scx_x3d_vcache. */
 #include "vmlinux.h"
 #include <bpf/bpf_helpers.h>
 #include <bpf/bpf_tracing.h>
@@ -28,10 +28,18 @@ char _license[] SEC("license") = "GPL";
 #define ROUTE_STALE_NS         500000000ULL  /* 500 ms inactivity expires stale routing class */
 #define VCACHE_ACTIVE_TTL_NS   45000000ULL   /* 45 ms recency for active V-Cache owner */
 #define TICK_MIG_BACKOFF_NS    20000000ULL   /* 20 ms backoff prevents repeated tick thrash */
+#define TRIAL_RETRY_BACKOFF_NS 15000000ULL   /* 15 ms per-task backoff on busy global trial lease */
+#define PROBE_MIN_SLICE_NS     250000ULL     /* >=250 us sustained slice required to claim global probe lease */
+#define PROBE_MIN_DRAM_PER_MS  400ULL        /* >=400 DRAM fills/ms (~25 MB/s) required to claim probe lease */
+#define PMU_SKIP_BURST_NS      30000ULL      /* <30 us micro-bursters skip switch-time PMU reads (tick still samples) */
+#define VCACHE_TS_REFRESH_NS   2000000ULL    /* 2 ms debounce on shared vcache_active_last_ns write */
+#define WAKE_HINT_TTL_NS       250000ULL     /* 250 us single-use wakeup CCD hint lifetime */
+#define PF_KTHREAD_FLAG        0x00200000U
 #define SHORT_INTERACTIVE_NS   500000ULL     /* <500 us EWMA slice = sync/interactive waiter */
 #define FREQ_MIN_SLICE_NS      800000ULL     /* >=800 us sustained slice required for CLS_FREQ */
 #define ESCAPE_WAIT_NS         12000000ULL   /* 12 ms bounded rescue age */
 #define DSQ_SCAN_LIMIT         16            /* bounded eligible-waiter scan depth */
+#define MAX_CCD_PHYS           16
 
 /* Runtime configuration written by userspace loader via skeleton .rodata before load */
 const volatile u32 cfg_pmu_off   = 0;
@@ -39,6 +47,15 @@ const volatile u32 cfg_nr_cpus   = 0; /* highest possible ID + 1, including hole
 const volatile u64 cfg_ccd0_mask = 0;
 const volatile u64 cfg_ccd1_mask = 0;
 const volatile u64 cfg_phys_mask = 0;
+const volatile u32 cfg_ccd0_phys_cnt = 0;
+const volatile u32 cfg_ccd1_phys_cnt = 0;
+const volatile u8  cfg_ccd0_phys_order[MAX_CCD_PHYS] = {};
+const volatile u8  cfg_ccd1_phys_order[MAX_CCD_PHYS] = {};
+
+static __always_inline u64 read_u64_once(const volatile u64 *ptr)
+{
+	return *ptr;
+}
 
 static __always_inline bool is_ccd0(s32 cpu)
 {
@@ -162,10 +179,12 @@ struct {
 	__uint(max_entries, 1);
 } trial_map SEC(".maps");
 
-/* Shared low-write control/exit status with UNIFIED monotonic vtime_now */
+/* Shared low-write control/exit status with cache-line-isolated vtime_now */
 struct ctrl_state {
 	u64 vcache_active_last_ns;
+	u64 _pad0[7];
 	u64 vtime_now;
+	u64 _pad1[7];
 	u32 exit_fired;
 	s32 exit_kind;
 	s64 exit_code;
@@ -208,6 +227,11 @@ struct task_ctx {
 	u64 enq_ts_ns;
 	u64 slice_start_ns;
 	u64 last_tick_mig_ns;
+	u64 burst_ewma_ns;
+	u64 trial_backoff_until_ns;
+	u64 wake_hint_ts_ns;
+	u32 wake_hint_ccd;
+	u32 burst_init;
 	u32 was_queued;
 };
 
@@ -243,6 +267,33 @@ static __always_inline u64 ewma_upd(u64 old, u64 sample, bool initialized)
 	return (old * 3 + sample) >> 2;
 }
 
+static __always_inline void touch_vcache_active(struct ctrl_state *ctrl, u64 now)
+{
+	if (!ctrl)
+		return;
+	u64 prev = read_u64_once(&ctrl->vcache_active_last_ns);
+	if (prev == 0 || (now > prev && (now - prev) >= VCACHE_TS_REFRESH_NS))
+		ctrl->vcache_active_last_ns = now;
+}
+
+static __always_inline bool is_task_short_burst(const struct task_ctx *tctx)
+{
+	if (!tctx)
+		return true;
+	if (tctx->burst_init)
+		return tctx->burst_ewma_ns < SHORT_INTERACTIVE_NS;
+	return !tctx->ewma_init || tctx->ewma_ns < SHORT_INTERACTIVE_NS;
+}
+
+static __always_inline bool is_user_waker_ctx(void)
+{
+	if ((bpf_get_current_pid_tgid() >> 32) == 0)
+		return false;
+	struct task_struct *cur = bpf_get_current_task_btf();
+	if (!cur || (cur->flags & PF_KTHREAD_FLAG))
+		return false;
+	return true;
+}
 static __always_inline void clear_probe_state(struct task_ctx *tctx)
 {
 	tctx->ccd0_dwell_ns = 0;
@@ -385,7 +436,8 @@ static __always_inline bool trial_is_valid(u32 pid, u32 my_gen, u64 now)
 /*
  * Unified differential PMU sampler called from BOTH tp_btf/sched_switch AND fentry/scx_tick.
  */
-static __always_inline void sample_pmu_for_task(struct task_struct *tsk, u32 next_pid, bool from_tick)
+static __always_inline void sample_pmu_for_task(struct task_struct *tsk, struct task_struct *next,
+						u32 next_pid, bool from_tick)
 {
 	u32 zero = 0;
 	struct cpu_snap *snap = bpf_map_lookup_elem(&cpu_snaps, &zero);
@@ -394,8 +446,22 @@ static __always_inline void sample_pmu_for_task(struct task_struct *tsk, u32 nex
 	if (!snap || !ps || !ctrl)
 		return;
 
-	struct bpf_perf_event_value vl3 = {}, vd = {}, vi = {};
 	u64 now = bpf_ktime_get_ns();
+	bool need_prev = snap->valid && tsk && tsk->pid != 0 &&
+			 snap->pid == (u32)tsk->pid &&
+			 now > snap->ts_ns && (now - snap->ts_ns) > 40000ULL;
+	bool need_next = (next_pid != 0);
+	if (need_next && !from_tick && next) {
+		struct task_ctx *ntctx = bpf_task_storage_get(&task_ctxs, next, NULL, 0);
+		if (ntctx && ntctx->burst_init && ntctx->burst_ewma_ns < PMU_SKIP_BURST_NS)
+			need_next = false;
+	}
+	if (!need_prev && !need_next) {
+		snap->valid = 0;
+		return;
+	}
+
+	struct bpf_perf_event_value vl3 = {}, vd = {}, vi = {};
 	if (!read_pmu_full(&pmu_l3, &vl3) ||
 	    !read_pmu_full(&pmu_dram, &vd) ||
 	    !read_pmu_full(&pmu_inst, &vi)) {
@@ -404,7 +470,7 @@ static __always_inline void sample_pmu_for_task(struct task_struct *tsk, u32 nex
 		return;
 	}
 
-	if (snap->valid && tsk && tsk->pid != 0 && snap->pid == (u32)tsk->pid) {
+	if (need_prev) {
 		bool l3_ok   = (vl3.enabled >= snap->l3_en) && (vl3.running >= snap->l3_run) &&
 			       ((vl3.enabled - snap->l3_en) == (vl3.running - snap->l3_run)) &&
 			       (vl3.counter >= snap->l3);
@@ -471,7 +537,7 @@ static __always_inline void sample_pmu_for_task(struct task_struct *tsk, u32 nex
 					bool on_ccd0 = is_ccd0(cpu);
 
 					if (tctx->cls == CLS_VCACHE && on_ccd0)
-						ctrl->vcache_active_last_ns = now;
+						touch_vcache_active(ctrl, now);
 
 					if (tctx->ewma_inst >= 2000000ULL || tctx->total_samples >= 4) {
 						u64 tot_mem = tctx->ewma_l3 + tctx->ewma_dram;
@@ -519,9 +585,12 @@ static __always_inline void sample_pmu_for_task(struct task_struct *tsk, u32 nex
 
 							if (dram_pct >= 45ULL) {
 								bool cooldown_ok = (tctx->cls != CLS_POLLUTER) || phase_unlocked || cooldown_expired;
-								/* Require CCD0 eligibility BEFORE acquiring a probe trial! */
-								if (cooldown_ok && tctx->cls != CLS_VCACHE_PROBE &&
-								    tctx->cls != CLS_VCACHE && mask_allows_ccd(tsk, 0)) {
+								bool probe_worthy = (tctx->ewma_ns >= PROBE_MIN_SLICE_NS) &&
+									(tctx->ewma_dram * 1000000ULL >= PROBE_MIN_DRAM_PER_MS * tctx->ewma_ns);
+								/* Require sustained DRAM demand & CCD0 eligibility BEFORE acquiring a probe trial! */
+								if (cooldown_ok && probe_worthy && tctx->cls != CLS_VCACHE_PROBE &&
+								    tctx->cls != CLS_VCACHE && mask_allows_ccd(tsk, 0) &&
+								    now >= tctx->trial_backoff_until_ns) {
 									u32 new_gen = 0;
 									if (trial_acquire(pid, now, &new_gen)) {
 										clear_probe_state(tctx);
@@ -532,8 +601,11 @@ static __always_inline void sample_pmu_for_task(struct task_struct *tsk, u32 nex
 										tctx->low_rate_ccd1_ns = 0;
 										tctx->fast_polluter = 0;
 										tctx->my_trial_gen  = new_gen;
+										tctx->trial_backoff_until_ns = 0;
 										tctx->cls = CLS_VCACHE_PROBE;
 										ps->cls_probe++;
+									} else {
+										tctx->trial_backoff_until_ns = now + TRIAL_RETRY_BACKOFF_NS;
 									}
 								}
 							} else if (cooldown_expired) {
@@ -607,7 +679,7 @@ static __always_inline void sample_pmu_for_task(struct task_struct *tsk, u32 nex
 														tctx->cls = CLS_VCACHE;
 														ps->cls_vcache++;
 													}
-													ctrl->vcache_active_last_ns = now;
+													touch_vcache_active(ctrl, now);
 												}
 												clear_probe_state(tctx);
 											}
@@ -698,18 +770,22 @@ static __always_inline void sample_pmu_for_task(struct task_struct *tsk, u32 nex
 		}
 	}
 
-	snap->l3       = vl3.counter;
-	snap->l3_en    = vl3.enabled;
-	snap->l3_run   = vl3.running;
-	snap->dram     = vd.counter;
-	snap->dram_en  = vd.enabled;
-	snap->dram_run = vd.running;
-	snap->inst     = vi.counter;
-	snap->inst_en  = vi.enabled;
-	snap->inst_run = vi.running;
-	snap->ts_ns    = now;
-	snap->pid      = next_pid;
-	snap->valid    = 1;
+	if (need_next) {
+		snap->l3       = vl3.counter;
+		snap->l3_en    = vl3.enabled;
+		snap->l3_run   = vl3.running;
+		snap->dram     = vd.counter;
+		snap->dram_en  = vd.enabled;
+		snap->dram_run = vd.running;
+		snap->inst     = vi.counter;
+		snap->inst_en  = vi.enabled;
+		snap->inst_run = vi.running;
+		snap->ts_ns    = now;
+		snap->pid      = next_pid;
+		snap->valid    = 1;
+	} else {
+		snap->valid    = 0;
+	}
 }
 
 SEC("tp_btf/sched_switch")
@@ -717,7 +793,7 @@ int BPF_PROG(on_sched_switch, bool preempt, struct task_struct *prev,
 	     struct task_struct *next, unsigned int prev_state)
 {
 	u32 next_pid = next ? (u32)next->pid : 0;
-	sample_pmu_for_task(prev, next_pid, false);
+	sample_pmu_for_task(prev, next, next_pid, false);
 	return 0;
 }
 
@@ -727,15 +803,16 @@ int BPF_PROG(on_scx_tick)
 	struct task_struct *cur = bpf_get_current_task_btf();
 	if (!cur || cur->pid == 0)
 		return 0;
-	sample_pmu_for_task(cur, (u32)cur->pid, true);
+	sample_pmu_for_task(cur, cur, (u32)cur->pid, true);
 	return 0;
 }
 
 static __always_inline bool is_ccd0_active_vcache(struct ctrl_state *ctrl, u64 now)
 {
-	return ctrl && ctrl->vcache_active_last_ns != 0 &&
-	       now > ctrl->vcache_active_last_ns &&
-	       (now - ctrl->vcache_active_last_ns) < VCACHE_ACTIVE_TTL_NS;
+	if (!ctrl)
+		return false;
+	u64 last = read_u64_once(&ctrl->vcache_active_last_ns);
+	return last != 0 && now > last && (now - last) < VCACHE_ACTIVE_TTL_NS;
 }
 
 /* Expire stale routing & invalid probes AT USE before selecting target CCD */
@@ -749,7 +826,7 @@ static __always_inline u32 pick_target_ccd(struct task_struct *p, s32 prev_cpu,
 
 	struct task_ctx *tctx = bpf_task_storage_get(&task_ctxs, p, NULL, 0);
 	u32 prev_ccd = is_ccd0(prev_cpu) ? 0 : 1;
-	bool user_waker = is_wakeup && ((bpf_get_current_pid_tgid() >> 32) != 0);
+	bool user_waker = is_wakeup && is_user_waker_ctx();
 
 	if (tctx && tctx->cls != CLS_UNKNOWN) {
 		/* Expire stale routing label after ROUTE_STALE_NS without valid PMU samples */
@@ -783,6 +860,12 @@ static __always_inline u32 pick_target_ccd(struct task_struct *p, s32 prev_cpu,
 				ps->sync_wake_local++;
 			return wccd;
 		}
+		if (!is_wakeup && tctx && tctx->wake_hint_ts_ns != 0 &&
+		    now >= tctx->wake_hint_ts_ns && (now - tctx->wake_hint_ts_ns) <= WAKE_HINT_TTL_NS) {
+			u32 hccd = tctx->wake_hint_ccd;
+			tctx->wake_hint_ts_ns = 0;
+			return hccd;
+		}
 		return prev_ccd;
 	}
 
@@ -793,7 +876,7 @@ static __always_inline u32 pick_target_ccd(struct task_struct *p, s32 prev_cpu,
 	if (tctx->cls == CLS_VCACHE || tctx->cls == CLS_VCACHE_PROBE)
 		return 0;
 	if (tctx->cls == CLS_FREQ) {
-		if ((user_waker && tctx->ewma_ns < SHORT_INTERACTIVE_NS) ||
+		if ((user_waker && is_task_short_burst(tctx)) ||
 		    (is_wakeup && (wake_flags & SCX_WAKE_SYNC))) {
 			s32 wcpu = bpf_get_smp_processor_id();
 			struct pcpu_stats *ps = get_pstats();
@@ -807,6 +890,39 @@ static __always_inline u32 pick_target_ccd(struct task_struct *p, s32 prev_cpu,
 	return prev_ccd;
 }
 
+/* Try physical cores in CPPC golden-core preference order for a CCD */
+static __always_inline s32 find_idle_phys_ordered(struct task_struct *p, u32 ccd,
+						  const struct cpumask *smt_mask)
+{
+	u32 cnt = (ccd == 0) ? cfg_ccd0_phys_cnt : cfg_ccd1_phys_cnt;
+	if (cnt > 0) {
+		u32 i;
+		bpf_for(i, 0, MAX_CCD_PHYS) {
+			if (i >= cnt)
+				break;
+			u32 c = (ccd == 0) ? (u32)cfg_ccd0_phys_order[i] : (u32)cfg_ccd1_phys_order[i];
+			if (c < MAX_CPUS && c < cfg_nr_cpus &&
+			    bpf_cpumask_test_cpu((s32)c, p->cpus_ptr) &&
+			    bpf_cpumask_test_cpu((s32)c, smt_mask) &&
+			    scx_bpf_test_and_clear_cpu_idle((s32)c))
+				return (s32)c;
+		}
+		return -1;
+	}
+	u64 m = (ccd == 0) ? cfg_ccd0_mask : cfg_ccd1_mask;
+	s32 c;
+	bpf_for(c, 0, MAX_CPUS) {
+		if ((u32)c >= cfg_nr_cpus)
+			break;
+		if ((m & cfg_phys_mask & (1ULL << c)) &&
+		    bpf_cpumask_test_cpu(c, p->cpus_ptr) &&
+		    bpf_cpumask_test_cpu(c, smt_mask) &&
+		    scx_bpf_test_and_clear_cpu_idle(c))
+			return c;
+	}
+	return -1;
+}
+
 /* Whole-physical-cores-first across BOTH CCDs before SMT (short sync wakes stay same-LLC!) */
 static __always_inline s32 find_idle_cpu(struct task_struct *p, u32 target_ccd, s32 pref_cpu,
 					    bool block_spill_to_ccd0, bool prefer_same_llc)
@@ -816,6 +932,7 @@ static __always_inline s32 find_idle_cpu(struct task_struct *p, u32 target_ccd, 
 	s32 c, chosen = -1;
 	u64 tmask = (target_ccd == 0) ? cfg_ccd0_mask : cfg_ccd1_mask;
 	u64 omask = (target_ccd == 0) ? cfg_ccd1_mask : cfg_ccd0_mask;
+	u32 other_ccd = (target_ccd == 0) ? 1 : 0;
 	bool can_spill = !(block_spill_to_ccd0 && target_ccd == 1);
 
 	/* 1. Preferred CPU if on target CCD & whole physical core idle */
@@ -828,18 +945,10 @@ static __always_inline s32 find_idle_cpu(struct task_struct *p, u32 target_ccd, 
 		goto out;
 	}
 
-	/* 2. Whole idle physical core on target CCD */
-	bpf_for(c, 0, MAX_CPUS) {
-		if ((u32)c >= cfg_nr_cpus)
-			break;
-		if ((tmask & cfg_phys_mask & (1ULL << c)) &&
-		    bpf_cpumask_test_cpu(c, p->cpus_ptr) &&
-		    bpf_cpumask_test_cpu(c, smt_mask) &&
-		    scx_bpf_test_and_clear_cpu_idle((s32)c)) {
-			chosen = (s32)c;
-			goto out;
-		}
-	}
+	/* 2. Whole idle physical core on target CCD (CPPC golden-core order!) */
+	chosen = find_idle_phys_ordered(p, target_ccd, smt_mask);
+	if (chosen >= 0)
+		goto out;
 
 	/* 2b. Short task-to-task wakes try same-LLC SMT before crossing Infinity Fabric */
 	if (prefer_same_llc) {
@@ -856,19 +965,11 @@ static __always_inline s32 find_idle_cpu(struct task_struct *p, u32 target_ccd, 
 		}
 	}
 
-	/* 3. Whole idle physical core on OTHER CCD before SMT */
+	/* 3. Whole idle physical core on OTHER CCD before SMT (CPPC order!) */
 	if (can_spill) {
-		bpf_for(c, 0, MAX_CPUS) {
-			if ((u32)c >= cfg_nr_cpus)
-				break;
-			if ((omask & cfg_phys_mask & (1ULL << c)) &&
-			    bpf_cpumask_test_cpu(c, p->cpus_ptr) &&
-			    bpf_cpumask_test_cpu(c, smt_mask) &&
-			    scx_bpf_test_and_clear_cpu_idle((s32)c)) {
-				chosen = (s32)c;
-				goto out;
-			}
-		}
+		chosen = find_idle_phys_ordered(p, other_ccd, smt_mask);
+		if (chosen >= 0)
+			goto out;
 	}
 
 	/* 4. Any idle logical CPU on target CCD */
@@ -907,19 +1008,17 @@ out:
 	return chosen;
 }
 
-/* Unified monotonic vtime computation (zero cross-CCD drift + exact nice weights!) */
+/* Unified monotonic vtime computation (lockless READ_ONCE snapshot, zero cross-CCD RMW!) */
 static __always_inline u64 compute_vtime(struct task_struct *p, u64 enq_flags, bool is_short_wake)
 {
 	struct ctrl_state *ctrl = get_ctrl();
-	u64 vnow = ctrl ? __sync_fetch_and_add(&ctrl->vtime_now, 0) : 0;
+	u64 vnow = ctrl ? read_u64_once(&ctrl->vtime_now) : 0;
 	u64 vtime = p->scx.dsq_vtime;
 
 	if (is_short_wake) {
 		/* Interactive short sleeper gets 2-slice wakeup credit so it beats CPU hogs immediately */
 		u64 floor = (vnow > 2ULL * SLICE_NS) ? (vnow - 2ULL * SLICE_NS) : 0;
-		if (vtime == 0 || vtime < floor || vtime > floor)
-			vtime = floor;
-		return vtime;
+		return floor;
 	}
 
 	if (vtime == 0 || (enq_flags & SCX_ENQ_WAKEUP)) {
@@ -940,7 +1039,7 @@ static __always_inline void advance_vtime_monotonic(struct ctrl_state *ctrl, u64
 		return;
 	#pragma unroll
 	for (int i = 0; i < 4; i++) {
-		u64 cur = __sync_fetch_and_add(&ctrl->vtime_now, 0);
+		u64 cur = read_u64_once(&ctrl->vtime_now);
 		if (vt <= cur)
 			return;
 		if (__sync_val_compare_and_swap(&ctrl->vtime_now, cur, vt) == cur)
@@ -958,17 +1057,46 @@ s32 BPF_PROG(x3d_select_cpu, struct task_struct *p, s32 prev_cpu, u64 wake_flags
 	u32 target_ccd = pick_target_ccd(p, prev_cpu, wake_flags, true, now, &quar);
 	bool block_spill = (!cfg_pmu_off) && quar && is_ccd0_active_vcache(ctrl, now);
 	bool prefer_same_llc = false;
-	if (!cfg_pmu_off && !quar && ((bpf_get_current_pid_tgid() >> 32) != 0)) {
-		struct task_ctx *tctx = bpf_task_storage_get(&task_ctxs, p, NULL, 0);
-		if (!tctx || tctx->cls == CLS_UNKNOWN || tctx->ewma_ns < SHORT_INTERACTIVE_NS)
+	struct task_ctx *tctx = bpf_task_storage_get(&task_ctxs, p, NULL, 0);
+
+	/* L1d-hot zero-IPI same-core handoff when two short-burst user tasks sync-wake on target CCD */
+	if (!cfg_pmu_off && !quar && (wake_flags & SCX_WAKE_SYNC) && is_user_waker_ctx()) {
+		s32 wcpu = bpf_get_smp_processor_id();
+		u32 wccd = is_ccd0(wcpu) ? 0 : 1;
+		if (wccd == target_ccd &&
+		    bpf_cpumask_test_cpu(wcpu, p->cpus_ptr) &&
+		    scx_bpf_dsq_nr_queued(SCX_DSQ_LOCAL) == 0 &&
+		    is_task_short_burst(tctx)) {
+			struct task_struct *cur = bpf_get_current_task_btf();
+			struct task_ctx *ctctx = cur ? bpf_task_storage_get(&task_ctxs, cur, NULL, 0) : NULL;
+			if (ctctx && ctctx->burst_init && is_task_short_burst(ctctx)) {
+				if (tctx)
+					tctx->wake_hint_ts_ns = 0;
+				scx_bpf_dsq_insert(p, SCX_DSQ_LOCAL, SLICE_NS, 0);
+				if (ps) ps->direct_dispatches++;
+				return wcpu;
+			}
+		}
+	}
+
+	if (!cfg_pmu_off && !quar && (is_user_waker_ctx() || (wake_flags & SCX_WAKE_SYNC))) {
+		if (!tctx || tctx->cls == CLS_UNKNOWN || is_task_short_burst(tctx))
 			prefer_same_llc = true;
 	}
 
 	s32 cpu = find_idle_cpu(p, target_ccd, prev_cpu, block_spill, prefer_same_llc);
 	if (cpu >= 0) {
+		if (tctx)
+			tctx->wake_hint_ts_ns = 0;
 		scx_bpf_dsq_insert(p, SCX_DSQ_LOCAL, SLICE_NS, 0);
 		if (ps) ps->direct_dispatches++;
 		return cpu;
+	}
+
+	/* Preserve wakeup target CCD hint across fallback into x3d_enqueue() */
+	if (tctx) {
+		tctx->wake_hint_ccd = target_ccd;
+		tctx->wake_hint_ts_ns = now;
 	}
 
 	if (bpf_cpumask_test_cpu(prev_cpu, p->cpus_ptr))
@@ -1028,8 +1156,7 @@ void BPF_PROG(x3d_enqueue, struct task_struct *p, u64 enq_flags)
 		tctx->was_queued = 1;
 	}
 
-	bool is_short_wake = (enq_flags & SCX_ENQ_WAKEUP) && !quar &&
-			     (!tctx || tctx->ewma_ns < SHORT_INTERACTIVE_NS);
+	bool is_short_wake = (enq_flags & SCX_ENQ_WAKEUP) && !quar && is_task_short_burst(tctx);
 	u64 vtime = compute_vtime(p, enq_flags, is_short_wake);
 	if (target_ccd == 0) {
 		scx_bpf_dsq_insert_vtime(p, DSQ_CCD0, SLICE_NS, vtime, enq_flags);
@@ -1042,9 +1169,21 @@ void BPF_PROG(x3d_enqueue, struct task_struct *p, u64 enq_flags)
 		if (ps) ps->dsq1n_enq++;
 	}
 
-	/* Preempt running hog on prev_cpu when a short interactive sleeper wakes under contention */
-	if (is_short_wake && bpf_cpumask_test_cpu(prev_cpu, p->cpus_ptr)) {
-		scx_bpf_kick_cpu(prev_cpu, SCX_KICK_PREEMPT);
+	/* Preempt a running hog on target CCD when a short interactive sleeper wakes under contention */
+	if (is_short_wake) {
+		s32 kick_cpu = -1;
+		if (cur_ccd == target_ccd && bpf_cpumask_test_cpu(prev_cpu, p->cpus_ptr)) {
+			kick_cpu = prev_cpu;
+		} else {
+			u32 cnt = (target_ccd == 0) ? cfg_ccd0_phys_cnt : cfg_ccd1_phys_cnt;
+			if (cnt > 0) {
+				u32 cand = (target_ccd == 0) ? (u32)cfg_ccd0_phys_order[0] : (u32)cfg_ccd1_phys_order[0];
+				if (cand < MAX_CPUS && bpf_cpumask_test_cpu((s32)cand, p->cpus_ptr))
+					kick_cpu = (s32)cand;
+			}
+		}
+		if (kick_cpu >= 0)
+			scx_bpf_kick_cpu(kick_cpu, SCX_KICK_PREEMPT);
 	}
 }
 
@@ -1191,6 +1330,9 @@ void BPF_PROG(x3d_stopping, struct task_struct *p, bool runnable)
 				used = now - tctx->slice_start_ns;
 				if (used > 4ULL * SLICE_NS)
 					used = 4ULL * SLICE_NS;
+				/* Unconditional burst EWMA decoupled from PMU 40k-inst filter */
+				tctx->burst_ewma_ns = ewma_upd(tctx->burst_ewma_ns, used, tctx->burst_init != 0);
+				tctx->burst_init = 1;
 			}
 			tctx->slice_start_ns = 0;
 		}
@@ -1204,9 +1346,9 @@ void BPF_PROG(x3d_stopping, struct task_struct *p, bool runnable)
 	if (from_dsq) {
 		p->scx.dsq_vtime += delta;
 	} else {
-		/* Uncontended direct-dispatch: sync to unified clock so later migration has zero lead */
+		/* Lockless snapshot read: eliminates cross-CCD LOCK RMW on every direct-dispatch switch! */
 		struct ctrl_state *ctrl = get_ctrl();
-		u64 vnow = ctrl ? __sync_fetch_and_add(&ctrl->vtime_now, 0) : 0;
+		u64 vnow = ctrl ? read_u64_once(&ctrl->vtime_now) : 0;
 		p->scx.dsq_vtime = vnow + delta;
 	}
 }

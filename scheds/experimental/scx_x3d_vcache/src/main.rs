@@ -55,6 +55,10 @@ fn verify_config(config: &rodata, topo: &Topology, args: &Args) -> Result<()> {
             && config.cfg_ccd0_mask == topo.ccd0
             && config.cfg_ccd1_mask == topo.ccd1
             && config.cfg_phys_mask == topo.physical
+            && config.cfg_ccd0_phys_cnt == topo.ccd0_phys_cnt
+            && config.cfg_ccd1_phys_cnt == topo.ccd1_phys_cnt
+            && config.cfg_ccd0_phys_order == topo.ccd0_phys_order
+            && config.cfg_ccd1_phys_order == topo.ccd1_phys_order
             && config.cfg_pmu_off == u32::from(args.pmu_off()),
         "loaded BPF configuration differs from requested topology or mode"
     );
@@ -77,6 +81,10 @@ fn configure(
         cfg_ccd0_mask: topo.ccd0,
         cfg_ccd1_mask: topo.ccd1,
         cfg_phys_mask: topo.physical,
+        cfg_ccd0_phys_cnt: topo.ccd0_phys_cnt,
+        cfg_ccd1_phys_cnt: topo.ccd1_phys_cnt,
+        cfg_ccd0_phys_order: topo.ccd0_phys_order,
+        cfg_ccd1_phys_order: topo.ccd1_phys_order,
         cfg_pmu_off: args.pmu_off().into(),
     };
     open.struct_ops.x3d_vcache_ops_mut().hotplug_seq = sequence;
@@ -140,11 +148,13 @@ fn run(args: Args) -> Result<ExitCode> {
         .context("post-attach verification failed")?;
     if !args.quiet {
         println!(
-            "ATTACHED {OPS_NAME} nr_cpus={} ccd0={:#x} ccd1={:#x} phys={:#x} hp_seq={sequence} pmu_off={} no_pmu_open={}",
+            "ATTACHED {OPS_NAME} nr_cpus={} ccd0={:#x} ccd1={:#x} phys={:#x} ccd0_order={:?} ccd1_order={:?} hp_seq={sequence} pmu_off={} no_pmu_open={}",
             topo.online.count_ones(),
             topo.ccd0,
             topo.ccd1,
             topo.physical,
+            &topo.ccd0_phys_order[..topo.ccd0_phys_cnt as usize],
+            &topo.ccd1_phys_order[..topo.ccd1_phys_cnt as usize],
             u8::from(args.pmu_off()),
             u8::from(args.no_pmu_open)
         );
@@ -179,6 +189,10 @@ mod tests {
             ccd0: 1 << 63,
             ccd1: 1,
             physical: 1 | (1 << 63),
+            ccd0_phys_order: [63, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+            ccd0_phys_cnt: 1,
+            ccd1_phys_order: [0; 16],
+            ccd1_phys_cnt: 1,
         };
         configure(&mut open, &topo, &args, 42).unwrap();
         let ops = open.struct_ops.x3d_vcache_ops();
