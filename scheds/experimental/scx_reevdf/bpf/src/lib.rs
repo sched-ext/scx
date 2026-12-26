@@ -390,8 +390,12 @@ fn tick(task: &Task) {
             && let Some(weight) = cgroup::tick(&state, task_weight(task), now)
         {
             keep_charge(task, &state, cid, now, false);
-            pack::reweight_curr(&state, weight, now);
+            pack::reweight_curr(&state, lag_request(task), weight, now);
             keep_charge(task, &state, cid, now, false);
+            // The hrtick is still armed for the deadline at the old weight. A
+            // task that got lighter reaches the new one earlier, and what it
+            // runs past it is charged at the new weight.
+            hrtick::start_with_company(cid, now);
         }
         // Bring the bandwidth of its groups up to date and end its slice
         // if they have run out, entity_tick() asking
@@ -839,7 +843,7 @@ fn running(task: &Task) {
             && let Some(weight) = cgroup::member_weight(&state)
             && weight != state.joined_weight().get()
         {
-            pack::reweight(&state, weight, now);
+            pack::reweight(&state, lag_request(task), weight, now);
         }
         let weight = effective_weight(task, &state);
         pack::set_sched_idle(cid, cgroup::sched_idle(task, &state));

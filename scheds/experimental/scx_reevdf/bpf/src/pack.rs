@@ -25,8 +25,8 @@ use scx_rustsched::var::Var;
 use crate::{
     accounting::{
         advance, charge as fold, delay_debt, ineligible_vtime, join_delta, lag, lag_limit,
-        leave_delta, place as placed, protect_limit, protect_reweighted, reference_at as projected,
-        reference_before_join as projected_for, time_before, vdiv,
+        lag_reweighted, leave_delta, place as placed, protect_limit, protect_reweighted,
+        reference_at as projected, reference_before_join as projected_for, time_before,
     },
     cgroup, cid_table,
     taskctx::Context,
@@ -712,7 +712,7 @@ pub fn place(state: &Context, cid: Cid, limit: u64, nice: u64, now: u64, sleep: 
     // A lag taken at another weight keeps its service in real time,
     // reweight_entity(): vlag = vlag * old / weight.
     let owed = if old != 0 && old != weight {
-        vdiv(owed * old as i64, weight)
+        lag_reweighted(owed, old, weight, limit)
     } else {
         owed
     };
@@ -794,10 +794,11 @@ pub(crate) fn rebase(
 /// Take the member over to `weight`, the share its cgroup hierarchy now
 /// gives it: it leaves the pack's reference and joins again at the new
 /// weight with its lag carried over, reweight_eevdf(), as fair.c does on
-/// the tick through update_cfs_group(). The caller has charged it, and
-/// reissues its request at the new weight.
+/// the tick through update_cfs_group(). `limit` is the request the lag is
+/// bounded by, see lag_limit(). The caller has charged it, and reissues its
+/// request at the new weight.
 #[inline(always)]
-pub fn reweight(state: &Context, weight: u64, now: u64) {
+pub fn reweight(state: &Context, limit: u64, weight: u64, now: u64) {
     let member = state.member().get();
     let old = member_weight(member);
     if member == 0 || weight == 0 || old == weight {
@@ -806,7 +807,7 @@ pub fn reweight(state: &Context, weight: u64, now: u64) {
     let cid = member_cid(member);
     let reference = reference_at(Cid(cid.raw() as i32), now);
     let vtime = state.vtime().get();
-    let owed = vdiv(reference.wrapping_sub(vtime) as i64 * old as i64, weight);
+    let owed = lag_reweighted(reference.wrapping_sub(vtime) as i64, old, weight, limit);
     leave_pack(state, false);
     let target = reference.wrapping_sub(owed as u64);
     let mut request = state.request();
@@ -822,14 +823,14 @@ pub fn reweight(state: &Context, weight: u64, now: u64) {
 /// reweight() for the task running on its pack's CID, which takes what is
 /// left of its protection over to `weight` too.
 #[inline(always)]
-pub fn reweight_curr(state: &Context, weight: u64, now: u64) {
+pub fn reweight_curr(state: &Context, limit: u64, weight: u64, now: u64) {
     let member = state.member().get();
     if member == 0 || weight == 0 {
         return;
     }
     let cid = member_cid(member);
     let vtime = state.vtime().get();
-    reweight(state, weight, now);
+    reweight(state, limit, weight, now);
     pack(cid).curr_protect().set(protect_reweighted(
         pack(cid).curr_protect().get(),
         vtime,
