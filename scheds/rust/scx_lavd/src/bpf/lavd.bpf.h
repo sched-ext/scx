@@ -681,6 +681,7 @@ extern const volatile u64	xmig_min_gain_ns;
 extern const volatile u8	no_ovrflw_extend;
 
 extern volatile bool		reinit_cpumask_for_performance;
+extern volatile int		power_mode;
 extern volatile bool		no_preemption;
 extern volatile bool		ovrflw_counted_active;
 extern volatile bool		no_freq_scaling;
