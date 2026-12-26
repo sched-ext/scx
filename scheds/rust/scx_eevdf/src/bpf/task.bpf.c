@@ -309,7 +309,7 @@ void BPF_STRUCT_OPS(eevdf_running, struct task_struct *p)
 	 * joined at that share.
 	 */
 	if (tctx->gq && !placed)
-		task_h_refresh(tctx, now);
+		task_h_refresh(p, tctx, now);
 
 	/*
 	 * Publish what this cid is running. A task queued here later is
