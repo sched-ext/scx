@@ -383,28 +383,18 @@ impl CorePerformanceLayout {
                     .map(|c| c.identity.id),
             );
         } else if capacity_complete {
-            let max = cores
-                .iter()
-                .filter_map(|c| c.effective_capacity)
-                .max()
-                .unwrap_or(0);
-            let min = cores
-                .iter()
-                .filter_map(|c| c.effective_capacity)
-                .min()
-                .unwrap_or(0);
+            let max = cores.iter().filter_map(|c| c.capacity).max().unwrap_or(0);
+            let min = cores.iter().filter_map(|c| c.capacity).min().unwrap_or(0);
             if min > 0 && min < max {
                 let count: u64 = cores.iter().map(|c| c.identity.cpus.len() as u64).sum();
                 let total: u64 = cores
                     .iter()
-                    .map(|c| {
-                        u64::from(c.effective_capacity.unwrap()) * c.identity.cpus.len() as u64
-                    })
+                    .map(|c| u64::from(c.capacity.unwrap()) * c.identity.cpus.len() as u64)
                     .sum();
                 little_cores.extend(
                     cores
                         .iter()
-                        .filter(|c| u64::from(c.effective_capacity.unwrap()) * count < total)
+                        .filter(|c| u64::from(c.capacity.unwrap()) * count < total)
                         .map(|c| c.identity.id),
                 );
             }
@@ -1023,5 +1013,35 @@ mod tests {
         });
         assert_eq!(layout.little_cores, BTreeSet::from([1, 2]));
         assert_eq!(layout.rank_words(), vec![0b001, 0b110]);
+    }
+
+    #[test]
+    fn policy_cap_changes_rank_without_creating_hybrid_little_class() {
+        let ids = vec![
+            CoreIdentity {
+                id: 0,
+                package: 0,
+                llc: 0,
+                cpus: vec![0, 2],
+            },
+            CoreIdentity {
+                id: 1,
+                package: 0,
+                llc: 0,
+                cpus: vec![1, 3],
+            },
+        ];
+        let layout = read(ids, |cpu, key| match key {
+            "cpu_capacity" => Some(1024),
+            "cpufreq/cpuinfo_max_freq" => Some(5_000_000),
+            "cpufreq/scaling_max_freq" => Some(if cpu == 1 || cpu == 3 {
+                4_999_000
+            } else {
+                5_000_000
+            }),
+            _ => None,
+        });
+        assert!(layout.little_cores.is_empty());
+        assert_eq!(layout.rank_words(), vec![0b0101, 0b1010]);
     }
 }

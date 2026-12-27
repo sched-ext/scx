@@ -14,8 +14,11 @@ def main():
     bpf = bench.parent / "src" / "bpf"
     source = (bpf / "cake.bpf.c").read_text()
     callbacks = [
-        "cake_pool_pending_inc", "cake_pool_claim", "cake_pool_serve",
-        "cake_pool_unserved", "cake_pool_pending_dec", "cake_pool_tag",
+        "cake_multi_llc", "cake_wake_mark_set",
+        "cake_pool_pending_inc", "cake_pool_claim_slow", "cake_pool_claim",
+        "cake_pool_serve_recover", "cake_pool_serve_rollback", "cake_pool_serve",
+        "cake_pool_unserved_heal", "cake_pool_unserved", "cake_pool_pending_dec", "cake_pool_tag",
+        "cake_wake_mark_retire",
         "cake_pool_retire", "cake_pool_retire_task", "cake_pool_seen", "cake_pool_insert",
         "cake_quiescent", "cake_idle_interlock",
     ]
@@ -27,6 +30,7 @@ def main():
         binary = scratch / "pool_regressions"
         subprocess.run([
             "cc", "-std=gnu11", "-O2", "-Wall", "-Wextra", "-Werror",
+            "-Wdeclaration-after-statement",
             "-fsanitize=undefined", "-fno-sanitize-recover=all", "-I", str(bpf),
             "-I", str(scratch), str(bench / "pool_regressions.c"), "-o", str(binary),
         ], check=True)

@@ -7,9 +7,9 @@ extern u64 scx_bpf_cpu_irq_ns_v1(s32 cpu) __weak __ksym;
 extern const int __preempt_count __ksym __weak;
 extern const unsigned long local_interrupt_disable_state __ksym __weak;
 
-const volatile bool cake_signals_enabled;
-const volatile bool cake_signals_policy;
-const volatile bool cake_signals_observe;
+const volatile bool cake_signals_enabled = false;
+const volatile bool cake_signals_policy = false;
+const volatile bool cake_signals_observe = false;
 
 #define CAKE_SIGNAL_TTL_NS 2000000ULL
 #define CAKE_IRQ_SAMPLE_NS 250000ULL
@@ -149,14 +149,12 @@ clear:
 }
 
 /* ttwu: only a real wakeup has a waker; fork and exec placement inherit nothing. */
-static __always_inline bool cake_signal_wake(struct task_struct *p, bool ttwu)
+static __noinline bool cake_signal_wake_cold(struct task_struct *p, bool ttwu)
 {
 	struct cake_signal_counters *s = NULL;
 	u64 token, now, hops = 0;
 	bool fresh;
 
-	if (!cake_signals_enabled)
-		return false;
 	token = scx_bpf_task_wake_signal_v1(p);
 	now = bpf_ktime_get_ns();
 	fresh = token && cake_signal_fresh(token, now);
@@ -179,15 +177,20 @@ static __always_inline bool cake_signal_wake(struct task_struct *p, bool ttwu)
 	return cake_signals_policy && (fresh || hops);
 }
 
+static __always_inline bool cake_signal_wake(struct task_struct *p, bool ttwu)
+{
+	if (likely(!cake_signals_enabled))
+		return false;
+	return cake_signal_wake_cold(p, ttwu);
+}
+
 /* Only the owning CPU updates its IRQ sample; remote property callbacks skip it. */
-static __always_inline void cake_signal_running(struct task_struct *p, u32 cpu)
+static __noinline void cake_signal_running_cold(struct task_struct *p, u32 cpu)
 {
 	struct cake_signal_counters *s = NULL;
 	struct cake_irq_sample *sample;
 	u64 now, total, elapsed, delta;
 
-	if (!cake_signals_enabled)
-		return;
 	now = bpf_ktime_get_ns();
 	if (cake_signals_observe) {
 		u64 token = scx_bpf_task_wake_signal_v1(p);
@@ -250,14 +253,26 @@ static __always_inline void cake_signal_running(struct task_struct *p, u32 cpu)
 	sample->total = total;
 }
 
+static __always_inline void cake_signal_running(struct task_struct *p, u32 cpu)
+{
+	if (likely(!cake_signals_enabled))
+		return;
+	cake_signal_running_cold(p, cpu);
+}
+
+/* Outlined cold sample check: static so stock kernels prune the weak kfunc path. */
+static __noinline bool cake_signal_irq_hot_cold(u32 cpu)
+{
+	u64 pressure = READ_ONCE(cake_irq_samples[cpu & (MAX_CPUS - 1)].pressure);
+
+	return (pressure & 1) && cake_signal_fresh(pressure, bpf_ktime_get_ns());
+}
+
 static __always_inline bool cake_signal_irq_hot(u32 cpu)
 {
-	u64 pressure;
-
-	if (!cake_signals_policy)
+	if (likely(!cake_signals_policy))
 		return false;
-	pressure = READ_ONCE(cake_irq_samples[cpu & (MAX_CPUS - 1)].pressure);
-	return (pressure & 1) && cake_signal_fresh(pressure, bpf_ktime_get_ns());
+	return cake_signal_irq_hot_cold(cpu);
 }
 
 #endif

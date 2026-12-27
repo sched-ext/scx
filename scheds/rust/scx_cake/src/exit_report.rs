@@ -63,8 +63,8 @@ fn aggregate_signal_counters(per_cpu: &[Vec<u8>]) -> Result<Vec<u64>> {
             values.len() == result.len() * 8,
             "invalid signal counter layout"
         );
-        for (i, bytes) in values.chunks_exact(8).enumerate() {
-            let value = u64::from_ne_bytes(bytes.try_into()?);
+        for (i, bytes) in values.as_chunks::<8>().0.iter().enumerate() {
+            let value = u64::from_ne_bytes(*bytes);
             if SIGNAL_MAX_ROWS.contains(&i) {
                 result[i] = result[i].max(value);
             } else {
@@ -78,8 +78,14 @@ fn aggregate_signal_counters(per_cpu: &[Vec<u8>]) -> Result<Vec<u64>> {
 /// Black box: the placement context of the last waits over 10 ms.
 fn blackbox(bss: &types::bss) {
     let n = bss.cake_blackbox_n;
-    for i in 0..n.min(bss.cake_blackbox.len() as u32) {
-        let b = &bss.cake_blackbox[i as usize];
+    let cap = bss.cake_blackbox.len() as u32;
+    let shown = n.min(cap);
+    let start = n.saturating_sub(cap);
+    if n > cap {
+        info!("   BLACKBOX {n} waits > 10 ms recorded (showing last {cap})");
+    }
+    for offset in 0..shown {
+        let b = &bss.cake_blackbox[((start + offset) & (cap - 1)) as usize];
         let comm = String::from_utf8_lossy(
             &b.comm
                 .iter()
@@ -379,8 +385,13 @@ pub fn events(skel: &BpfSkel<'_>) {
     if let Some(bss) = skel.maps.bss_data.as_ref() {
         let ev = &bss.cake_events;
         info!(
-            "   events  select_fallback {} keep_last {} enq_skip_exiting {}",
-            ev.SCX_EV_SELECT_CPU_FALLBACK, ev.SCX_EV_DISPATCH_KEEP_LAST, ev.SCX_EV_ENQ_SKIP_EXITING
+            "   events  select_fallback {} keep_last {} enq_skip_exiting {} reenq_immed {} reenq_repeat {} refill_dfl {}",
+            ev.SCX_EV_SELECT_CPU_FALLBACK,
+            ev.SCX_EV_DISPATCH_KEEP_LAST,
+            ev.SCX_EV_ENQ_SKIP_EXITING,
+            ev.SCX_EV_REENQ_IMMED,
+            ev.SCX_EV_REENQ_REPEAT,
+            ev.SCX_EV_REFILL_SLICE_DFL
         );
     }
 }

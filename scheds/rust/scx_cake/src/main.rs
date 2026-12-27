@@ -15,6 +15,7 @@ pub mod bpf_intf;
 pub use bpf_intf::*;
 
 use std::collections::BTreeMap;
+use std::collections::BTreeSet;
 use std::io::IsTerminal;
 use std::mem::MaybeUninit;
 use std::sync::Arc;
@@ -477,16 +478,46 @@ fn derive_handoff_timings(
     }
 }
 
-/// Pick two online CPUs in the same LLC on distinct physical cores (preferring big cores)
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ProbePlan {
+    Pair(usize, usize),
+    SameOnly(usize),
+    None,
+}
+
+/// CPUs currently permitted for this process, or None if sched_getaffinity fails.
+fn current_process_allowed_cpus() -> Option<BTreeSet<usize>> {
+    // SAFETY: cpu_set_t is plain-old-data, zeroed and populated by sched_getaffinity.
+    unsafe {
+        let mut set: libc::cpu_set_t = std::mem::zeroed();
+        if libc::sched_getaffinity(0, size_of::<libc::cpu_set_t>(), &mut set) != 0 {
+            return None;
+        }
+        let mut allowed = BTreeSet::new();
+        for cpu in 0..libc::CPU_SETSIZE as usize {
+            if libc::CPU_ISSET(cpu, &set) {
+                allowed.insert(cpu);
+            }
+        }
+        Some(allowed)
+    }
+}
+
+/// Pick permitted online CPUs in the same LLC on distinct physical cores (preferring big cores)
 /// to measure same-CPU vs cross-CPU wake/migration overhead.
-fn select_probe_cpus(host: &HostShape) -> Option<(usize, usize)> {
+fn select_probe_plan(host: &HostShape, allowed: Option<&BTreeSet<usize>>) -> ProbePlan {
     let online: Vec<&CpuShape> = host
         .cpus
         .iter()
-        .filter(|cpu| host.online.contains(&cpu.id))
+        .filter(|cpu| {
+            host.online.contains(&cpu.id) && allowed.is_none_or(|mask| mask.contains(&cpu.id))
+        })
         .collect();
-    if online.len() < 2 {
-        return None;
+    if online.is_empty() {
+        return ProbePlan::None;
+    }
+    if online.len() == 1 {
+        return ProbePlan::SameOnly(online[0].id);
     }
     let big: Vec<&CpuShape> = online.iter().copied().filter(|cpu| cpu.big).collect();
     let pool = if big.len() >= 2 { &big } else { &online };
@@ -497,16 +528,44 @@ fn select_probe_cpus(host: &HostShape) -> Option<(usize, usize)> {
             .iter()
             .find(|b| b.llc == a.llc && b.core != a.core)
         {
-            return Some((a.id, b.id));
+            return ProbePlan::Pair(a.id, b.id);
+        }
+    }
+    // Mixed-capacity fallback: distinct physical cores in the same LLC across all online CPUs.
+    for (i, a) in online.iter().enumerate() {
+        if let Some(b) = online[i + 1..]
+            .iter()
+            .find(|b| b.llc == a.llc && b.core != a.core)
+        {
+            return ProbePlan::Pair(a.id, b.id);
         }
     }
     // Fallback: same LLC (e.g. single-core SMT).
     for (i, a) in online.iter().enumerate() {
         if let Some(b) = online[i + 1..].iter().find(|b| b.llc == a.llc) {
-            return Some((a.id, b.id));
+            return ProbePlan::Pair(a.id, b.id);
         }
     }
-    Some((online[0].id, online[1].id))
+    ProbePlan::Pair(online[0].id, online[1].id)
+}
+
+/// Run pinned same-CPU and cross-CPU wake probes without misclassifying unpinned samples.
+fn run_startup_probes<F>(
+    plan: ProbePlan,
+    mut probe_fn: F,
+) -> (Option<HandoffProbe>, Option<HandoffProbe>)
+where
+    F: FnMut(usize, usize, u32, u32) -> Option<HandoffProbe>,
+{
+    match plan {
+        ProbePlan::Pair(c0, c1) => {
+            let same = probe_fn(c0, c0, 100, 1_000);
+            let cross = probe_fn(c0, c1, 200, 2_000);
+            (same, cross)
+        }
+        ProbePlan::SameOnly(c0) => (probe_fn(c0, c0, 100, 1_000), None),
+        ProbePlan::None => (None, None),
+    }
 }
 
 /// Calibrate the decoupled handoff, slice-floor, deep-idle, and tick-predictor horizons.
@@ -516,15 +575,11 @@ fn tune_handoff_and_tick(
     handoff_override: Option<u64>,
     verbose: bool,
 ) {
-    let (same, cross) = match select_probe_cpus(host) {
-        Some((c0, c1)) => {
-            let s = probe_ping_pong_ns(Some(c0), Some(c0), 100, 1_000);
-            let x = probe_ping_pong_ns(Some(c0), Some(c1), 200, 2_000)
-                .or_else(|| probe_ping_pong_ns(None, None, 200, 2_000));
-            (s, x)
-        }
-        None => (None, probe_ping_pong_ns(None, None, 200, 2_000)),
-    };
+    let allowed = current_process_allowed_cpus();
+    let plan = select_probe_plan(host, allowed.as_ref());
+    let (same, cross) = run_startup_probes(plan, |a, b, warmup, iters| {
+        probe_ping_pong_ns(Some(a), Some(b), warmup, iters)
+    });
 
     let timings = derive_handoff_timings(same, cross, handoff_override);
     rodata.cake_handoff_max_ns = timings.handoff_max_ns;
@@ -561,13 +616,42 @@ fn tune_handoff_and_tick(
             }
         }
         None => {
-            warn!("   probe   handoff probe failed; tick predictor off, defaults retained");
+            rodata.cake_wake_hop_ns = 0;
+            if let Some(s) = same {
+                if verbose {
+                    info!(
+                        "Handoff      same {} ns / cross unavailable; tick predictor off, handoff {} ns, floor {} ns, deep-idle {} ns, seat {} ns",
+                        s.median,
+                        timings.handoff_max_ns,
+                        timings.slice_floor_ns,
+                        timings.deep_idle_ns,
+                        timings.seat_burst_ns
+                    );
+                }
+            } else {
+                warn!("   probe   handoff probe failed; tick predictor off, defaults retained");
+            }
         }
     }
 }
 
+/// Bitmask of cpuidle states (up to 16) whose exit latency exceeds `deep_idle_ns`.
+fn compute_deep_idle_mask(idle_states: &[u64], deep_idle_ns: u64) -> u32 {
+    idle_states
+        .iter()
+        .take(bpf_intf::consts_CAKE_IDLE_STATES as usize)
+        .enumerate()
+        .fold(0u32, |mask, (idx, &ns)| {
+            if ns > deep_idle_ns {
+                mask | (1u32 << idx)
+            } else {
+                mask
+            }
+        })
+}
+
 /// Attach the handler-edge and cpu_idle tracepoints; the links live as long as the scheduler.
-fn attach_hooks(skel: &BpfSkel<'_>, idle_exit_max_ns: u64) -> Vec<libbpf_rs::Link> {
+fn attach_hooks(skel: &BpfSkel<'_>, attach_cpu_idle: bool) -> Vec<libbpf_rs::Link> {
     // Handler-edge tracepoints feed the in-handler depth. The exit hook of each
     // pair attaches FIRST (an entry counted before its exit hook exists leaves
     // that CPU mid-handler for the run); a pair whose exit fails skips its entry.
@@ -590,7 +674,7 @@ fn attach_hooks(skel: &BpfSkel<'_>, idle_exit_max_ns: u64) -> Vec<libbpf_rs::Lin
         }
     }
 
-    if idle_exit_max_ns > 0 {
+    if attach_cpu_idle {
         match skel.progs.cake_cpu_idle.attach() {
             Ok(link) => irq_links.push(link),
             Err(e) => warn!("   idle    cpu_idle tracepoint {e:#}; idle depth unknown"),
@@ -672,7 +756,7 @@ impl<'a> Scheduler<'a> {
         rodata.cake_signals_enabled = signals.enabled;
         rodata.cake_signals_policy = signals.policy;
         rodata.cake_signals_observe = signals.observe;
-        let (idle_driver, idle_states) = cpuidle_states();
+        let (idle_driver, idle_states) = cpuidle_states(&online_cpu_set(&topo));
         match &idle_driver {
             Some(d) if opts.verbose => info!(
                 "Idle         {d}: {} power-saving states, up to {} us exit latency",
@@ -693,13 +777,6 @@ impl<'a> Scheduler<'a> {
             .context("BPF rank table unavailable")?;
         host.publish(rodata, ranks)?;
         let one_word = host.one_word();
-        // The deep-idle word is read only by the one-word pickers: a wider host
-        // leaves the cpu_idle tracepoint unloaded rather than fed for nobody.
-        let idle_exit_max_ns = if one_word {
-            rodata.cake_idle_exit_max_ns
-        } else {
-            0
-        };
 
         // The toggle lands in rodata before load, so the verifier prunes the off arm.
         let probe_on = probe_toggle(&opts.toggle);
@@ -723,6 +800,14 @@ impl<'a> Scheduler<'a> {
             probe_on,
         );
         tune_handoff_and_tick(rodata, &host, opts.handoff_ns, opts.verbose);
+        // The deep-idle word is read only by the one-word pickers: a wider host or
+        // one without a state slower than deep_idle_ns leaves cpu_idle unloaded.
+        let deep_idle_mask = if one_word {
+            compute_deep_idle_mask(&host.idle_states, rodata.cake_deep_idle_ns)
+        } else {
+            0
+        };
+        rodata.cake_deep_idle_mask = deep_idle_mask;
 
         configure_acquire_census(&mut skel, probe_on);
         if signals.enabled {
@@ -732,7 +817,7 @@ impl<'a> Scheduler<'a> {
         if one_word {
             skel.struct_ops.cake_ops_mut().flags &= !*compat::SCX_OPS_KEEP_BUILTIN_IDLE;
         }
-        if idle_exit_max_ns == 0 {
+        if deep_idle_mask == 0 {
             skel.progs.cake_cpu_idle.set_autoload(false);
         }
 
@@ -748,7 +833,7 @@ impl<'a> Scheduler<'a> {
             return Ok(None);
         }
 
-        let irq_links = attach_hooks(&skel, idle_exit_max_ns);
+        let irq_links = attach_hooks(&skel, deep_idle_mask != 0);
 
         // Begin scheduling only after handler accounting is installed.
         let struct_ops = Some(scx_ops_attach!(skel, cake_ops)?);
@@ -893,9 +978,9 @@ fn dsq_peek_native() -> bool {
     release_version(&release) >= (7, 1) && compat::ksym_exists("scx_bpf_dsq_peek").unwrap_or(false)
 }
 
-/// cpuidle exit latency per state index (ns, enabled states only) from cpu0's
-/// sysfs, and the driver name; empty on a host without a driver.
-fn cpuidle_states() -> (Option<String>, Vec<u64>) {
+/// cpuidle exit latency per state index (ns, enabled states only) from the first
+/// online CPU with a cpuidle directory (falling back to cpu0), and the driver name.
+fn cpuidle_states(online: &BTreeSet<usize>) -> (Option<String>, Vec<u64>) {
     let base = std::path::Path::new("/sys/devices/system/cpu");
     let driver = std::fs::read_to_string(base.join("cpuidle/current_driver"))
         .ok()
@@ -903,13 +988,22 @@ fn cpuidle_states() -> (Option<String>, Vec<u64>) {
         .filter(|s| !s.is_empty() && s != "none");
     let mut states = Vec::new();
     if driver.is_some() {
+        let sample_cpu = online
+            .iter()
+            .copied()
+            .find(|&cpu| {
+                base.join(format!("cpu{cpu}/cpuidle/state0/latency"))
+                    .exists()
+            })
+            .unwrap_or(0);
         let mut idx = 0;
-        while let Ok(lat) =
-            std::fs::read_to_string(base.join(format!("cpu0/cpuidle/state{idx}/latency")))
-        {
-            let disabled =
-                std::fs::read_to_string(base.join(format!("cpu0/cpuidle/state{idx}/disable")))
-                    .is_ok_and(|d| d.trim() == "1");
+        while let Ok(lat) = std::fs::read_to_string(
+            base.join(format!("cpu{sample_cpu}/cpuidle/state{idx}/latency")),
+        ) {
+            let disabled = std::fs::read_to_string(
+                base.join(format!("cpu{sample_cpu}/cpuidle/state{idx}/disable")),
+            )
+            .is_ok_and(|d| d.trim() == "1");
             let us: u64 = lat.trim().parse().unwrap_or(0);
             states.push(if disabled { 0 } else { us * 1000 });
             idx += 1;
@@ -1337,6 +1431,12 @@ fn main() -> Result<()> {
         return Ok(());
     }
 
+    let mut open_object = MaybeUninit::uninit();
+    let Some(mut sched) = Scheduler::init(&opts, &mut open_object)? else {
+        return Ok(());
+    };
+
+    // Install after Scheduler::init drops privileges so the ctrlc thread holds zero capabilities.
     let shutdown = Arc::new(AtomicBool::new(false));
     let shutdown_clone = shutdown.clone();
     ctrlc::set_handler(move || {
@@ -1348,11 +1448,6 @@ fn main() -> Result<()> {
         shutdown_clone.store(true, Ordering::Relaxed);
     })
     .context("Error setting Ctrl-C handler")?;
-
-    let mut open_object = MaybeUninit::uninit();
-    let Some(mut sched) = Scheduler::init(&opts, &mut open_object)? else {
-        return Ok(());
-    };
 
     if sched.run(shutdown.clone())?.should_restart() {
         info!("Restart requested by the kernel — re-executing");
@@ -1527,10 +1622,11 @@ impl HostShape {
             bpf_intf::consts_TICK_MAX_NS as u64
         };
         ro.cake_vcap_unit_ns = bpf_intf::consts_SLICE_NS as u64 + tick;
-        for (slot, ns) in ro.cake_idle_state_ns.iter_mut().zip(&self.idle_states) {
-            *slot = *ns;
-        }
-        ro.cake_idle_exit_max_ns = self.idle_states.iter().copied().max().unwrap_or(0);
+        ro.cake_deep_idle_mask = if one_word {
+            compute_deep_idle_mask(&self.idle_states, ro.cake_deep_idle_ns)
+        } else {
+            0
+        };
         if !one_word {
             warn!(
                 "   span    {} CPU ids exceed one census word: claim walk, seats, deep-idle avoidance and die-local pools off, kernel idle pick only",
@@ -1574,6 +1670,16 @@ impl HostShape {
         for cpu in &self.cpus {
             cores.entry(cpu.core).or_default().push(cpu.id);
         }
+        ro.nr_online_cores = cores
+            .values()
+            .filter(|cpus| cpus.iter().any(|cpu| self.online.contains(cpu)))
+            .count() as u32;
+        ro.cake_online_word = self
+            .online
+            .iter()
+            .copied()
+            .filter(|&cpu| cpu < bpf_intf::consts_CPU_WORD_BITS as usize)
+            .fold(0u64, |w, cpu| w | (1u64 << cpu));
         fill_core_maps(
             cores.into_values(),
             &mut ro.cpu_sibling,
@@ -2391,7 +2497,7 @@ mod tests {
                 skel.struct_ops.cake_ops_mut().flags &=
                     !*scx_utils::compat::SCX_OPS_KEEP_BUILTIN_IDLE;
             }
-            if shape.idle_states.is_empty() || !one_word {
+            if skel.maps.rodata_data.as_ref().unwrap().cake_deep_idle_mask == 0 {
                 skel.progs.cake_cpu_idle.set_autoload(false);
             }
             let mut logs = Vec::new();
@@ -2626,10 +2732,23 @@ mod tests {
         assert_eq!(fallback.slice_floor_ns, 1_472);
         assert_eq!(fallback.deep_idle_ns, 4_000);
         assert_eq!(fallback.seat_burst_ns, 73_200);
+        // Same-CPU probe without a cross-CPU pair sets slice_floor without inflating handoff.
+        let same_only = super::derive_handoff_timings(
+            Some(super::HandoffProbe {
+                median: 700,
+                p99: 900,
+            }),
+            None,
+            None,
+        );
+        assert_eq!(same_only.handoff_max_ns, super::HANDOFF_DEFAULT_NS);
+        assert_eq!(same_only.slice_floor_ns, 704); // 700 aligned up to 32
+        assert_eq!(same_only.deep_idle_ns, 4_000);
+        assert_eq!(same_only.seat_burst_ns, 73_200);
     }
 
     #[test]
-    fn select_probe_cpus_prefers_same_llc_distinct_big_cores() {
+    fn select_probe_plan_respects_topology_and_affinity() {
         let host = super::HostShape {
             cpus: vec![
                 super::CpuShape {
@@ -2668,6 +2787,55 @@ mod tests {
             tick_ns: 1_000_000,
             rank_words: vec![],
         };
-        assert_eq!(super::select_probe_cpus(&host), Some((0, 2)));
+        // Full affinity: prefers same LLC, distinct big physical cores.
+        assert_eq!(
+            super::select_probe_plan(&host, None),
+            super::ProbePlan::Pair(0, 2)
+        );
+        // Restricted hybrid affinity (1 big SMT pair + 1 little core): prefers distinct physical
+        // cores in the LLC before falling back to same-core SMT siblings.
+        let mixed_hybrid: super::BTreeSet<usize> = [0, 1, 3].into_iter().collect();
+        assert_eq!(
+            super::select_probe_plan(&host, Some(&mixed_hybrid)),
+            super::ProbePlan::Pair(0, 3)
+        );
+        // SMT-only affinity: falls back to same-LLC SMT pair.
+        let smt_only: super::BTreeSet<usize> = [0, 1].into_iter().collect();
+        assert_eq!(
+            super::select_probe_plan(&host, Some(&smt_only)),
+            super::ProbePlan::Pair(0, 1)
+        );
+        // Single permitted CPU: same-CPU probe only, never misclassified as cross-CPU.
+        let one_cpu: super::BTreeSet<usize> = [2].into_iter().collect();
+        assert_eq!(
+            super::select_probe_plan(&host, Some(&one_cpu)),
+            super::ProbePlan::SameOnly(2)
+        );
+        // Failed cross-CPU pinning preserves a valid same-CPU sample and leaves cross None.
+        let (same, cross) =
+            super::run_startup_probes(super::ProbePlan::Pair(0, 2), |a, b, _, _| {
+                if a == b {
+                    Some(super::HandoffProbe {
+                        median: 600,
+                        p99: 800,
+                    })
+                } else {
+                    None
+                }
+            });
+        assert_eq!(same.map(|p| p.median), Some(600));
+        assert!(cross.is_none());
+    }
+
+    #[test]
+    fn deep_idle_mask_tracks_states_above_threshold() {
+        assert_eq!(super::compute_deep_idle_mask(&[], 4_000), 0);
+        assert_eq!(super::compute_deep_idle_mask(&[0, 1_000, 4_000], 4_000), 0);
+        assert_eq!(
+            super::compute_deep_idle_mask(&[0, 1_000, 4_001, 18_000, 0, 350_000], 4_000),
+            (1 << 2) | (1 << 3) | (1 << 5)
+        );
+        let many = vec![100_000u64; 20];
+        assert_eq!(super::compute_deep_idle_mask(&many, 4_000), 0xffff);
     }
 }

@@ -13,8 +13,9 @@ Inputs: task behaviour, idle CPUs and topology. Games are never identified by na
 | CPU | a logical CPU; SMT siblings share one core |
 | LLC | last-level cache shared by a group of CPUs (an AMD CCD) |
 | One-word host | every present CPU ID is below 64, so one 64-bit word holds a CPU set |
-| Handoff floor | startup-calibrated wake-then-block quantum (`2 x (same + cross)` ping-pong probe, 1,024–12,000 ns; fallback 1,464 ns): a run this short "woke someone and got out of the way" |
+| Handoff floor | startup-calibrated wake-then-block quantum (`2 x (same + cross)` pinned ping-pong probe within permitted CPU affinity, 1,024 to 12,000 ns; fallback 1,464 ns): a run this short "woke someone and got out of the way" |
 | Seat | one-word hosts: the CPU a stage task last blocked on. Others avoid it while it sits idle; once something else runs there, the stage may take it back |
+| Fixed home | one-word hosts, uncrowded: a core claimed every 64 blocks by an unpinned thread running >= 1/5 of a 64 ms window (released below 1/10 or when crowded), tracked in a 512-slot PID hash table and pre-expanded across core siblings; when no unowned core is free, homes unsampled past 2 s are reclaimed before ranking without falling back when no core qualifies |
 | IRQ-busy | an IRQ sink, inside a handler now, or IRQ-hot on a patched kernel ([signals](#interrupt-aware-placement)) |
 
 | Queue | Holds |
@@ -30,8 +31,8 @@ mean burst = `sum_exec_runtime / nvcsw`.
 |---|---|---|
 | Starved | mean wait > mean burst | never preempted on wake; deeper wake key |
 | Turn-starved | mean wait > 2 x mean burst | takes the wake path; may leave its home |
-| Stage | mean burst >= calibrated seat burst (`100 x cross_median`, clamped 64–256 us) | earns a seat; keeps its home on SYNC wakes; may move to the preferred LLC |
-| Sub-handoff | mean burst < handoff floor | keeps its warm home even when turn-starved or when its SMT sibling is busy |
+| Stage | mean burst >= calibrated seat burst (`100 x cross_median`, clamped 64 to 256 us) | earns a seat; keeps its home on SYNC wakes; may move to the preferred LLC |
+| Sub-handoff | mean burst < handoff floor (`2 x` handoff floor when no allowed whole core is idle in the LLC) | keeps its warm home even when turn-starved or when its SMT sibling is busy |
 
 ---
 
@@ -66,11 +67,11 @@ flowchart LR
 
 | Step | Rule |
 |---|---|
-| Fixed home | An owner returns to its allowed home first, keeping it off the serial handoff path. When a higher scheduling class already occupies it, Cake tries another allowed idle CPU, preferring the same LLC. If the claim fails, normal enqueue handles the wake. |
+| Fixed home | An owner returns to its allowed home first, keeping it off the serial handoff path. Non-owners cannot plant a stage seat on an active fixed-home core. When a higher scheduling class already occupies it, Cake tries another allowed idle CPU, preferring the same LLC. If the claim fails, normal enqueue handles the wake. |
 | Serial handoff | queue behind the waker on its CPU, no preempt, when: the wakee is not a stage; that CPU's last 3 runs each woke a task and blocked within the handoff floor; the waker is within one handoff of its mean burst end; that CPU's own and local queues are empty; >= 3/4 of its LLC is idle; it is not IRQ-busy; the wake is not `WAKE_SYNC` (except `PF_IO_WORKER`) or a device wake (patched kernel). `ops.running` verifies the placement wait and drops confidence if it exceeds 2x `handoff_max` |
-| Seat retake | a stage task takes its seat back from a queued, unpinned, non-stage task with PREEMPT (enqueue reroutes that task); only once something else ran there, never on an IRQ-busy CPU |
-| Warm home | the previous CPU, if idle. Skipped for: a SYNC wake that is neither a stage nor `PF_IO_WORKER`; a core not fully idle (one-word hosts, except `PF_IO_WORKER` and sub-handoff tasks); another task's held seat; turn-starved and not sub-handoff; IRQ-busy; a contended core (wide hosts) |
-| Idle claim | one-word hosts, inside one LLC: the task's, or the waker's for a non-stage task on a multi-LLC host; a stage off the preferred LLC moves there when a whole core is free. The starting CPU first if it is a whole idle core, no seat and no IRQ sink, then up to `claim_tries` picks by: big cores (hybrid), then whole idle core, then not a seat, then no IRQ sink on the core, not in deep idle, then platform rank, then lowest ID |
+| Seat retake | a stage task takes its seat back from a queued, unpinned, non-stage task that does not own an uncrowded fixed home on that CPU, with PREEMPT (enqueue reroutes that task); only once something else ran there, never on an IRQ-busy CPU |
+| Warm home | the previous CPU, if idle. Skipped for: a SYNC wake that is neither a stage nor `PF_IO_WORKER`; a core not fully idle (one-word hosts, except `PF_IO_WORKER` and sub-handoff tasks); another task's held seat; turn-starved, unless sub-handoff or (on one-word hosts) no allowed whole core is idle in the LLC; IRQ-busy; a contended core (wide hosts) |
+| Idle claim | one-word hosts, inside one LLC: the task's, or the waker's for a non-stage task on a multi-LLC host; a stage off the preferred LLC moves there when a whole core is free. The starting CPU first if it is a whole idle core, no seat, not an IRQ sink or deep-idle CPU, and not an active fixed-home core (when uncrowded and another clean core is free), then up to `claim_tries` picks by: big cores (hybrid), then whole idle core, then not a seat, then no IRQ sink on the core and not in deep idle, then not an active fixed-home core (uncrowded), then platform rank, then lowest ID |
 | Undecided | the previous CPU runs a task that is not starved, and the wakee is neither a kernel thread nor turn-starved: claim a clean idle CPU (below). Otherwise enqueue routes it |
 
 **Clean idle pick** (enqueue uses it too): one-word hosts rank the task's LLC as above
@@ -86,7 +87,7 @@ take a whole idle core, then any idle CPU.
 | Kernel-thread wake, unpinned | clean idle CPU, flat 3 ms slice; else the wake path |
 | Kernel-thread wake, pinned | its CPU's local queue, flat 3 ms; preempts if its key is more than 3 ms earlier than the occupant's live vtime |
 | Turn-starved wake, unpinned | the wake path |
-| Wake whose CPU runs a task that is not starved (unpinned) | that task is past its slice, the tick has not stopped it, and it is not a stage on its own seat: preempt it; else pool + idle kick |
+| Wake whose CPU runs a task that is not starved (unpinned) | that task is past its slice, the tick has not stopped it, and it is neither a stage on its own seat nor an uncrowded fixed-home owner on its home: preempt it; else pool + idle kick |
 | Forced requeue, or seat collision (unpinned) | clean idle CPU; else pool + idle kick |
 | Pinned wake, own queue empty | its CPU's local queue at once, no dispatch pass: when that CPU is idle, or to preempt its occupant by the same test, with its own slice |
 | Anything else: continuation, pinned wake, other wakes | its CPU's owner queue (a pinned wake may preempt by the same test, with its own slice, sent as a kick), then kick an idle CPU unless the task is still on its CPU with nothing else waiting there or in its pool |
@@ -97,7 +98,8 @@ take a whole idle core, then any idle CPU.
 2. A clean idle CPU.
 3. Preempt the CPU's occupant if the wakee's raw vtime (before the key floor) is
    earlier than the occupant's live vtime and the occupant ran >= min(wakee slice,
-   187.5 us). Never a starved task or a stage on its own seat.
+   187.5 us). Never a starved task, a stage on its own seat, or an uncrowded
+   fixed-home owner within its first 750 us.
 4. The same test on up to `probe_depth` neighbours (`clamp(widest LLC / 5, 2, 6)`) in steal order (IDs below 128), with
    min(wakee slice, 750 us).
 5. The pool, one more idle search and kick; if none is free, multi-LLC hosts offer it
@@ -122,15 +124,17 @@ flowchart LR
 
 An idle CPU can see an empty pool while the kernel is still committing an
 enqueue. Cake counts the task before submitting the insert so that CPU can
-wake to serve it. The task owns its count in BPF task storage. A hint in
-its slice lets ordinary wakes and runs skip the lookup. When the kernel
-removes a runnable task during a property change or suspend, the quiescent
-callback returns its count even if the kernel has replaced the slice.
-Ordinary sleeps return immediately. Cake creates the storage in
-`ops.init_task`, at fork and at attach, where no rq lock is held. Every
-other callback only looks it up, because a create under the rq lock can
-deadlock in the memory charge. A task whose create failed goes to the
-kernel's global dispatch queue.
+wake to serve it. Each pool packs its pending tokens and unserved credits
+into one 64-bit word, and multi-LLC mark retirement checks unserved credits
+alongside queue depth so deferred `ops.enqueue` inserts stay visible. The
+task owns its count in BPF task storage. A hint in its slice lets ordinary
+wakes and runs skip the lookup. When the kernel removes a runnable task
+during a property change or suspend, the quiescent callback returns its
+count even if the kernel has replaced the slice. Ordinary sleeps return
+immediately. Cake creates the storage in `ops.init_task`, at fork and at
+attach, where no rq lock is held. Every other callback only looks it up,
+because a create under the rq lock can deadlock in the memory charge. A
+task whose create failed goes to the kernel's global dispatch queue.
 
 When Cake observes 64 or more tasks in an owner queue or wake pool, it
 examines up to eight tasks and asks the kernel to move one that can run
@@ -175,8 +179,8 @@ flowchart TD
 | Claim tries | max(4, online CPUs in the widest LLC / 4) |
 | Neighbour probe depth | clamp(online CPUs in the widest LLC / 5, 2, 6) |
 | Preferred LLC | On a one-package, multi-LLC host within the idle word, prefer an LLC when all its cores outrank every core outside it. If ranks overlap on a two-LLC X3D system, use the driver's startup mode and measured unified L3 sizes. Cache mode prefers the larger L3 and frequency mode the smaller one. Ambiguous inputs give no die preference. A fixed home uses an eligible unowned core on the preferred LLC when available. |
-| Deep idle | one-word hosts avoid a CPU in an idle state slower to exit than `deep_idle_ns` (`max(4,000 ns, 2 x handoff_max)`) |
-| Core ranking | At startup, read kernel hybrid core classes (`/sys/devices/cpu_core`, `cpu_atom`, `cpu_lowpower`) and architectural CPU capacity (`cpu_capacity`), scale comparable capacities by policy and firmware ceilings, then apply enabled preferred-core hints. An explicit preferred-core opt-out suppresses CPPC hints while retaining hardware core classes. Governor, EPP and frequency floors are reported for inspection. |
+| Deep idle | one-word hosts precompute a bitmask of up to 16 cpuidle states slower to exit than `deep_idle_ns` (`max(4,000 ns, 2 x handoff_max)`), leaving `cpu_idle` unloaded when none qualify |
+| Core ranking | At startup, classify hybrid big and little cores from kernel core classes (`/sys/devices/cpu_core`, `cpu_atom`, `cpu_lowpower`) or raw architectural `cpu_capacity`, scale comparable capacities by policy and firmware ceilings for tier ranking, then apply enabled preferred-core hints. An explicit preferred-core opt-out suppresses CPPC hints while retaining hardware core classes. Governor, EPP and frequency floors are reported for inspection. |
 | Optional kernel features | detected at start, with fallbacks ([README table](./README.md#kernel-features)) |
 
 Restart Cake after changing placement settings. `--print-topology` uses the same
@@ -218,9 +222,11 @@ cap   = 750000 if want >= 3000000 else 1500000
 slice = max(slice_floor, min(want, cap))
 ```
 
-`slice_floor` is calibrated at startup from the host's same-CPU switch probe (512–4096 ns,
-tag-aligned), decoupled from the cross-CPU migration break-even (`handoff_max`) and deep-idle
-exit threshold.
+`slice_floor` is calibrated at startup from the pinned same-CPU switch probe (512 to 4096 ns,
+tag-aligned), decoupled from the handoff floor (`handoff_max`) and deep-idle exit threshold.
+Startup probes stay within the loader's permitted CPU affinity; when only one CPU is allowed
+(or cross-CPU pinning is unavailable), Cake calibrates `slice_floor` from the same-CPU sample,
+keeps the fallback `handoff_max`, and leaves the tick predictor off.
 
 A task that wants a whole 3 ms slice never blocks inside it: it is a compute task, and
 its grant is capped at half of what the others get.
@@ -260,8 +266,8 @@ runnable-task watchdog also applies.
 
 | | |
 |---|---|
-| Stamp | each pool's served time, refreshed when served or seen empty |
-| Past 24 ms (`WAKE_STARVE_WALL_NS`) | dispatch serves that pool first, overrides the seat rule, and lets other LLCs take it |
+| Stamp | each pool's served time, refreshed when served (coalesced within 1 ms) or seen empty |
+| Past 24 ms (`WAKE_STARVE_WALL_NS`) | dispatch serves that pool first, overrides the seat rule, lets other LLCs take it, and drains a visible pool task even if unserved credits drifted to zero |
 | Not | per-task timing, nor a 24 ms service promise |
 | Value | eight 3 ms slices; not derived from behaviour or hardware |
 

@@ -20,7 +20,9 @@ extract = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(extract)
 source = SRC.read_text()
 names = ['cake_idle_word', 'cake_core_word', 'cake_core_contended', 'cake_seat_update', 'cake_seat_retire', 'cake_handoff_yields',
-         'cake_rank_tier', 'cake_smt_expand', 'cake_prefer_irq_clean',
+         'cake_rank_tier',
+         *(['cake_smt_expand_walk'] if 'cake_smt_expand_walk(' in source else []),
+         'cake_smt_expand', 'cake_prefer_irq_clean',
          'cake_cpu_irq_bad', 'cake_core_irq_bad', 'cake_pick_cold', 'cake_claim_warm',
          'cake_pick_idle_clean', 'cake_wake_vtime', 'cake_direct_clamp', 'cake_wake_preempt',
          'cake_wake_mark_set', 'cake_wake_mark_retire', 'cake_llc_pool_rescue', 'cake_take_remote',
@@ -31,7 +33,7 @@ code = '\n\n'.join(extract.function(source, n) for n in names)
 # helper has the same signature/body grammar after adding a static prefix.
 code += '\n\n' + extract.function(source.replace('__noinline s32 cake_wake_notify(',
                           'static __noinline s32 cake_wake_notify('), 'cake_wake_notify')
-weights = re.search(r'static const u64 recip_weight\[.*?\n};', source, re.S).group()
+weights = re.search(r'(?:static )?const u64 recip_weight\[.*?\n};', source, re.S).group()
 code = weights + '\n' + code
 stats = sorted(set(re.findall(r'\bCAKE_(?:STAT|SITE)_\w+', code)))
 (OUT / 'stats.h').write_text('enum {' + ','.join(stats) + '};\n')

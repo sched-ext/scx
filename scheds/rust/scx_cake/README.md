@@ -77,7 +77,7 @@ build machine, and falls back when a feature is missing.
 
 | Feature | Needs | Without it |
 |---|---|---|
-| Cached rq clock in `ops.running` | stock 6.14 or newer | `scx_bpf_now()` |
+| Cached rq clock (`ops.running`, pool stamps) | stock 6.14 or newer | `scx_bpf_now()` |
 | Native CTZ/POPCNT | patch 1, and x86 BMI1 and POPCNT | portable bit math |
 | Direct DSQ index | patch 3, kernel side only | hash lookup |
 | `--kernel-signals` (input and fence wakes, IRQ time) | patch 4 | reports it unavailable and runs normally |
@@ -225,7 +225,7 @@ Testing:
 | Flag | Default | Does |
 |---|---|---|
 | `--toggle NAME=0\|1` | | set a toggle; repeatable, the last one wins |
-| `--handoff-ns NS` | auto (`1464` fallback) | override the probed handoff floor (32 to 750000 ns), scaling serial handoff, sub-handoff, deep-idle and seat-burst cutoffs. |
+| `--handoff-ns NS` | auto (`1464` fallback) | override the probed handoff floor (32 to 750000 ns), scaling serial handoff, sub-handoff and deep-idle cutoffs (seat-burst scales from the cross-CPU probe when available) |
 | `--native-bitops` | auto | require native CTZ/POPCNT; fail without them |
 | `--portable-bitops` | off | force portable CTZ/POPCNT |
 | `--kernel-signals off\|observe\|on` | `off` | patch 4: `observe` counts the signals, `on` also uses them for placement |
@@ -237,10 +237,10 @@ with a warning.
 
 ### Versions
 
-Versions are `MAJOR.MINOR.PATCH`. The minor number moves when a release
-changes what the default scheduler decides, the patch number for fixes
-that leave those decisions alone. Tester builds from experimental-patches
-end in `-exp`.
+Versions are `MAJOR.MINOR.PATCH`. The minor number moves for a new
+default construct or kernel feature, the patch number for refinements to
+existing constructs and for fixes. Tester builds from
+experimental-patches end in `-exp`.
 
 ### Bug reports
 

@@ -31,6 +31,7 @@ enum consts {
 
 	PERIOD_SLICE_CAP_SHIFT		= 1,
 	CAKE_GRANT_CAP_NS	= SLICE_NS >> PERIOD_SLICE_CAP_SHIFT,	/* longest computed grant */
+	CAKE_EXEC_SLICE_FLOOR_NS	= 32768,	/* execution slice floor (~32.8us, tag-aligned) */
 
 	CAKE_RATIO_SHIFT		= 16,	/* wait:run cross-multiply pre-scale; it cancels */
 
@@ -70,12 +71,16 @@ enum consts {
 
 	QMASK_WORDS	= MAX_CPUS / 64,	/* steal-ring queue hint, one bit per CPU */
 	SEAT_BURST_MIN_NS	= 64 * NSEC_PER_USEC,	/* burst that earns a seat */
-	HOME_SLOTS		= 64,			/* home table, hashed by pid */
+	HOME_SLOTS		= 512,			/* home table, hashed by pid */
 	HOME_TICK_MASK		= 63,			/* share sampled once per 64 blocks */
 	HOME_WINDOW_NS		= 64 * NSEC_PER_MSEC,	/* shortest share window */
 	HOME_CENSUS_WINDOWS	= 4,			/* share windows per busy-thread census */
 	HOME_ON_DIV		= 5,			/* a home at 1/5 of a CPU */
 	HOME_OFF_DIV		= 10,			/* given up under 1/10 */
+	HOME_HEAVY_ON_NUM	= 11,			/* crowded Tier-1 home at 11/20 (55%) of a CPU */
+	HOME_HEAVY_ON_DEN	= 20,			/* Tier-1 claim denominator */
+	HOME_HEAVY_OFF_NUM	= 9,			/* Tier-1 drop numerator (9/20 = 45%) */
+	HOME_HEAVY_OFF_DEN	= 20,			/* Tier-1 drop denominator */
 	HOME_STALE_NS		= 2000 * NSEC_PER_MSEC,	/* an unsampled home may be taken */
 	CLAIM_TRIES_MIN		= 4,		/* idle bits tried per claim; scales with the die */
 	CPU_WORD_BITS		= 64,		/* CPU ids one idle word holds: the one-word paths' range */
@@ -97,6 +102,11 @@ enum consts {
 	CAKE_SIGNAL_HOPS	= 6,		/* input tag: wakes inherited past the root wake */
 	CAKE_SIGNAL_LOG2_BANDS	= 32,		/* wake-to-run latency histogram bands, per cause */
 };
+
+/* Packed LLC pool counters: high 32 bits pending tokens, low 32 bits unserved credits. */
+#define CAKE_POOL_PEND_SHIFT		32
+#define CAKE_POOL_PEND_ONE		(1ULL << CAKE_POOL_PEND_SHIFT)
+#define CAKE_POOL_UNSERVED_MASK		0xffffffffULL
 
 /* --kernel-signals counters; rows that come in pairs are input, then fence. */
 enum cake_signal_stat {
@@ -254,7 +264,7 @@ enum cake_stat {
 	CAKE_STAT_SELECT_DIRECT,	/* undecided wake claimed an idle CPU from select_cpu */
 	CAKE_SITE_UI_KICK,		/* update_idle saw the pool token and kicked self */
 	CAKE_SITE_PEND_KICK,		/* both-empty dispatch waited for a landing */
-	CAKE_SITE_PEND_HEAL,		/* unserved reset at zero token: pops the serve never saw */
+	CAKE_SITE_PEND_HEAL,		/* unserved clamped to pending: pops the serve never saw */
 	CAKE_SITE_RELEASE_SERVE,	/* cpu_release found own-queue work, kicked an idle CPU */
 	CAKE_SITE_PINNED_PREEMPT,	/* pinned wake preempted the occupant on its insert */
 	CAKE_SITE_PINNED_CLAIM,		/* pinned wake claimed idle owner: local DSQ, no dispatch */

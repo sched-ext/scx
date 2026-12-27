@@ -5,7 +5,7 @@ The benchmark entry point is the scx root `cakebench`, which runs the sibling
 before picking an experiment. Files here are diagnostics and models, not a second scoring
 pipeline. Ignored local tools a clone lacks are listed in [STRUCTURE](../docs/STRUCTURE.md).
 
-## 🧮 Offline checks and models
+## Offline checks and models
 
 | Files | Purpose and limit |
 |---|---|
@@ -15,14 +15,16 @@ pipeline. Ignored local tools a clone lacks are listed in [STRUCTURE](../docs/ST
 | `review_regressions.py`, `review_regressions.c` | extract scheduler functions into deterministic helper models; the C no longer compiles against current source |
 | `topology_regressions.py`, `topology_regressions.c` | offline topology and policy cases using that extractor; stops on functions that no longer exist |
 | `pool_mark_ordering.py` | queue-mark interleaving model; not a kernel concurrency proof |
-| `pool_regressions.py` | compile and run the current pool callbacks against deferred inserts and canceled tasks |
+| `pool_aba_ordering.py` | pool counter heal ABA interleaving model; compares separate vs packed counts |
+| `pool_regressions.py`, `pool_regressions.c` | compile and run the current pool callbacks against deferred inserts, canceled tasks, packed-lane claims and mark retirement |
+| `irq_hot_regressions.py` | compile and race `cake_irq_hot_set` across minority-cap, same-CPU and sibling updates |
 | `arith_price.c`, `storage_price.c`, `qmark_price.c`, `floor_ladder.c`, `handoff_shape.c`, `decomp.c`, `wakecost.c`, `cakeload.c` | standalone cost and load probes; read each source for its assumptions and build line |
 
 Models may describe an older source shape: check the extraction against the current
 functions first. Compiled models and primitive timings prove neither verifier
 acceptance, live safety nor game performance.
 
-## 🎥 Capture and trace analysis
+## Capture and trace analysis
 
 | Files | Purpose |
 |---|---|
