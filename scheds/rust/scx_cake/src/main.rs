@@ -46,6 +46,33 @@ const SCHEDULER_NAME: &str = "scx_cake";
 
 /// ops.cpu_acquire exists for the probe hold census only; a release run does
 /// not pay a BPF entry per RT-to-SCX switch to record nothing.
+/// Resolve sched_ext_ops flags from live kernel BTF so kernels from 6.12+ only receive
+/// supported bits (e.g. SCX_OPS_ALLOW_QUEUED_WAKEUP was added in 6.13).
+fn cake_ops_flags_from(
+    one_word: bool,
+    signal_flag: u64,
+    allow_queued_wakeup: u64,
+    keep_builtin_idle: u64,
+    enq_exiting: u64,
+) -> u64 {
+    let mut flags = allow_queued_wakeup | enq_exiting | signal_flag;
+    // One-word hosts claim on their own word: the kernel can stop updating its masks.
+    if !one_word {
+        flags |= keep_builtin_idle;
+    }
+    flags
+}
+
+fn cake_ops_flags(one_word: bool, signal_flag: u64) -> u64 {
+    cake_ops_flags_from(
+        one_word,
+        signal_flag,
+        *compat::SCX_OPS_ALLOW_QUEUED_WAKEUP,
+        *compat::SCX_OPS_KEEP_BUILTIN_IDLE,
+        *compat::SCX_OPS_ENQ_EXITING,
+    )
+}
+
 fn configure_acquire_census(skel: &mut OpenBpfSkel<'_>, probe_on: bool) {
     if !probe_on {
         skel.struct_ops.cake_ops_mut().cpu_acquire = std::ptr::null_mut();
@@ -810,13 +837,8 @@ impl<'a> Scheduler<'a> {
         rodata.cake_deep_idle_mask = deep_idle_mask;
 
         configure_acquire_census(&mut skel, probe_on);
-        if signals.enabled {
-            skel.struct_ops.cake_ops_mut().flags |= signals.flag;
-        }
-        // One-word hosts claim on their own word: the kernel can stop updating its masks.
-        if one_word {
-            skel.struct_ops.cake_ops_mut().flags &= !*compat::SCX_OPS_KEEP_BUILTIN_IDLE;
-        }
+        skel.struct_ops.cake_ops_mut().flags =
+            cake_ops_flags(one_word, if signals.enabled { signals.flag } else { 0 });
         if deep_idle_mask == 0 {
             skel.progs.cake_cpu_idle.set_autoload(false);
         }
@@ -2493,10 +2515,7 @@ mod tests {
                 shape,
             )?;
             super::configure_acquire_census(&mut skel, false);
-            if one_word {
-                skel.struct_ops.cake_ops_mut().flags &=
-                    !*scx_utils::compat::SCX_OPS_KEEP_BUILTIN_IDLE;
-            }
+            skel.struct_ops.cake_ops_mut().flags = super::cake_ops_flags(one_word, 0);
             if skel.maps.rodata_data.as_ref().unwrap().cake_deep_idle_mask == 0 {
                 skel.progs.cake_cpu_idle.set_autoload(false);
             }
@@ -2667,6 +2686,19 @@ mod tests {
         assert!(super::release_version("7.0.12") < (7, 1));
         assert!(super::release_version("6.19-rc1") < (7, 1));
         assert_eq!(super::release_version(""), (0, 0));
+    }
+
+    #[test]
+    fn ops_flags_omit_absent_613_and_builtin_idle_on_one_word() {
+        // Simulated 6.12 kernel where SCX_OPS_ALLOW_QUEUED_WAKEUP is absent (0).
+        assert_eq!(super::cake_ops_flags_from(true, 0, 0, 0x1, 0x4), 0x4);
+        assert_eq!(super::cake_ops_flags_from(false, 0, 0, 0x1, 0x4), 0x5);
+        // 6.13+ kernel with ALLOW_QUEUED_WAKEUP (0x20) and optional signal flag (0x80).
+        assert_eq!(super::cake_ops_flags_from(true, 0x80, 0x20, 0x1, 0x4), 0xa4);
+        assert_eq!(
+            super::cake_ops_flags_from(false, 0x80, 0x20, 0x1, 0x4),
+            0xa5
+        );
     }
 
     #[test]

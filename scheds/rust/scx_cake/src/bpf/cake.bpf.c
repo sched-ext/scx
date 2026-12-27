@@ -192,13 +192,6 @@ UEI_DEFINE(uei);
 #define CAKE_ENQ_PREEMPT  ((u64)1 << 32)
 #define CAKE_ENQ_REENQ    ((u64)1 << 40)
 /* An idle claim can lose its CPU before insertion: IMMED returns it via enqueue; 0 if absent. */
-#define CAKE_ENQ_IMMED    __COMPAT_ENUM_OR_ZERO(enum scx_enq_flags, SCX_ENQ_IMMED)
-#define CAKE_KICK_IDLE    bpf_core_enum_value(enum scx_kick_flags,   SCX_KICK_IDLE)
-#define CAKE_KICK_PREEMPT bpf_core_enum_value(enum scx_kick_flags,   SCX_KICK_PREEMPT)
-#define CAKE_TASK_QUEUED  bpf_core_enum_value(enum scx_ent_flags,    SCX_TASK_QUEUED)
-/* IMMED on a local DSQ: core re-enqueues the task when a higher class preempts it; 0 if absent. */
-#define CAKE_TASK_IMMED   SCX_TASK_IMMED
-/* Linux 7.3+ (bit 12) / 7.4+ (bit 28) re-enqueue reason via CO-RE; 0 on older kernels. */
 #define CAKE_CORE_ENUM_OR_ZERO(__type, __ent)					\
 ({										\
 	u64 __ret = 0;								\
@@ -206,6 +199,13 @@ UEI_DEFINE(uei);
 		__ret = bpf_core_enum_value(__type, __ent);			\
 	__ret;									\
 })
+#define CAKE_ENQ_IMMED    CAKE_CORE_ENUM_OR_ZERO(enum scx_enq_flags, SCX_ENQ_IMMED)
+#define CAKE_KICK_IDLE    bpf_core_enum_value(enum scx_kick_flags,   SCX_KICK_IDLE)
+#define CAKE_KICK_PREEMPT bpf_core_enum_value(enum scx_kick_flags,   SCX_KICK_PREEMPT)
+#define CAKE_TASK_QUEUED  bpf_core_enum_value(enum scx_ent_flags,    SCX_TASK_QUEUED)
+/* IMMED on a local DSQ: core re-enqueues the task when a higher class preempts it; 0 if absent. */
+#define CAKE_TASK_IMMED   SCX_TASK_IMMED
+/* Linux 7.3+ (bit 12) / 7.4+ (bit 28) re-enqueue reason via CO-RE; 0 on older kernels. */
 #define CAKE_TASK_REENQ_MASK \
 	CAKE_CORE_ENUM_OR_ZERO(enum scx_ent_flags, SCX_TASK_REENQ_REASON_MASK)
 #define CAKE_TASK_REENQ_IMMED \
@@ -4352,7 +4352,7 @@ void BPF_STRUCT_OPS(cake_exit, struct scx_exit_info *ei)
 	UEI_RECORD(uei, ei);
 }
 
-/* QUEUED_WAKEUP: enqueue's current may not be the waker. ENQ_EXITING, or cpu_release ejects us. */
+/* Flags are resolved from live kernel BTF in main.rs so 6.12+ kernels skip unsupported bits. */
 SCX_OPS_DEFINE(cake_ops,
 	       .select_cpu	= (void *)cake_select_cpu,
 	       .enqueue		= (void *)cake_enqueue,
@@ -4370,8 +4370,6 @@ SCX_OPS_DEFINE(cake_ops,
 	       .disable		= (void *)cake_disable,
 	       .init		= (void *)cake_init,
 	       .exit		= (void *)cake_exit,
-	       .flags		= SCX_OPS_ALLOW_QUEUED_WAKEUP |
-				  SCX_OPS_KEEP_BUILTIN_IDLE |
-				  SCX_OPS_ENQ_EXITING,
+	       .flags		= 0,
 	       .timeout_ms	= WATCHDOG_TIMEOUT_MS,
 	       .name		= "cake");
