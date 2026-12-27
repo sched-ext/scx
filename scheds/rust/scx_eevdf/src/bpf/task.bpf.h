@@ -635,17 +635,25 @@ static u64 task_join_weight(const struct task_struct *p, const task_ctx_t *tctx,
 /*
  * Take @tctx out of its pack's reference and out of its group's load, the
  * two memberships a task has on a cid and gives up together.
+ *
+ * A global function: it is verified once, not once per path that gets here,
+ * which keeps ops.dispatch() within the verifier's budget.
  */
-static void task_vref_leave(task_ctx_t *tctx)
+__noinline int task_vref_leave(task_ctx_t *tctx __arg_arena)
 {
-	grp_q_t *gq = tctx->gq;
+	grp_q_t *gq;
 
+	TOUCH_ARENA();
+
+	gq = tctx->gq;
 	vref_leave(&tctx->se);
 	if (gq) {
 		tctx->gq = NULL;
 		grp_load_add(gq, -(s64)tctx->gw);
 		grp_nr_add(gq, -1);
 	}
+
+	return 0;
 }
 
 /*
