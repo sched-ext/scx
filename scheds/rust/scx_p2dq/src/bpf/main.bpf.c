@@ -261,7 +261,7 @@ static __always_inline u64 clamp_slice(u64 slice_ns)
 
 static __always_inline u64 shard_dsq_id(u32 llc_id, u32 shard_id)
 {
-	return ((MAX_DSQS_PER_LLC * MAX_LLCS) << 3) + (llc_id * MAX_DSQS_PER_LLC) + shard_id;
+	return ((MAX_DSQS_PER_LLC * MAX_LLCS) << 3) + (llc_id * MAX_LLC_SHARDS) + shard_id;
 }
 
 static __always_inline u64 cpu_dsq_id(s32 cpu)
