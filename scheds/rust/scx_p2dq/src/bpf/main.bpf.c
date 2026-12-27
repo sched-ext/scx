@@ -794,6 +794,26 @@ static __always_inline bool cpu_is_online(s32 cpu)
 	       cpu_online[(u32)cpu & (MAX_CPUS - 1)];
 }
 
+/*
+ * Pick any online CPU of @allowed, a task's p->cpus_ptr. That can hold CPUs that
+ * are possible but offline, and p2dq_init() creates per-CPU DSQs for online
+ * CPUs only: an insert into the DSQ of an offline CPU ejects the scheduler.
+ *
+ * All CPUs of a sleeping task can be offline. Any online CPU does then: the
+ * kernel gives such a task a new affinity before it runs again.
+ */
+static __always_inline s32 pick_any_online_cpu(const struct cpumask *allowed)
+{
+	const struct cpumask *online = scx_bpf_get_online_cpumask();
+	u32 cpu = bpf_cpumask_any_and_distribute(allowed, online);
+
+	if (cpu >= topo_config.nr_cpus)
+		cpu = bpf_cpumask_any_distribute(online);
+	scx_bpf_put_cpumask(online);
+
+	return cpu;
+}
+
 struct {
 	__uint(type, BPF_MAP_TYPE_ARRAY);
 	__type(key, u32);
@@ -1291,7 +1311,7 @@ static s32 pick_idle_affinitized_cpu(struct task_struct *p, task_ctx *taskc,
 		}
 	}
 
-	cpu = bpf_cpumask_any_distribute(p->cpus_ptr);
+	cpu = pick_any_online_cpu(p->cpus_ptr);
 
 found_cpu:
 	scx_bpf_put_cpumask(idle_cpumask);
@@ -2134,11 +2154,11 @@ static void async_p2dq_enqueue(struct enqueue_promise *ret,
 						target_cpu = llc_cpu;
 					} else {
 						// Fallback to random CPU in affinity mask
-						target_cpu = bpf_cpumask_any_distribute(p->cpus_ptr);
+						target_cpu = pick_any_online_cpu(p->cpus_ptr);
 					}
 				} else {
 					// Fallback to random CPU in affinity mask
-					target_cpu = bpf_cpumask_any_distribute(p->cpus_ptr);
+					target_cpu = pick_any_online_cpu(p->cpus_ptr);
 				}
 			}
 
@@ -2890,7 +2910,7 @@ static s32 peek_cpumask_any_distribute(struct task_struct *p)
 
 	tp = bpf_task_from_pid(p->pid);
 	if (tp) {
-		result = bpf_cpumask_any_distribute(tp->cpus_ptr);
+		result = pick_any_online_cpu(tp->cpus_ptr);
 		bpf_task_release(tp);
 	}
 	return result;
@@ -2935,7 +2955,7 @@ static void p2dq_dispatch_impl(s32 cpu, struct task_struct *prev)
 							break;
 						}
 						// Move mismatched task to its target CPU's affn_dsq
-						target_cpu = bpf_cpumask_any_distribute(p->cpus_ptr);
+						target_cpu = pick_any_online_cpu(p->cpus_ptr);
 						if (target_cpu >= 0 && target_cpu < NR_CPUS) {
 							target_cpuc = lookup_cpu_ctx(target_cpu);
 							if (target_cpuc) {
