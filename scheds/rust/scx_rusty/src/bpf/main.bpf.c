@@ -773,8 +773,13 @@ static u64 task_compute_dl(struct task_struct *p, struct task_ctx *taskc,
 	 *
 	 * In other words, the "CPU request length" which is used to determine
 	 * the actual absolute vtime that the task is dispatched with.
+	 *
+	 * avg_runtime follows the total runtime since the task last slept, so
+	 * it has to be capped. Otherwise a task that hasn't slept for a minute
+	 * is queued a minute behind the tasks that sleep, and starves.
 	 */
-	return scale_inverse_fair(taskc->avg_runtime, lat_scale);
+	return scale_inverse_fair(min(taskc->avg_runtime, DL_MAX_LATENCY_NS),
+				  lat_scale);
 }
 
 static void clamp_task_vtime(struct task_struct *p, struct task_ctx *taskc, u64 enq_flags)
@@ -861,7 +866,8 @@ static bool task_set_domain(struct task_struct *p __arg_trusted,
 		cast_kern(new_domc);
 		scx_bpf_task_set_dsq_vtime(p, dom_min_vruntime(new_domc));
 		taskc->deadline = p->scx.dsq_vtime +
-				  scale_inverse_fair(taskc->avg_runtime, taskc->weight);
+				  scale_inverse_fair(min(taskc->avg_runtime, DL_MAX_LATENCY_NS),
+						     taskc->weight);
 		bpf_cpumask_and(t_cpumask, cast_mask(d_cpumask), p->cpus_ptr);
 	}
 
