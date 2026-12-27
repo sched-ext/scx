@@ -22,7 +22,7 @@ enum consts {
 	MAX_COMM = 16,
 	MAX_SUBCELL_MATCH_ORS = 4,
 	MAX_SUBCELL_MATCH_ANDS = 4,
-	/* Fixed-point scale of a task's demand: 1.0 == 1 << DEMAND_SHIFT. */
+	/* Scale of accumulated demand; task estimates may keep extra fractional bits. */
 	DEMAND_SHIFT = 10,
 	USAGE_HALF_LIFE = 100000000, /* 100ms */
 
