@@ -15,7 +15,7 @@ Inputs: task behaviour, idle CPUs and topology. Games are never identified by na
 | One-word host | every present CPU ID is below 64, so one 64-bit word holds a CPU set |
 | Handoff floor | startup-calibrated wake-then-block quantum (`2 x (same + cross)` pinned ping-pong probe within permitted CPU affinity, 1,024 to 12,000 ns; fallback 1,464 ns): a run this short "woke someone and got out of the way" |
 | Seat | one-word hosts: the CPU a stage task last blocked on. Others avoid it while it sits idle; once something else runs there, the stage may take it back |
-| Fixed home | one-word hosts, uncrowded: a core claimed every 64 blocks by an unpinned thread running >= 1/5 of a 64 ms window (released below 1/10 or when crowded), tracked in a 512-slot PID hash table and pre-expanded across core siblings; when no unowned core is free, homes unsampled past 2 s are reclaimed before ranking without falling back when no core qualifies |
+| Fixed home | one-word hosts: a physical core claimed every 64 blocks by an unpinned `nice <= 0` non-batch/non-idle thread running >= 1/5 of a 64 ms window (released below 1/10), tracked in a 512-slot PID hash table, primary-CPU owner/elevated-nice bitmasks (`cake_home_owners`, `cake_home_nice`), and SMT-expanded `cake_home_cores`. When > `nr_online_cores` tasks exceed 20%, Cake enters Tier-1 heavy-only mode capped at 25% of physical cores (`>= 55%` CPU, or `nice < 0` and `>= 40%` CPU; elevated-nice anchors reclaim slots from `nice >= 0` workers) and disables all homes only past 50% heavy saturation. Background `nice > 0`, `SCHED_BATCH` and `SCHED_IDLE` tasks never claim homes or increment the census. Stale homes unsampled past 2 s are reclaimed before ranking |
 | IRQ-busy | an IRQ sink, inside a handler now, or IRQ-hot on a patched kernel ([signals](#interrupt-aware-placement)) |
 
 | Queue | Holds |
@@ -32,7 +32,7 @@ mean burst = `sum_exec_runtime / nvcsw`.
 | Starved | mean wait > mean burst | never preempted on wake; deeper wake key |
 | Turn-starved | mean wait > 2 x mean burst | takes the wake path; may leave its home |
 | Stage | mean burst >= calibrated seat burst (`100 x cross_median`, clamped 64 to 256 us) | earns a seat; keeps its home on SYNC wakes; may move to the preferred LLC |
-| Sub-handoff | mean burst < handoff floor (`2 x` handoff floor when no allowed whole core is idle in the LLC) | keeps its warm home even when turn-starved or when its SMT sibling is busy |
+| Sub-handoff | mean burst < `4 x` handoff floor when a whole idle core exists on the LLC, or `< 2 x` handoff floor when all cores are busy | keeps its warm home even when turn-starved or when its SMT sibling is busy |
 
 ---
 
@@ -67,12 +67,12 @@ flowchart LR
 
 | Step | Rule |
 |---|---|
-| Fixed home | An owner returns to its allowed home first, keeping it off the serial handoff path. Non-owners cannot plant a stage seat on an active fixed-home core. When a higher scheduling class already occupies it, Cake tries another allowed idle CPU, preferring the same LLC. If the claim fails, normal enqueue handles the wake. |
+| Fixed home | An owner returns to its allowed home first with at least a 750 us grant (matching its wake-preempt shield), keeping it off the serial handoff path. Non-owners skip active fixed-home cores on warm `prev_cpu` (even during brief owner sleeps) and cannot plant a stage seat there. When a higher scheduling class already occupies the home, Cake tries another allowed idle CPU, preferring the same LLC; if the claim fails, normal enqueue handles the wake |
 | Serial handoff | queue behind the waker on its CPU, no preempt, when: the wakee is not a stage; that CPU's last 3 runs each woke a task and blocked within the handoff floor; the waker is within one handoff of its mean burst end; that CPU's own and local queues are empty; >= 3/4 of its LLC is idle; it is not IRQ-busy; the wake is not `WAKE_SYNC` (except `PF_IO_WORKER`) or a device wake (patched kernel). `ops.running` verifies the placement wait and drops confidence if it exceeds 2x `handoff_max` |
 | Seat retake | a stage task takes its seat back from a queued, unpinned, non-stage task that does not own an uncrowded fixed home on that CPU, with PREEMPT (enqueue reroutes that task); only once something else ran there, never on an IRQ-busy CPU |
-| Warm home | the previous CPU, if idle. Skipped for: a SYNC wake that is neither a stage nor `PF_IO_WORKER`; a core not fully idle (one-word hosts, except `PF_IO_WORKER` and sub-handoff tasks); another task's held seat; turn-starved, unless sub-handoff or (on one-word hosts) no allowed whole core is idle in the LLC; IRQ-busy; a contended core (wide hosts) |
+| Warm home | the previous CPU, if idle. Skipped for: an active fixed-home core owned by another task; a SYNC wake that is neither a stage nor `PF_IO_WORKER`; a core not fully idle when a whole idle core is free on the LLC (or for `nice > 0` tasks; saturated SMT cores keep warm `prev_cpu` for `nice <= 0` tasks, plus `PF_IO_WORKER` and sub-handoff tasks); another task's held seat; turn-starved, unless sub-handoff or (on one-word hosts) no allowed whole core is idle in the LLC; IRQ-busy; a contended core (wide hosts) |
 | Idle claim | one-word hosts, inside one LLC: the task's, or the waker's for a non-stage task on a multi-LLC host; a stage off the preferred LLC moves there when a whole core is free. The starting CPU first if it is a whole idle core, no seat, not an IRQ sink or deep-idle CPU, and not an active fixed-home core (when uncrowded and another clean core is free), then up to `claim_tries` picks by: big cores (hybrid), then whole idle core, then not a seat, then no IRQ sink on the core and not in deep idle, then not an active fixed-home core (uncrowded), then platform rank, then lowest ID |
-| Undecided | the previous CPU runs a task that is not starved, and the wakee is neither a kernel thread nor turn-starved: claim a clean idle CPU (below). Otherwise enqueue routes it |
+| Undecided | if `prev_cpu` is no longer allowed on a one-word host, returns the highest-ranked allowed online CPU (`cake_online_word`, P-cores first on hybrid); otherwise if `prev_cpu` runs a task that is not starved, and the wakee is neither a kernel thread nor turn-starved: claim a clean idle CPU (below). Otherwise enqueue routes it |
 
 **Clean idle pick** (enqueue uses it too): one-word hosts rank the task's LLC as above
 in two passes, first skipping IRQ-busy CPUs and those with a tick due. If
@@ -87,21 +87,24 @@ take a whole idle core, then any idle CPU.
 | Kernel-thread wake, unpinned | clean idle CPU, flat 3 ms slice; else the wake path |
 | Kernel-thread wake, pinned | its CPU's local queue, flat 3 ms; preempts if its key is more than 3 ms earlier than the occupant's live vtime |
 | Turn-starved wake, unpinned | the wake path |
-| Wake whose CPU runs a task that is not starved (unpinned) | that task is past its slice, the tick has not stopped it, and it is neither a stage on its own seat nor an uncrowded fixed-home owner on its home: preempt it; else pool + idle kick |
-| Forced requeue, or seat collision (unpinned) | clean idle CPU; else pool + idle kick |
-| Pinned wake, own queue empty | its CPU's local queue at once, no dispatch pass: when that CPU is idle, or to preempt its occupant by the same test, with its own slice |
+| Wake whose CPU runs a task that is not starved (unpinned) | that task is past its slice, the tick has not stopped it, it is not an elevated-nice occupant (`nice < 0`) facing a lower-priority waker, and it is neither a stage on its own seat nor an uncrowded fixed-home owner on its home: preempt it; else pool + idle kick |
+| Forced requeue, or seat collision (unpinned) | on Linux 7.3+/7.4+, an `SCX_TASK_REENQ_IMMED` bounce on an uncrowded fixed home reclaims the home with PREEMPT; otherwise claim a clean idle CPU; else for `SCX_TASK_REENQ_PREEMPTED` elevated-nice or fixed-home tasks run wake placement; else pool + idle kick |
+| Pinned wake, own queue empty | its CPU's local queue at once, no dispatch pass: when that CPU is idle, or to preempt its occupant by the same test (never `SCHED_BATCH`/`SCHED_IDLE`, shielding fresh occupants up to `min(187.5 us, wakee burst)`), with its own slice |
 | Anything else: continuation, pinned wake, other wakes | its CPU's owner queue (a pinned wake may preempt by the same test, with its own slice, sent as a kick), then kick an idle CPU unless the task is still on its CPU with nothing else waiting there or in its pool |
 
 **Wake path**, in order:
 
 1. A wake racing its own switch-out goes to its owner queue.
 2. A clean idle CPU.
-3. Preempt the CPU's occupant if the wakee's raw vtime (before the key floor) is
-   earlier than the occupant's live vtime and the occupant ran >= min(wakee slice,
-   187.5 us). Never a starved task, a stage on its own seat, or an uncrowded
-   fixed-home owner within its first 750 us.
+3. Preempt the CPU's occupant (never for `SCHED_BATCH`/`SCHED_IDLE` wakers) if
+   the wakee's raw vtime (before the key floor) is earlier than the occupant's
+   live vtime and the occupant ran >= min(burst-proportional slice, 187.5 us).
+   Elevated-nice occupants (`nice < 0`) are additionally shielded for 750 us
+   against lower-priority wakers unless the waker is starved. Never preempts a
+   starved task, a stage on its own seat, or an uncrowded fixed-home owner
+   within its first 750 us.
 4. The same test on up to `probe_depth` neighbours (`clamp(widest LLC / 5, 2, 6)`) in steal order (IDs below 128), with
-   min(wakee slice, 750 us).
+   min(burst-proportional slice, 750 us).
 5. The pool, one more idle search and kick; if none is free, multi-LLC hosts offer it
    to an idle CPU on another LLC.
 
@@ -116,9 +119,9 @@ flowchart LR
 |---|---|
 | Offer | multi-LLC: an idle CPU picked by another LLC serves that LLC's pool at once |
 | Own queue or pool | pool first if the own queue is empty, its head's key is more than 3 ms earlier, or it went unserved for 24 ms; then the other |
-| Seat stays free | a held seat with an empty own queue claims and kicks a free non-seat CPU on its LLC that can run the work, and stays idle; it serves the pool itself if no claim wins or the pool went unserved for 24 ms |
-| Forward | one-word hosts, both moves failed (affinity): kick an idle CPU on this LLC that can run the pool head, non-seat first |
-| Steal | other owner queues in steal order, SMT sibling first; another LLC's queue only if its head is a slice behind the frontier |
+| Seat / home stays free | a held seat or active fixed-home core with an empty own queue claims and kicks a free unreserved CPU on its LLC that can run the work, and stays idle; it serves the pool itself if no claim wins or the pool went unserved for 24 ms |
+| Forward | one-word hosts, both moves failed (affinity): kick an idle CPU on this LLC that can run the pool head, non-seat and non-home first |
+| Steal | other owner queues in steal order, SMT sibling first, gated by thief-cleared `smask` (split from owner-cleared `qmask`, guarded by per-CPU `qgen` and a `depth > 0` check so empty DSQ locks are skipped); another LLC's queue only if its head is a slice behind the frontier |
 | Other pools | multi-LLC: only a head a slice behind the frontier, or a pool unserved for 24 ms |
 | Nothing | both queues empty: re-pick up to 4 times for a pool insert under way; then `prev`, if still runnable, keeps running with a fresh slice |
 
@@ -175,7 +178,7 @@ flowchart TD
 |---|---|
 | ID span | counts sparse and offline IDs, not just online CPUs |
 | Steal order | same LLC, then LLCs with the same cache size, then the rest; within each, SMT sibling first, then the following IDs, wrapping. Precomputed below ID 128; wider hosts walk a ring |
-| Idle word | one-word hosts: cake keeps its own word of really idle CPUs, changed only by `ops.update_idle`, the dispatch re-arm and `ops.dispatch`'s clear when a queued prev's slice ends (bypass hides idle exits), and runs without `SCX_OPS_KEEP_BUILTIN_IDLE`, so the kernel stops updating its masks. A claim sets a bit in a second word on the same line, cleared when that CPU next goes idle. Claimable is idle and not claimed; the whole-core read ignores claims, so a claimed core stays whole until that CPU runs. Wide hosts keep the kernel's masks and picker |
+| Idle word | one-word hosts: cake keeps its own word of really idle CPUs, changed only by `ops.update_idle`, the dispatch re-arm (skipped while `pend_spin > 0`) and `ops.dispatch`'s clear when a queued prev's slice ends (bypass hides idle exits), and runs without `SCX_OPS_KEEP_BUILTIN_IDLE`, so the kernel stops updating its masks. Reserved seat and fixed-home cores skip self-kick on idle entry when a free shallow-idle peer covers the LLC. A claim sets a bit in a second word on the same line, cleared when that CPU next goes idle. Claimable is idle and not claimed; the whole-core read ignores claims, so a claimed core stays whole until that CPU runs. Wide hosts keep the kernel's masks and picker |
 | Claim tries | max(4, online CPUs in the widest LLC / 4) |
 | Neighbour probe depth | clamp(online CPUs in the widest LLC / 5, 2, 6) |
 | Preferred LLC | On a one-package, multi-LLC host within the idle word, prefer an LLC when all its cores outrank every core outside it. If ranks overlap on a two-LLC X3D system, use the driver's startup mode and measured unified L3 sizes. Cache mode prefers the larger L3 and frequency mode the smaller one. Ambiguous inputs give no die preference. A fixed home uses an eligible unowned core on the preferred LLC when available. |
@@ -192,7 +195,7 @@ discovery as scheduler startup and prints the selected mask and its source.
 
 | Signal | Source |
 |---|---|
-| IRQ sink | event-driven in BPF with zero userspace polling: every 128th outermost IRQ/softirq exit (minimum 250 ms jiffies window) reads per-CPU `kernel_cpustat` (`IRQ + softirq`); > 3.12% (1/32) flags the CPU and its SMT sibling core, <= 1.56% (1/64) clears it. Flagged sinks stay a strict minority (< 1/2 online CPUs) across all CPU words, and quiet sinks expire after 2 s on census rollover (or per-window on wide hosts) |
+| IRQ sink | event-driven in BPF with zero userspace polling: every 128th outermost IRQ/softirq exit (minimum 250 ms jiffies window) reads per-CPU `kernel_cpustat` (`IRQ + softirq`); > 3.12% (1/32) flags the CPU and its SMT sibling core via lock-free CAS + `xchg`, <= 1.56% (1/64) clears it. Flagged sinks stay a strict minority (< 1/2 online physical cores via `nr_online_cores`, 4-way SMT safe) across all CPU words, and quiet sinks expire after 2 s on census rollover (or per-window on wide hosts) |
 | Handler running now | IRQ and softirq entry/exit hooks keep a per-CPU depth |
 | Tick about to fire | next tick within one wake hop (startup probe p99; off if that exceeds a quarter tick) |
 | IRQ-hot (patched kernel) | `--kernel-signals on`: more than 1/8 of recent time in handlers |
@@ -205,7 +208,9 @@ Hints only: a noisy CPU is still used when nothing cleaner is free.
 
 Virtual runtime charges CPU time scaled by nice weight. A shared frontier, raised in
 `ops.running`, bounds how old a key can be (not a strict global order). `ops.running`
-also stamps each run with the CPU's rq clock as the kernel last updated it.
+stamps each run's clock, `dsq_vtime`, and reciprocal-weight index into the per-CPU
+`cake_run_slot` (before publishing `pid`) so `cake_frontier_candidate` sweeps active
+occupants locklessly without calling `scx_bpf_cpu_curr`.
 
 | Key floor | |
 |---|---|
@@ -216,17 +221,21 @@ also stamps each run with the CPU's rq clock as the kernel last updated it.
 Slice (ns), with one division:
 
 ```text
-n     = voluntary switches | 1
-want  = min(2 * floor(runtime / n), floor(age / (2 * n)))
-cap   = 750000 if want >= 3000000 else 1500000
-slice = max(slice_floor, min(want, cap))
+n          = voluntary switches | 1
+want       = min(2 * floor(runtime / n), floor(age / (2 * n)))
+cap        = 750000 if want >= 3000000 else 1500000
+wake_slice = max(slice_floor, min(want, cap))
+exec_slice = max(32768, wake_slice)          # >= 750000 on an active fixed-home wake
 ```
 
 `slice_floor` is calibrated at startup from the pinned same-CPU switch probe (512 to 4096 ns,
-tag-aligned), decoupled from the handoff floor (`handoff_max`) and deep-idle exit threshold.
-Startup probes stay within the loader's permitted CPU affinity; when only one CPU is allowed
-(or cross-CPU pinning is unavailable), Cake calibrates `slice_floor` from the same-CPU sample,
-keeps the fallback `handoff_max`, and leaves the tick predictor off.
+tag-aligned) and governs wake-preemption protection so microsecond sleepers remain responsive.
+Execution grants apply a decoupled 32.8 us floor (`CAKE_EXEC_SLICE_FLOOR_NS = 32768`) to
+prevent tiny GPU-submission threads from expiring mid-burst, and fixed-home placements align
+their grant to the 750 us fixed-home shield. Startup probes stay within the loader's permitted
+CPU affinity; when only one CPU is allowed (or cross-CPU pinning is unavailable), Cake
+calibrates `slice_floor` from the same-CPU sample, keeps the fallback `handoff_max`, and
+leaves the tick predictor off.
 
 A task that wants a whole 3 ms slice never blocks inside it: it is a compute task, and
 its grant is capped at half of what the others get.

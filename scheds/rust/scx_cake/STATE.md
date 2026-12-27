@@ -11,6 +11,87 @@
 
 ---
 
+## 2026-12-27 · scx_cake 1.4.9 on nightly (`17c13fe7d`)
+
+Landed and pushed to `origin/RitzDaCat/scx_cake-nightly` (`17c13fe7d`, release
+`scx_cake 1.4.9`, Linux `7.4.0-1-cachyos`, Ryzen 7 9800X3D 8C/16T). All 58
+unit/CLI tests, `cargo clippy --all-targets -Dwarnings`, `comment_lint.py`
+(`0.11`), `call_depth.py` (`cake_dispatch` 7, `cake_running` 4, max 8),
+`pool_regressions.py`, `pool_aba_ordering.py` (37 packed states),
+`irq_hot_regressions.py`, and `--inspect-bpf` (`probe=0` and `probe=1`) pass
+on Linux 7.4.
+
+- **Key mechanisms landed in 1.4.9:**
+  - **Tier-1 fixed homes with `nice` isolation:** when > `nr_online_cores`
+    tasks exceed 20% CPU, switches to a heavy-only tier capped at 25% of
+    physical cores (`>= 55%` CPU or `nice < 0 && >= 40%`), shutting off all
+    homes past 50% heavy saturation. Primary-CPU bitmasks (`cake_home_owners`,
+    `cake_home_nice`) let elevated-nice anchors reclaim slots from `nice >= 0`
+    workers without counter drift; `nice > 0`, `SCHED_BATCH`, and `SCHED_IDLE`
+    never claim homes or increment the census. Fixed-home wake grants align to
+    the 750 us shield and non-owners skip active home cores on warm `prev_cpu`.
+  - **Split `qmask`/`smask` + `qgen` + `depth <= 0` guard:** separates
+    owner-cleared `qmask` from thief-cleared `smask` and skips empty DSQ moves.
+    Hot `.bss` and `.rodata` (including `cake_core_mates` on page 0) compacted;
+    portable acquire barriers and lock-free CAS/`xchg` IRQ hot mask updates.
+  - **Lockless frontier & Linux 7.4 CO-RE:** stamps `vtime` and `cidx` into
+    `cake_run_slot` (128 B) for a lockless `cake_frontier_candidate` sweep;
+    relocates `SCX_TASK_REENQ_*` via `bpf_core_enum_value()` for 7.4 bit 28;
+    reclaims fixed homes on `REENQ_IMMED` bounce and scopes `REENQ_PREEMPTED`
+    wake placement to elevated-nice / fixed-home tasks.
+  - **Preemption, slice floor & SMT locality:** shields `nice < 0` occupants
+    from lower-priority wakers, decouples the 32.8 us execution slice floor
+    from burst-proportional wake protection, retains warm `prev_cpu` on
+    saturated SMT siblings for `nice <= 0` tasks, and computes SHA-256 build
+    identity in process.
+
+- **`cakebench cost` (`appsim`, `helldivers2-mission-fitted.conf`, 8 mirrored
+  slots `ABBABAAB`, `1.4.7` `e886c3d2e365` sha `578b8c376085` vs. `1.4.9`
+  `17c13fe7d87c` sha `608636f9f322`):**
+  - *Caveat:* all slots flagged `noise_class: noisy` due to a concurrent
+    `nice +19` Unreal Engine 5.8 automation test job (`FabledSkiesUnreal`,
+    100-459% external CPU); matched-external-load pairs (`s4,s6` vs `s5,s8`,
+    both 121-139% ext CPU) confirm the same direction.
+  - **Callback costs (`20261227T102941_appsim`, `bpf_stats=1`):**
+    `cake_dispatch` **67.61 -> 22.17 ns/run (-67.2%, 3.0x faster)** (matched:
+    60.05 -> 20.25 ns); `cake_running` **39.37 -> 30.77 ns/run (-21.9%)**
+    (matched: 39.05 -> 33.40 ns); `cake_stopping` **24.14 -> 20.53 ns/run
+    (-15.0%)**; `cake_update_idle` **12.82 -> 12.25 ns/run (-4.4%)**;
+    `cake_select_cpu` **97.87 -> 97.38 ns/run (-0.5%)**; total BPF CPU
+    **63.63 -> 42.57 ms/s (-33.1%; matched: 65.25 -> 48.71 ms/s, -25.3%)**;
+    `appsim` 0.1% low FPS **1,444.3 -> 1,469.6 FPS (+1.8%)**, `p99.9`
+    **0.657 -> 0.652 ms**.
+  - **Frames-only (`20261227T104223_appsim`, `--frames-only`, `bpf_stats=0`):**
+    0.1% low FPS **1,443.1 -> 1,473.2 FPS (+30.2 FPS / +2.1%)**, 1% low FPS
+    **1,561.0 -> 1,566.3 FPS**, `p99.9` **0.661 -> 0.654 ms (-1.1%)**.
+  - **3-way `bootstrap-ue5-120.conf` (frames-only, 6 mirrored slots `ABCCBA`,
+    EEVDF vs. `1.4.7` vs. `1.4.9`):** frame-time jitter `sigma_ms` **47.5 us
+    (EEVDF) -> 14.0 us (1.4.7) -> 6.5 us (1.4.9, 2.2x tighter than 1.4.7 and
+    7.3x tighter than EEVDF)**; 0.1% low FPS **109.31 (EEVDF, worst 99.27) ->
+    119.39 (1.4.7) -> 119.35 (1.4.9, matched slot 119.42; held 119.28 even at
+    39.3% busy)**.
+
+- **Observational live Helldivers 2 thread health (mirrored 6-arm ABCCBA,
+  release `probe=0`, 15 s/arm, EEVDF vs. `1.4.8` vs. `1.4.9`):**
+  - `main` (`nice -4`): wait **9.53 -> 4.16 -> 1.22 ms/s** (-87% vs EEVDF,
+    -71% vs 1.4.8), invol chops **809 -> 295 -> 80/s** (-90% vs EEVDF),
+    migrations **1,017 -> 1,055 -> 302/s** (-70% vs EEVDF); 77-97% single-core
+    residency across 3/3 starts.
+  - `renderer` (`nice -3`): wait **7.49 -> 6.13 -> 3.37 ms/s** (-55% vs EEVDF,
+    -45% vs 1.4.8), invol chops **817 -> 397 -> 212/s** (-74% vs EEVDF),
+    migrations **903 -> 1,113 -> 693/s** (-38% vs 1.4.8, -23% vs EEVDF);
+    73-87% single-core residency across 3/3 starts.
+  - Whole game: CPU delivered **690.9% -> 690.6% -> 696.9%** (+6.0% vs EEVDF),
+    ALL wait **810.2 -> 181.8 -> 179.8 ms/s** (4.5x lower vs EEVDF), host `sys`
+    CPU **32.1% -> 30.1% -> 29.5%**, CPU PSI **37.3 -> 15.9 -> 15.8 ms/s**.
+
+- **Owed for full quiet sign-off:** quiet (`low`-noise) `cakebench cost`
+  `appsim` rerun once background UE5 tests are idle, 8-block `cakebench
+  native-pair` suite checks, MangoHud `cakebench game ab` FPS/frametime
+  captures, and verification on dual-CCD X3D and Intel hybrid hardware.
+
+---
+
 ## Queue repair handoff (2026-12-20)
 
 The November snapshot below is historical. At review the nightly branch

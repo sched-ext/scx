@@ -1,6 +1,6 @@
 # Cake layout
 
-Where things live (checked 2026-12-16). Tracked files: `git ls-files scheds/rust/scx_cake`.
+Where things live (checked 2026-12-27). Tracked files: `git ls-files scheds/rust/scx_cake`.
 
 | Location | Holds |
 |---|---|

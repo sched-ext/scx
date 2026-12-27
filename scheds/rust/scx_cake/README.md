@@ -78,6 +78,7 @@ build machine, and falls back when a feature is missing.
 | Feature | Needs | Without it |
 |---|---|---|
 | Cached rq clock (`ops.running`, pool stamps) | stock 6.14 or newer | `scx_bpf_now()` |
+| Requeue cause classification (`SCX_TASK_REENQ_*`) | stock 7.3 / 7.4 or newer | falls back to pool |
 | Native CTZ/POPCNT | patch 1, and x86 BMI1 and POPCNT | portable bit math |
 | Direct DSQ index | patch 3, kernel side only | hash lookup |
 | `--kernel-signals` (input and fence wakes, IRQ time) | patch 4 | reports it unavailable and runs normally |
@@ -99,6 +100,7 @@ experimental-patches.
 | Virtual runtime | CPU time scaled by nice weight; queues are ordered by it, oldest first |
 | Slice | how long a task may run before the scheduler looks again |
 | Seat | a CPU that a pipeline-stage task, one whose mean burst meets the calibrated seat-burst threshold (64 to 256 us), returns to; a preference, not a reservation |
+| Fixed home | a physical core anchored to a busy, unpinned, normal-or-elevated priority thread on one-word hosts; under heavy worker-pool crowding, switches to a Tier-1 cap (25% of cores) for the dominant frame/render threads |
 
 ### The path of a task
 
@@ -133,8 +135,10 @@ first on hybrid CPUs, the platform core ranking and IRQ load. IRQ load
 counts the measured share, a handler running now and the next tick.
 
 The slice comes from the task's own run time, age and voluntary switches.
-The floor is calibrated at startup (512 to 4096 ns) and the cap is 1.5 ms.
-Kernel threads placed directly get a flat 3 ms.
+Wake-protection uses the calibrated floor (512 to 4096 ns), while execution
+grants enforce a 32.8 us floor (750 us for fixed-home wakes) and cap at
+1.5 ms (750 us for compute tasks). Kernel threads placed directly get a
+flat 3 ms.
 
 ### Where it is in the source
 
@@ -147,7 +151,7 @@ Each step is a sched_ext callback in
 | `cake_enqueue` | a task becomes runnable and was not placed | picks the route in step 2 |
 | `cake_dispatch` | a CPU's local DSQ is empty | moves work as in step 4 |
 | `cake_yield` | a task calls `sched_yield` | keeps or zeroes the slice |
-| `cake_running`, `cake_stopping` | a task starts or stops running | stamps the run, charges its virtual runtime |
+| `cake_running`, `cake_stopping` | a task starts or stops running | stamps the run, advances the frontier locklessly, charges virtual runtime and samples fixed homes |
 | `cake_init_task` | a task is forked, or cake attaches | creates the task's storage record while no rq lock is held |
 | `cake_cpu_release` | a higher scheduling class takes the CPU | re-enqueues waiting local tasks and kicks an idle CPU to serve the owner queue when possible |
 | `cake_update_idle` | a CPU goes idle or wakes | serves pool work that arrived as it went idle; keeps cake's idle word, or tracks idle CPUs past ID 63 on wide hosts |
