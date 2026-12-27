@@ -146,10 +146,13 @@ struct CpuOrderCtx {
 
 impl CpuOrderCtx {
     fn new(topology_args: Option<&scx_utils::TopologyArgs>, no_use_em: bool) -> Result<Self> {
-        let topo = match topology_args {
+        let mut topo = match topology_args {
             Some(args) => Topology::with_args(args)?,
             None => Topology::new()?,
         };
+        // Nodes without CPUs, such as CXL memory nodes, never run tasks and
+        // must not count as NUMA nodes.
+        topo.split_cpuless_nodes();
 
         let em = if no_use_em {
             Err(anyhow!("energy model disabled (--no-use-em)"))
