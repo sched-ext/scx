@@ -327,7 +327,7 @@ static inline int update_task_cpumask(struct task_struct *p, struct task_ctx *tc
 			tctx->llc = LLC_INVALID;
 		}
 
-		cpu = bpf_cpumask_any_distribute(p->cpus_ptr);
+		cpu = pick_any_online_cpu(p->cpus_ptr);
 		if (cpu >= nr_possible_cpus || cpu >= MAX_CPUS)
 			return -EINVAL;
 
@@ -879,7 +879,7 @@ static __always_inline s32 enqueue_pinned_cpu(struct task_struct *p, struct task
 	if (scx_bpf_dsq_nr_queued(tctx->dsq.raw) > 0) {
 		s32 new_cpu;
 
-		new_cpu = bpf_cpumask_any_distribute(p->cpus_ptr);
+		new_cpu = pick_any_online_cpu(p->cpus_ptr);
 		if (new_cpu >= nr_possible_cpus) {
 			scx_bpf_error("Invalid CPU: %d", new_cpu);
 			return -1;
