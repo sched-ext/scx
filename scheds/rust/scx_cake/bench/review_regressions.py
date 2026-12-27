@@ -12,8 +12,8 @@ from pathlib import Path
 
 
 def function(source, name):
-    pattern = rf"^(?:static .*|(?:s32|void) BPF_STRUCT_OPS\(){name}[,(]"
-    # Static definitions contain a return type before the function name.
+    pattern = rf"^(?:(?:static|__noinline) .*|(?:s32|void) BPF_STRUCT_OPS\(){name}[,(]"
+    # Static and global __noinline definitions contain a return type before the function name.
     match = re.search(pattern, source, re.M)
     if match is None:
         raise ValueError(f"missing function {name}")

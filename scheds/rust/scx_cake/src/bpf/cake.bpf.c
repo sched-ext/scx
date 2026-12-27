@@ -946,8 +946,8 @@ static __always_inline bool cake_pool_pending(u32 llc)
 /* Loader-filled SMT map; -1 means the CPU has no online sibling. */
 const volatile s32 cpu_sibling[MAX_CPUS];
 
-/* Out-of-line irregular SMT sibling expansion when uniform shift folding cannot apply. */
-static __noinline u64 cake_smt_expand_walk(u64 seats)
+/* Out-of-line irregular SMT sibling expansion; global so callers verify it once. */
+__noinline u64 cake_smt_expand_walk(u64 seats)
 {
 	u64 cores = seats;
 	u32 i;
@@ -1029,7 +1029,8 @@ static __always_inline void cake_irq_hot_cores_sync(void)
 	}
 }
 
-static __noinline void cake_irq_hot_set(u32 c, bool hot)
+/* Global cold subprogram: verified once rather than per expiry-loop iteration. */
+__noinline s32 cake_irq_hot_set(u32 c, u32 hot)
 {
 	u32 wi = (c >> 6) & (QMASK_WORDS - 1);
 	u64 bit = 1ULL << (c & 63);
@@ -1045,20 +1046,20 @@ static __noinline void cake_irq_hot_set(u32 c, bool hot)
 			if (next == cur) {
 				if (hot && !(READ_ONCE(cpu_irq_hot_cores) & bit))
 					cake_irq_hot_cores_sync();
-				return;
+				return 0;
 			}
 			/* Strict minority of physical cores: expanded hot mask < 1/2 online CPUs. */
 			if (hot && nr_cpu_online3 &&
 			    cake_popcnt64(cake_smt_expand(next)) * 6 >= nr_cpu_online3)
-				return;
+				return 0;
 			seen = __sync_val_compare_and_swap(&cpu_irq_hot_words[0], cur, next);
 			if (seen == cur) {
 				cake_irq_hot_cores_sync();
-				return;
+				return 0;
 			}
 			cur = seen;
 		}
-		return;
+		return 0;
 	}
 
 	barrier_var(wi);
@@ -1067,7 +1068,7 @@ static __noinline void cake_irq_hot_set(u32 c, bool hot)
 		u64 prev;
 
 		if (READ_ONCE(cpu_irq_hot_words[wi]) & bit)
-			return;
+			return 0;
 		if (nr_cpu_online3) {
 			u64 cnt = READ_ONCE(cpu_irq_hot_count);
 			bool reserved = false;
@@ -1076,7 +1077,7 @@ static __noinline void cake_irq_hot_set(u32 c, bool hot)
 				u64 seen;
 
 				if ((cnt + 1) * 6 >= nr_cpu_online3)
-					return;
+					return 0;
 				seen = __sync_val_compare_and_swap(&cpu_irq_hot_count,
 								   cnt, cnt + 1);
 				if (seen == cnt) {
@@ -1086,7 +1087,7 @@ static __noinline void cake_irq_hot_set(u32 c, bool hot)
 				cnt = seen;
 			}
 			if (!reserved)
-				return;
+				return 0;
 		}
 		prev = __atomic_fetch_or(&cpu_irq_hot_words[wi], bit, __ATOMIC_SEQ_CST);
 		if ((prev & bit) && nr_cpu_online3)
@@ -1097,6 +1098,7 @@ static __noinline void cake_irq_hot_set(u32 c, bool hot)
 		if ((prev & bit) && nr_cpu_online3)
 			__atomic_fetch_sub(&cpu_irq_hot_count, 1, __ATOMIC_RELAXED);
 	}
+	return 0;
 }
 
 /* Cold: expire any quiet sink on the 256 ms census rollover; zero hot-path cost. */
@@ -1120,7 +1122,7 @@ static __noinline void cake_irq_expire_cold(void)
 		barrier_var(c);
 		c &= CPU_WORD_BITS - 1;
 		if ((s64)(j - READ_ONCE(cake_irq_live[c].hot_jiffies)) > (s64)ttl)
-			cake_irq_hot_set(c, false);
+			cake_irq_hot_set(c, 0);
 		hot &= hot - 1;
 	}
 }
@@ -1156,7 +1158,7 @@ static __noinline void cake_irq_expire_wide(void)
 			barrier_var(c);
 			c &= MAX_CPUS - 1;
 			if ((s64)(j - READ_ONCE(cake_irq_live[c].hot_jiffies)) > (s64)ttl)
-				cake_irq_hot_set(c, false);
+				cake_irq_hot_set(c, 0);
 			hot &= hot - 1;
 		}
 	}
@@ -1229,9 +1231,9 @@ static __noinline void cake_irq_sample_cold(u32 c)
 				(delta > (el >> CAKE_IRQ_ON_SHIFT));
 		if (hot) {
 			slot->hot_jiffies = j;
-			cake_irq_hot_set(c, true);
+			cake_irq_hot_set(c, 1);
 		} else if (was_hot) {
-			cake_irq_hot_set(c, false);
+			cake_irq_hot_set(c, 0);
 		}
 	}
 	slot->sample_jiffies = j;
