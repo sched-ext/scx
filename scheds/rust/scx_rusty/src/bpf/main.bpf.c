@@ -863,6 +863,15 @@ static bool task_set_domain(struct task_struct *p __arg_trusted,
 		taskc->deadline = p->scx.dsq_vtime +
 				  scale_inverse_fair(taskc->avg_runtime, taskc->weight);
 		bpf_cpumask_and(t_cpumask, cast_mask(d_cpumask), p->cpus_ptr);
+	} else if (taskc->target_dom == new_dom_id) {
+		/*
+		 * Userspace asked for @new_dom_id and @p can't run there any
+		 * more. Drop the request: @p is queued on the DSQ of target_dom.
+		 */
+		dom_ptr cur_domc = task_domain(taskc);
+
+		if (cur_domc)
+			taskc->target_dom = cur_domc->id;
 	}
 
 	return taskc->target_dom == new_dom_id;
@@ -1178,7 +1187,7 @@ void BPF_STRUCT_OPS(rusty_enqueue, struct task_struct *p __arg_trusted, u64 enq_
 	 * Migrate @p to a new domain if requested by userland by setting target_dom.
 	 */
 	if (domc->id != taskc->target_dom &&
-	    task_set_domain(p, domc->id, false)) {
+	    task_set_domain(p, taskc->target_dom, false)) {
 		stat_add(RUSTY_STAT_LOAD_BALANCE, 1);
 		taskc->dispatch_local = false;
 		cpu = bpf_cpumask_any_distribute(cast_mask(p_cpumask));
