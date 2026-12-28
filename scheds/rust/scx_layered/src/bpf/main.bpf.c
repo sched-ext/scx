@@ -451,16 +451,16 @@ static void layer_llc_drain_disable(struct layer *layer, u32 llc_id)
 	__sync_and_and_fetch(&layer->node[nid].llcs_to_drain, ~(1LLU << llc_id));
 }
 
-static inline bool refresh_layer_cpuc(struct cpu_ctx *cpuc, struct layer *layer)
+/*
+ * Record whether the layer that owns @cpuc is protected. This is a property of
+ * the CPU, not of the task running on it. Returns true if it changed.
+ */
+static inline bool set_cpuc_protected(struct cpu_ctx *cpuc, bool is_protected)
 {
-	/* a CPU can be shared by multiple open layers */
-	cpuc->in_open_layers = (layer->kind == LAYER_KIND_OPEN);
-	cpuc->layer_id = (layer->kind == LAYER_KIND_OPEN) ? MAX_LAYERS : layer->id;
-
-	if (cpuc->is_protected == layer->is_protected)
+	if (cpuc->is_protected == is_protected)
 		return false;
 
-	cpuc->is_protected = layer->is_protected;
+	cpuc->is_protected = is_protected;
 	if (unlikely(!unprotected_cpumask)) {
 		scx_bpf_error("unprotected_cpumask not initialized");
 		return false;
@@ -485,6 +485,15 @@ static inline bool refresh_layer_cpuc(struct cpu_ctx *cpuc, struct layer *layer)
 	}
 
 	return true;
+}
+
+static inline bool refresh_layer_cpuc(struct cpu_ctx *cpuc, struct layer *layer)
+{
+	/* a CPU can be shared by multiple open layers */
+	cpuc->in_open_layers = (layer->kind == LAYER_KIND_OPEN);
+	cpuc->layer_id = (layer->kind == LAYER_KIND_OPEN) ? MAX_LAYERS : layer->id;
+
+	return set_cpuc_protected(cpuc, layer->is_protected);
 }
 
 /*
@@ -568,7 +577,7 @@ __weak s32 refresh_cpumasks(u32 layer_id)
 						/* Belongs to no layer, so none of these hold. */
 						cpuc->protect_owned = false;
 						cpuc->protect_owned_preempt = false;
-
+						protected_changed = set_cpuc_protected(cpuc, false) || protected_changed;
 					}
 					bpf_cpumask_clear_cpu(cpu, layer_cpumask);
 				}
@@ -1994,6 +2003,15 @@ skip_ddsp:
 
 	if (!(task_cpuc = lookup_cpu_ctx(task_cpu)))
 		return;
+
+	/*
+	 * @p is the last runnable task of @task_cpu and no idle CPU can take it.
+	 * @task_cpu goes idle after this enqueue without looking at the DSQs
+	 * again. @p may be unable to run anywhere else, so ask for another
+	 * dispatch cycle.
+	 */
+	if (enq_flags & SCX_ENQ_LAST)
+		scx_bpf_kick_cpu(task_cpu, SCX_KICK_IDLE);
 
 	/*
 	 * No idle CPU, try preempting.
@@ -3646,7 +3664,6 @@ void BPF_STRUCT_OPS(layered_running, struct task_struct *p)
 		(is_percpu_kthread(p) && is_percpu_kthread_preempting(p));
 	cpuc->used_at = now;
 	taskc->running_at = now;
-	cpuc->is_protected = layer->is_protected;
 
 	preempting = READ_ONCE(cpuc->preempting_task);
 	if (preempting) {
@@ -3760,7 +3777,6 @@ void BPF_STRUCT_OPS(layered_stopping, struct task_struct *p, bool runnable)
 
 	cpuc->protect_owned = false;
 	cpuc->protect_owned_preempt = false;
-	cpuc->is_protected = false;
 
 	if (cpuc->in_open_layers) {
 		if (task_layer->kind == LAYER_KIND_OPEN && !task_layer->preempt) {
