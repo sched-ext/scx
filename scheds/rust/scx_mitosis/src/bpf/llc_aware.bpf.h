@@ -319,6 +319,27 @@ static inline int account_subcell_llc_enqueue(u32 cell_id, u32 subcell_id, u32 l
 	return 0;
 }
 
+/*
+ * Whoever consumes a task from an LLC DSQ decrements nr_queued. Do it here for
+ * a task that left the DSQ in another way. Must run before the task's placement
+ * changes.
+ */
+static inline void unaccount_subcell_llc_enqueue(struct task_ctx *tctx)
+{
+	struct subcell *subcell;
+
+	if (!enable_llc_awareness || !tctx->llc_queued)
+		return;
+
+	tctx->llc_queued = false;
+	if (!tctx->all_cell_cpus_allowed || !llc_is_valid(tctx->llc))
+		return;
+
+	subcell = lookup_subcell(tctx->cell, tctx->subcell);
+	if (subcell)
+		subcell_llc_nr_queued_dec(subcell, tctx->llc);
+}
+
 enum {
 	CONTINUE_DISPATCH = 1,
 };
