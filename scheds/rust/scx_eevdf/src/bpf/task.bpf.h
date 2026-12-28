@@ -124,6 +124,15 @@ static u64 lag_limit(const struct task_struct *p, const task_ctx_t *tctx)
 	return scale_by_dl_weight(p, tctx, request + tick_ns);
 }
 
+/* Bound @lag both ways, as entity_lag() does. */
+static s64 bound_lag(const struct task_struct *p, const task_ctx_t *tctx,
+		     s64 lag)
+{
+	s64 limit = lag_limit(p, tctx);
+
+	return lag > limit ? limit : lag < -limit ? -limit : lag;
+}
+
 /*
  * Return the task's effective request. sched_runtime is the request hint for
  * fair policies, including SCHED_EXT; zero leaves scx_eevdf's default in force.
@@ -597,8 +606,13 @@ static void vref_join(pack_t *pk, sched_ent_t *se, u64 join_w)
 /*
  * Bring the lag and the deadline of @tctx over to the weight @w, the part of
  * reweight_task() that is not about the pack, see there.
+ *
+ * The bound on the lag has a floor on the weight and grows less than the lag
+ * does when the weight drops, see lag_limit(). Apply it again, or a light
+ * task is placed so far ahead that it isn't eligible for longer than the
+ * watchdog waits.
  */
-static void task_rescale(task_ctx_t *tctx, u64 w)
+static void task_rescale(const struct task_struct *p, task_ctx_t *tctx, u64 w)
 {
 	sched_ent_t *se = &tctx->se;
 	u64 old = se->vw;
@@ -609,7 +623,7 @@ static void task_rescale(task_ctx_t *tctx, u64 w)
 	if (!old)
 		return;
 
-	se->vlag = vdiv(se->vlag * (s64)old, w);
+	se->vlag = bound_lag(p, tctx, vdiv(se->vlag * (s64)old, w));
 	if (se->deadline && time_before(se->vruntime, se->deadline))
 		se->deadline = se->vruntime + (se->deadline - se->vruntime) *
 			       dl_weight(old) / dl_weight(w);
@@ -635,17 +649,25 @@ static u64 task_join_weight(const struct task_struct *p, const task_ctx_t *tctx,
 /*
  * Take @tctx out of its pack's reference and out of its group's load, the
  * two memberships a task has on a cid and gives up together.
+ *
+ * A global function: it is verified once, not once per path that gets here,
+ * which keeps ops.dispatch() within the verifier's budget.
  */
-static void task_vref_leave(task_ctx_t *tctx)
+__noinline int task_vref_leave(task_ctx_t *tctx __arg_arena)
 {
-	grp_q_t *gq = tctx->gq;
+	grp_q_t *gq;
 
+	TOUCH_ARENA();
+
+	gq = tctx->gq;
 	vref_leave(&tctx->se);
 	if (gq) {
 		tctx->gq = NULL;
 		grp_load_add(gq, -(s64)tctx->gw);
 		grp_nr_add(gq, -1);
 	}
+
+	return 0;
 }
 
 /*
@@ -671,7 +693,7 @@ static void task_vref_join(s32 cid, const struct task_struct *p,
 		grp_load_add(tctx->gq, tctx->gw);
 		grp_nr_add(tctx->gq, 1);
 		w = grp_h_weight(tctx->gq, tctx->gw, false);
-		task_rescale(tctx, w);
+		task_rescale(p, tctx, w);
 	} else {
 		w = task_weight(p, tctx);
 	}
@@ -686,7 +708,8 @@ static void task_vref_join(s32 cid, const struct task_struct *p,
  * fair.c runs on enqueue, set_next_task() and the tick. @now is on the rq
  * clock.
  */
-static void task_h_refresh(task_ctx_t *tctx, u64 now)
+static void task_h_refresh(const struct task_struct *p, task_ctx_t *tctx,
+			   u64 now)
 {
 	sched_ent_t *se = &tctx->se;
 	pack_t *pk = se->vpack;
@@ -704,7 +727,8 @@ static void task_h_refresh(task_ctx_t *tctx, u64 now)
 	vref = pack_vref_place(pk, tnow);
 	lag = vdiv((s64)(vref - se->vruntime) * (s64)old, w);
 	vref_leave(se);
-	task_rescale(tctx, w);
+	task_rescale(p, tctx, w);
+	lag = bound_lag(p, tctx, lag);
 	se->deadline = se->deadline && time_before(se->vruntime, se->deadline) ?
 		       vref - lag + (se->deadline - se->vruntime) : 0;
 	se->vruntime = vref - lag;
@@ -879,7 +903,7 @@ static void curr_h_refresh(struct task_struct *p, task_ctx_t *tctx, s32 cid,
 
 	old = tctx->se.vjoin_w;
 	left = (s64)(pk->curr_vprot - tctx->se.vruntime);
-	task_h_refresh(tctx, now);
+	task_h_refresh(p, tctx, now);
 	if (tctx->se.vjoin_w)
 		pk->curr_vprot = tctx->se.vruntime +
 			vdiv(left * (s64)old, tctx->se.vjoin_w);
@@ -1110,7 +1134,7 @@ static void place_task(s32 cid, const struct task_struct *p,
 		u64 vruntime;
 
 		/* The lag is carried at the weight the task is placed with. */
-		task_rescale(tctx, w);
+		task_rescale(p, tctx, w);
 		vruntime = pack_vref_before_join(pk, &tctx->se, w, tnow);
 
 		/*
@@ -1166,7 +1190,6 @@ static void reweight_task(const struct task_struct *p, task_ctx_t *tctx,
 			  bool dequeued)
 {
 	u64 w, old = tctx->se.vw;
-	s64 limit;
 	s32 cid = scx_bpf_task_cid((struct task_struct *)p);
 
 	/*
@@ -1189,19 +1212,7 @@ static void reweight_task(const struct task_struct *p, task_ctx_t *tctx,
 		return;
 	if (dequeued && tctx->se.vpack)
 		tctx->se.vlag = task_lag_at(p, tctx, tctx->se.vpack, scx_bpf_now());
-	task_rescale(tctx, w);
-
-	/*
-	 * The bound on the lag has a floor on the weight and grows less than
-	 * the lag does when the weight drops, see lag_limit(). Apply it again,
-	 * or a light task is placed so far ahead that it isn't eligible for
-	 * longer than the watchdog waits.
-	 */
-	limit = lag_limit(p, tctx);
-	if (tctx->se.vlag > limit)
-		tctx->se.vlag = limit;
-	else if (tctx->se.vlag < -limit)
-		tctx->se.vlag = -limit;
+	task_rescale(p, tctx, w);
 
 	if (!dequeued || !old)
 		return;

@@ -1536,9 +1536,19 @@ void BPF_STRUCT_OPS(eevdf_tick, struct task_struct *p)
 		}
 
 		if (tctx && tctx->gq && tctx->se.vpack &&
-		    grp_h_weight(tctx->gq, tctx->gw, false) != tctx->se.vjoin_w)
-			curr_h_refresh(p, tctx, cid, now,
-				       cid_clock_task_owned(cid, now));
+		    grp_h_weight(tctx->gq, tctx->gw, false) != tctx->se.vjoin_w) {
+			u64 tnow = cid_clock_task_owned(cid, now);
+
+			curr_h_refresh(p, tctx, cid, now, tnow);
+			/*
+			 * The hrtick is still armed for the deadline at the
+			 * old weight. A task that got lighter reaches the new
+			 * one earlier, and what it runs past it is charged at
+			 * the new weight.
+			 */
+			if (cid_queued_test(cid))
+				hrtick_start(cid, tnow);
+		}
 
 		/*
 		 * Bring the bandwidth of the groups it runs in up to date and

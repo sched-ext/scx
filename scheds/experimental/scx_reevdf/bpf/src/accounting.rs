@@ -114,6 +114,16 @@ pub fn lag(reference: u64, vtime: u64, limit: i64) -> i64 {
     (reference.wrapping_sub(vtime) as i64).clamp(-limit, limit)
 }
 
+/// `lag`, taken at weight `old`, carried over to `weight`, rescale_entity():
+/// the service it stands for stays the same. The bound has a floor on the
+/// weight and grows less than the lag does when the weight drops, so it is
+/// applied again. `request` is the one lag_limit() takes.
+#[inline(always)]
+pub fn lag_reweighted(lag: i64, old: u64, weight: u64, request: u64) -> i64 {
+    let limit = lag_limit(request, weight);
+    vdiv(lag * old as i64, weight).clamp(-limit, limit)
+}
+
 /// The reference change when weight `weight` at `vtime` joins weight `sum`.
 ///
 /// V' = V + w * (v - V) / (W + w). The first member becomes the reference.

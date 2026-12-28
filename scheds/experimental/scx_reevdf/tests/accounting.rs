@@ -13,10 +13,10 @@ use accounting::{
     ForkGroup, GROUP_MIN_SHARES, GROUP_WEIGHT_SHIFT, MIN_DL_WEIGHT, NEWIDLE_DECAY_NS,
     NICE_0_WEIGHT, Request, UTIL_HALF_LIFE_NS, advance, avg_idle_update, cgroup_load_weight,
     charge, delay_debt, fork_group_wins, group_shares, ineligible_vtime, join_delta, lag,
-    lag_limit, leave_delta, newidle_cost_update, newidle_sample, newidle_stats_fold, place,
-    prop_weight, protect_limit, protect_reweighted, reference_at, reference_before_join,
-    round_weight, runnable_update, task_load, time_before, util_est_update, wake_affine_weight,
-    wake_wide,
+    lag_limit, lag_reweighted, leave_delta, newidle_cost_update, newidle_sample,
+    newidle_stats_fold, place, prop_weight, protect_limit, protect_reweighted, reference_at,
+    reference_before_join, round_weight, runnable_update, task_load, time_before, util_est_update,
+    wake_affine_weight, wake_wide,
 };
 
 #[test]
@@ -174,6 +174,16 @@ fn lag_is_clamped() {
     assert_eq!(lag(1000, 0, limit), 400);
     assert_eq!(lag(0, 1000, limit), -400);
     assert_eq!(lag(1000, 900, limit), 100);
+}
+
+#[test]
+fn lag_stays_bounded_across_a_reweight() {
+    // The service it stands for is kept: 300 at 1024 is 600 at 512.
+    assert_eq!(lag_reweighted(300, 1024, 512, 400), 600);
+    assert_eq!(lag_reweighted(-600, 512, 1024, 400), -300);
+    // SCHED_IDLE: 341 times the lag, but only 4 times the bound.
+    assert_eq!(lag_reweighted(-400, 1024, 3, 400), -1600);
+    assert_eq!(lag_reweighted(400, 1024, 3, 400), 1600);
 }
 
 #[test]
