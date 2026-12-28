@@ -1,14 +1,19 @@
 # The scheduler catalog
 
-The catalog says what a user picks from and what the maintainers think
-of what is installed. Its `recommended` list holds the profiles: entries
-shown first and started with one command, each a scheduler with its own
-defaults or, in an administrator's catalog, a scheduler with options.
-Its `featured` list is the maintainers' word on which schedulers are
-worth reaching for, shown first in the full list. The hidden ones are
-kept out of every list because they do not start without a
+The catalog says what a user picks from and what each installed
+scheduler is. Its `profiles` are the entries shown first and started
+with one command: `default` for the kernel's own scheduler and whatever
+else the catalog's author offers, each a scheduler with its own defaults
+or, in an administrator's catalog, a scheduler with options. Its
+`stable` categories hold the schedulers the maintainers stand behind,
+grouped by what they are for, and its `experimental` list the ones they
+do not call stable. Nothing in it ranks one scheduler above another:
+which scheduler suits a machine depends on its workload, so the catalog
+says what each one is for and leaves the choice to the user. The hidden
+ones are kept out of every list because they do not start without a
 configuration of their own or are test tools. Everything else that is
-installed is available in the full list.
+installed is in the full list, the ones the catalog does not name as
+unknown.
 
 This file is the contract between the catalog file, the `scx_catalog`
 library that owns it, the `scxcli` tool that every client drives, and the
@@ -32,69 +37,85 @@ and no D-Bus. The configuration is the unit's `EnvironmentFile`
   replaces the whole catalog and does not pick up upstream changes to the
   entries it does not mention; `catalog show --shipped` prints the
   shipped one for a client to compare or start a fresh copy from.
+  The schedulers' descriptions are the exception: a listing takes each
+  from the shipped catalog where it has one, and from the override only
+  for a scheduler the shipped catalog does not describe, so that an
+  override saved from `catalog show` does not keep the descriptions of
+  the day it was saved.
   Clients write the override only through `scxcli catalog save` and
   remove it with `scxcli catalog reset`; an administrator may also edit
   it by hand as root. A file that exists but cannot be used
   (unreadable, invalid, untrusted, or a symlink whose target is missing)
   is an error, never a fallback to the shipped catalog: a broken override
   is still the administrator's configuration.
-- The format is JSON, version 2 (version 1 still loads; see below):
+- The format is JSON, version 3 (versions 1 and 2 still load; see
+  below):
 
 ```json
 {
-  "version": 2,
-  "recommended": [
+  "version": 3,
+  "profiles": [
     { "id": "default", "label": "Default",
       "description": "The kernel's built-in scheduler (no sched_ext scheduler active)." },
-    { "id": "scx_cosmos", "label": "Cosmos",
-      "description": "Keeps the system responsive under load." },
     { "id": "latency", "label": "Low latency",
       "description": "EEVDF with a short slice.",
       "sched": "scx_eevdf", "args": ["--slice-us", "1600"] }
   ],
-  "featured": ["scx_cosmos", "scx_lavd", "scx_eevdf"],
-  "hidden": ["scx_layered", "scx_mitosis"],
-  "stable": ["scx_bpfland"],
-  "experimental": ["scx_flow", "scx_mlfq"]
+  "stable": [
+    { "id": "gaming", "label": "Gaming",
+      "description": "Specialized for games and other foreground interactive work.",
+      "schedulers": ["scx_cake", "scx_lavd"] },
+    { "id": "general", "label": "General",
+      "description": "General-purpose schedulers for desktops and servers alike.",
+      "schedulers": ["scx_bpfland", "scx_cosmos", "scx_eevdf"] }
+  ],
+  "experimental": ["scx_chaos", "scx_flow"],
+  "hidden": ["scx_layered"],
+  "descriptions": {
+    "scx_cosmos": "A lightweight scheduler optimized for preserving task-to-CPU locality."
+  }
 }
 ```
 
-The five lists, and what each holds:
+The keys, and what each holds:
 
-- `recommended` holds profiles: what users pick from. `default`, plain
+- `profiles` holds profiles: what users pick from. `default`, plain
   profiles (a scheduler with its defaults) and, in the administrator's
   catalog, custom profiles (a scheduler with options).
-- `featured` holds scheduler names: the schedulers the maintainers
-  recommend. They count as stable and come first in the full list.
-- `stable` holds scheduler names: the other schedulers the maintainers
-  stand behind.
+- `stable` holds categories: the schedulers the maintainers stand
+  behind, grouped by what they are for. Each has an `id`, a `label`, a
+  `description` and its `schedulers` by name.
 - `experimental` holds scheduler names: schedulers the maintainers do
   not call stable, and say so.
 - `hidden` holds scheduler names: left out of every list.
+- `descriptions` holds one line on each scheduler, by name, for the
+  lists.
 
-`recommended` and `featured` are two lists because they have two
-authors. `featured` is upstream's: which schedulers are worth reaching
-for, whoever installs them. `recommended` is the catalog's author's: in
-the shipped file the maintainers' picks, in an override whatever the
-administrator of that machine offers, options included. An override
-that starts as a copy of the shipped file keeps upstream's `featured`
-while its profiles change.
+Nothing in the file ranks one scheduler above another. A category says
+what its schedulers are for, and the lists show the schedulers in each
+by name, whatever order the file gives them in. The profiles are the
+catalog's author's: in the shipped file `default` alone, since which
+scheduler suits a machine depends on its workload, and in an override
+whatever the administrator of that machine offers, options included.
 
 Rules, checked by `scx_catalog::Catalog::validate` and so by every load:
 
-- `version` is 1 or 2. `featured`, `sched` and `args` are what version
-  2 adds, and a version 1 file may use none of them, so that an older
-  tool reading a newer file reports an unsupported version rather than
-  an unknown key.
-- `recommended` is a non-empty list. `featured`, `hidden`, `stable` and
-  `experimental` are lists, possibly empty or absent. Unknown keys are
-  an error.
+- `version` is 1, 2 or 3, and a file is read by the rules of its own
+  version. `featured`, `sched` and `args` are what version 2 adds, and a
+  version 1 file may use none of them, so that an older tool reading a
+  newer file reports an unsupported version rather than an unknown key.
+  Version 3 is the form described here; how a version 1 or 2 file reads
+  in it is below.
+- `profiles` is a non-empty list. `stable`, `experimental`, `hidden` and
+  `descriptions` may be absent, and the lists and maps empty. Unknown
+  keys are an error, and so is a key given twice, in a map as anywhere
+  else.
 - A profile is plain when it has no `sched`. Its `id` is `default` or a
   scheduler name: a bare `scx_*` name of ASCII letters, digits, `_` and
   `-`, at most 64 characters. Never a path: the executable is found in
   systemd's default search path (`systemd-path search-binaries-default`).
   A plain profile starts its scheduler with the scheduler's own
-  defaults; `args` on it is absent or empty (in a version 2 file).
+  defaults; `args` on it is absent or empty (from version 2 on).
 - A profile is custom when it has `sched`. Its `id` is 1 to 64
   lowercase ASCII letters, digits, `_` and `-`, starting with a letter
   or digit (so it is never taken for an option), not `default` and not
@@ -118,35 +139,33 @@ Rules, checked by `scx_catalog::Catalog::validate` and so by every load:
 - A hidden entry is a scheduler name by the same rule, unique, and not
   the scheduler of a plain profile. A custom profile may use a hidden
   scheduler: that is how a hidden scheduler gets the configuration it
-  needs.
-- A featured entry is a scheduler name by the same rule, unique, and not
-  hidden, stable or experimental: it counts as stable on its own, and
-  each scheduler is in one tier list at most. The list's order is the
-  order the full list shows them in. A featured scheduler needs no
-  profile, and a plain profile's scheduler need not be featured. When
-  the key is absent the featured schedulers are those of the plain
-  profiles, in their order, and in a version 2 file that derived list
-  is held to the same rule (a plain profile's scheduler may not also be
-  in `stable`); a version 1 file, where that overlap was the norm, is
-  read as it was. The shipped catalog writes the list out.
-- A stable entry is a scheduler name by the same rule, unique. It is
-  the maintainers' word that they stand behind the scheduler. In the
-  shipped catalog every featured and stable entry lives under
+  needs. Hidden is a place of its own: a hidden scheduler is in no
+  stable category and not in `experimental`.
+- A category's `id` is 1 to 64 lowercase ASCII letters, digits, `_` and
+  `-`, starting with a letter or digit, and unique among the categories.
+  Its `label` and `description` are held to the profiles' bounds. It
+  holds at least one scheduler, each a scheduler name by the same rule,
+  and a scheduler is in one category at most. A place in a category is
+  the maintainers' word that they stand behind the scheduler for that
+  kind of work. The lists show the categories in the file's order. In
+  the shipped catalog every scheduler in a category lives under
   `scheds/rust`, and the crate's tests hold it to that; a place there is
   not stability, so a scheduler under `scheds/rust` that is not stable
-  by its own account is not listed here.
+  by its own account is in no category.
 - An experimental entry is a scheduler name by the same rule, unique,
-  not the scheduler of a plain profile, not featured and not stable. It
-  may also be hidden. In the shipped catalog the list holds every
-  scheduler under `scheds/experimental`, and the ones under
-  `scheds/rust` whose own README says they are not for production
+  and in no stable category. In the shipped catalog the list holds every
+  scheduler under `scheds/experimental` that is not hidden, and the ones
+  under `scheds/rust` whose own README says they are not for production
   (`scx_chaos`, built to misbehave); the tests record those extras by
-  name. Every scheduler in the tree has a tier on record.
-- A scheduler the catalog names nowhere is unknown to it: installed,
-  and that is all the list says. Nothing is stable by default, however
-  it got installed. The tier is information for the lists, not a
-  restriction: an experimental or unknown scheduler starts like any
-  other.
+  name. Every scheduler in the tree has a tier on record or is hidden.
+- A scheduler in no category, not in `experimental` and not hidden is
+  unknown to the catalog: installed, and that is all the list says of its tier.
+  Nothing is stable by default, however it got installed. The tier is
+  information for the lists, not a restriction: an experimental or
+  unknown scheduler starts like any other.
+- A `descriptions` entry is keyed by a scheduler the catalog names, in a
+  category, in `experimental` or in `hidden`, and is one line of 1 to 256
+  characters, UTF-8 with no control characters.
 - Profiles start with no options, except custom profiles in the
   administrator's catalog. Any other options are the administrator's,
   through `run`.
@@ -156,6 +175,18 @@ schedulers change. Clients must not hard-code it. Hidden means hidden
 from the lists, never forbidden: `run` starts a hidden scheduler with the
 configuration it needs, and `get` reports it like any other while it
 runs.
+
+Versions 1 and 2 still load, each checked by the rules of its version,
+so that a file that loaded before loads now and one that did not still
+does not. Such a file is read into version 3. Its `recommended` entries
+are the profiles. Its featured and stable schedulers become one
+category, `stable`, labelled `Stable`, by name; a file without a
+`featured` key has the schedulers of its plain profiles as featured, as
+before. Its `hidden` schedulers stay hidden, and since hidden is a
+place of its own now, they leave the stable and experimental lists that
+also named them. Its `experimental` list is kept otherwise. What such a
+file cannot say (categories and descriptions) is absent, and `catalog
+show` and `catalog save` write it as version 3.
 
 ## Selected state
 
@@ -279,7 +310,7 @@ assembled the way systemd assembles it (manager environment,
 the unit's main process (`MainPID` and `/proc/<pid>/cmdline`), and the
 kernel (`/sys/kernel/sched_ext/state` and `root/ops`). The catalog plays
 no part: which scheduler runs is a fact about the unit and the kernel,
-and whether it is recommended or hidden is the listing's business.
+and what the catalog says of it is the listing's business.
 
 - A scheduler is running when the unit is active, its main process is
   known, and the kernel reports an attached scheduler whose ops name
@@ -299,7 +330,7 @@ and whether it is recommended or hidden is the listing's business.
 ## scxcli
 
 ```
-scxcli list [recommended|all] [--json]   # any user
+scxcli list [profiles|all] [--json]      # any user
 scxcli get [--json]                      # any user
 scxcli start ID               # root, or polkit: allow_active=yes
 scxcli start                  # root, or polkit: allow_active=yes
@@ -313,9 +344,10 @@ scxcli catalog reset          # root, or polkit: auth_admin_keep
 Clients that are not root run the privileged commands as
 `pkexec scxcli start ID`. scxcli does not escalate on its own.
 
-- `list` and `list recommended` show the recommended entries with the
-  current state; `list all` shows every installed scheduler the catalog
-  does not hide, the recommended ones marked. `list` in every form
+- `list` and `list profiles` show the profiles with the current state;
+  `list all` shows every installed scheduler the catalog does not hide,
+  in the order given below, with its tier and its category. `list` in
+  every form
   takes `--json` and `--catalog PATH`; `get` takes only `--json`. The
   text output of `get` says, on its `configured:` line, what the next
   start would run, whether that is what runs now, and whether there
@@ -347,14 +379,14 @@ Clients that are not root run the privileged commands as
 - `start ID` takes exactly one argument: `default`; a scheduler from
   `list all` by name, started with its own defaults; or a custom
   profile by its id, started with the scheduler and options the
-  installed catalog gives it. What `list all` would not show is refused
-  by the same two tests the listing applies: an `scx_*` executable that
-  is not a scheduler (`scx_loader`, `scx_characterize`) is not a
-  scheduler here either, and a hidden scheduler is refused with a
-  pointer to `run` and to profiles. A profile may name a
-  hidden scheduler, but not a tool. A path, or anything that is neither
-  a scheduler name nor a profile id in form, is a usage error; an id in
-  form that the catalog does not have is a failure.
+  installed catalog gives it. A name is refused by the same two tests
+  the listing applies: an `scx_*` executable that is not a scheduler
+  (`scx_loader`, `scx_characterize`) is not a scheduler here either,
+  and a hidden scheduler is refused with a pointer to `run` and to
+  profiles. A profile may name a hidden scheduler, but not a tool. A
+  path, or anything that is neither a scheduler name nor a profile id in
+  form, is a usage error; an id in form that the catalog does not have is
+  a failure.
 - `start` alone starts the unit again after `stop`. Because the shipped
   policy lets it run without a password, it starts only what `start
   ID` could have written: `SCX_SCHEDULER` must resolve, through the
@@ -366,7 +398,8 @@ Clients that are not root run the privileged commands as
   own rules (a no-break space is a separator to a Unicode reader and
   part of a word to bash) and only that form is read the same way by
   both; and then either `SCX_FLAGS` is empty and the scheduler is one
-  `list all` would show (a scheduler, not hidden), or the scheduler and
+  `start NAME` would take (a scheduler that needs no configuration of
+  its own), or the scheduler and
   `SCX_FLAGS` are exactly the command of a custom profile in the
   installed catalog, the same executable and the same options in the
   same order. Anything else is refused, with the
@@ -399,8 +432,9 @@ Clients that are not root run the privileged commands as
   allowlist exists so that nothing written survives that expansion as
   anything but the intended words.
 - `catalog show` prints the catalog in use (the override when there is
-  one, else the shipped file), rendered the way the crate writes it,
-  every list included, for a client to edit and send back whole; with
+  one, else the shipped file), rendered the way the crate writes it, as
+  version 3 whatever version the file is in, every list included, for a
+  client to edit and send back whole; with
   `--shipped`, the shipped catalog whatever is in use, so a client can
   offer a fresh copy to start from or show what an override differs
   in. `catalog save` reads a whole catalog on standard input, at most
@@ -444,7 +478,7 @@ argument, invalid name or option), 3 permission denied (the write or
 
 ### JSON output
 
-The JSON output has its own version, 2, separate from the file format.
+The JSON output has its own version, 3, separate from the file format.
 Fields are only added within a version. Clients ignore fields they do
 not know.
 
@@ -452,7 +486,7 @@ not know.
 
 ```json
 {
-  "version": 2,
+  "version": 3,
   "scheduler": "scx_cosmos",
   "unit": { "active": true, "enabled": true },
   "running": { "sched": "scx_cosmos", "args": [] },
@@ -492,42 +526,43 @@ not know.
   be fully resolved (a required file missing or unreadable); `next` is
   then incomplete.
 
-`scxcli list --json` (`list recommended --json` and `list all --json`
-print the same object):
+`scxcli list --json` (`list profiles --json` and `list all --json`
+print the same object), here with an administrator's catalog:
 
 ```json
 {
-  "version": 2,
-  "source": "/usr/share/scx/catalog.json",
-  "customized": false,
-  "recommended": [
+  "version": 3,
+  "source": "/etc/scx/catalog.json",
+  "customized": true,
+  "profiles": [
     { "id": "default", "label": "Default",
       "description": "The kernel's built-in scheduler (no sched_ext scheduler active).",
       "available": true },
     { "id": "scx_cosmos", "label": "Cosmos", "description": "...",
       "path": "/usr/bin/scx_cosmos", "available": true },
-    { "id": "scx_eevdf", "label": "EEVDF", "description": "...",
-      "available": false },
     { "id": "latency", "label": "Low latency", "description": "...",
       "sched": "scx_eevdf", "args": ["--slice-us", "1600"],
       "available": false }
   ],
+  "categories": [
+    { "id": "general", "label": "General", "description": "..." }
+  ],
   "all": [
-    { "name": "scx_cosmos", "path": "/usr/bin/scx_cosmos",
-      "recommended": true, "featured": true, "tier": "stable" },
     { "name": "scx_bpfland", "path": "/usr/bin/scx_bpfland",
-      "recommended": false, "featured": false, "tier": "stable" },
+      "tier": "stable", "category": "general", "description": "..." },
+    { "name": "scx_cosmos", "path": "/usr/bin/scx_cosmos",
+      "tier": "stable", "category": "general", "description": "..." },
     { "name": "scx_flow", "path": "/usr/bin/scx_flow",
-      "recommended": false, "featured": false, "tier": "experimental" },
+      "tier": "experimental", "description": "..." },
     { "name": "scx_rake", "path": "/usr/local/bin/scx_rake",
-      "recommended": false, "featured": false, "tier": "unknown" }
+      "tier": "unknown", "description": "" }
   ],
   "config": "/etc/default/scx",
   "current": { ... the same object as get ... }
 }
 ```
 
-- `recommended` is the catalog's list of profiles, in its order.
+- `profiles` is the catalog's list of profiles, in its order.
   `available` is whether the entry can be started here: `default`
   always, a scheduler when it is installed in systemd's default search
   path, and `path` is then the resolved executable. A custom profile
@@ -541,16 +576,19 @@ print the same object):
   marked, and which one was picked is not on record; an
   administrator who wants them told apart gives them different
   options.
+- `categories` is the catalog's stable categories, in its order, each
+  with its `id`, `label` and `description`, for the full list's
+  headings.
 - `all` is every `scx_*` scheduler found in that search path, minus the
-  hidden ones, with whether a plain profile names it (`recommended`),
-  whether the catalog features it (`featured`; absent in older output
-  reads as false) and its `tier`:
-  `stable`, `experimental`, or `unknown` when the catalog names the
-  scheduler nowhere. The featured ones come first, in `featured`'s
-  order, then the other stable ones by name, then the experimental ones
-  by name, then the unknown ones by name. Clients show the list in this
-  order and mark the tier; a client reading older output without the
-  field treats it as unknown, since that output made no statement.
+  hidden ones. `tier` is `stable`, `experimental`, or `unknown` when the
+  catalog names the scheduler nowhere. `category` is the id of its
+  stable category, absent unless it is stable. `description` is the
+  catalog's line on it, empty when it has none; with an override in
+  use, the shipped catalog's line where it has one. The stable ones come
+  first, by category in the catalog's order, then the experimental ones,
+  then the unknown ones, each group by name. Clients show the list in
+  this order, under the categories' labels, and show a scheduler's
+  description with it.
 - `config` is the unit's environment file, the one starting writes and
   the one clients watch; absent when the unit declares none.
 

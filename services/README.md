@@ -81,7 +81,7 @@ journalctl -u scx.service -b 0
 ## Interactive management
 
 [`scxtui`](../tools/scxtui/README.md) is a terminal UI over the catalog
-below: it lists the recommended schedulers with the running one marked,
+below: it lists the profiles and the schedulers with the running one marked,
 starts one with a key, shows what runs now next to what the next start
 would run (including any `SCX_SCHEDULER_OVERRIDE` in effect) and the
 kernel's own `sched_ext` state, and browses the unit's journal. It runs
@@ -95,9 +95,10 @@ cargo build --release -p scxtui -p scxcli
 ## The catalog
 
 [`scxcli`](../tools/scxcli/README.md) manages the unit from a catalog of
-schedulers: the ones the scx maintainers recommend (Default, Cosmos,
-LAVD, EEVDF, Cake), everything else that is installed, and a hidden set
-that needs a configuration of its own. `scxcli start scx_cosmos` writes
+schedulers: the profiles a user starts with one command, the stable
+schedulers grouped by what they are for, the experimental ones, and a
+hidden set that needs a configuration of its own. `scxcli start
+scx_cosmos` writes
 `SCX_SCHEDULER` and `SCX_FLAGS` to `/etc/default/scx` and restarts the
 unit; `scxcli get` says which scheduler is running. The catalog ships as
 `/usr/share/scx/catalog.json` (`catalog.json` here) and an administrator

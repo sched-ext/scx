@@ -1,0 +1,21 @@
+{
+  "version": 3,
+  "profiles": [
+    {
+      "id": "default",
+      "label": "D"
+    }
+  ],
+  "stable": [
+    {
+      "id": "gaming",
+      "label": "Gaming",
+      "schedulers": ["scx_lavd"]
+    },
+    {
+      "id": "general",
+      "label": "General",
+      "schedulers": ["scx_bpfland", "scx_lavd"]
+    }
+  ]
+}

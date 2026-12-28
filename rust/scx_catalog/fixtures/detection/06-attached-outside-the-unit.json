@@ -10,7 +10,7 @@
     "ops": "rusty"
   },
   "expected": {
-    "version": 2,
+    "version": 3,
     "scheduler": null,
     "unit": {
       "active": false,

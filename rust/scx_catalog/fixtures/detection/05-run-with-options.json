@@ -15,7 +15,7 @@
     "ops": "lavd"
   },
   "expected": {
-    "version": 2,
+    "version": 3,
     "scheduler": "scx_lavd",
     "unit": {
       "active": true,

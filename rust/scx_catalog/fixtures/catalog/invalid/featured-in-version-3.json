@@ -1,0 +1,10 @@
+{
+  "version": 3,
+  "profiles": [
+    {
+      "id": "default",
+      "label": "D"
+    }
+  ],
+  "featured": ["scx_cosmos"]
+}

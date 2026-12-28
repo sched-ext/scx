@@ -2,8 +2,9 @@
 
 //! The sched_ext scheduler catalog, built on `scx.service`.
 //!
-//! The catalog says which schedulers scx recommends and which it keeps
-//! out of the lists. This crate owns the catalog file: loading and
+//! The catalog says which schedulers are stable, by what they are for,
+//! which are experimental, and which it keeps out of the lists. This
+//! crate owns the catalog file: loading and
 //! validating it, starting a scheduler from it by rewriting the unit's
 //! environment file, and detecting which scheduler is running. The
 //! contract it implements is `services/CATALOG.md`.
@@ -21,16 +22,17 @@ pub mod envfile;
 pub mod failure;
 mod files;
 pub mod kernel;
+mod legacy;
 pub mod listing;
 pub mod start;
 pub mod state;
 pub mod systemd;
 
 pub use catalog::{
-    Catalog, DEFAULT_ID, FORMAT_VERSION, Loaded, MAX_PROFILE_ARGS, OLDEST_VERSION, Recommendation,
-    Tier, is_customized, load, load_file, load_shipped, validate_profile_id,
+    Catalog, Category, DEFAULT_ID, FORMAT_VERSION, Loaded, MAX_PROFILE_ARGS, OLDEST_VERSION,
+    Profile, Tier, is_customized, load, load_file, load_shipped, validate_profile_id,
 };
-pub use listing::{Installed, Listing, Pick, list, list_with};
+pub use listing::{Heading, Installed, Listing, Pick, list, list_with};
 pub use start::{Resumable, Started, installed, plan, resumable, resume, run, start, stop};
 pub use state::{Current, Failure, Next, OUTPUT_VERSION, Running, Unit, current};
 

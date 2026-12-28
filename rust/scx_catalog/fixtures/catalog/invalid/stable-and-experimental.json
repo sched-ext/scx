@@ -1,0 +1,17 @@
+{
+  "version": 3,
+  "profiles": [
+    {
+      "id": "default",
+      "label": "D"
+    }
+  ],
+  "stable": [
+    {
+      "id": "general",
+      "label": "General",
+      "schedulers": ["scx_flow"]
+    }
+  ],
+  "experimental": ["scx_flow"]
+}

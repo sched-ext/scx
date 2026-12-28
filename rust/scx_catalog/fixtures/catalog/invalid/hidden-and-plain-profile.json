@@ -1,0 +1,14 @@
+{
+  "version": 3,
+  "profiles": [
+    {
+      "id": "default",
+      "label": "D"
+    },
+    {
+      "id": "scx_layered",
+      "label": "Layered"
+    }
+  ],
+  "hidden": ["scx_layered"]
+}

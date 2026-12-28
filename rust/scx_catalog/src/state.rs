@@ -17,7 +17,7 @@ use crate::systemd::{Process, UnitEnvironment, UnitInfo};
 
 /// The version of the JSON that `scxcli get --json` and `list --json`
 /// print. Fields are only added within a version.
-pub const OUTPUT_VERSION: u32 = 2;
+pub const OUTPUT_VERSION: u32 = 3;
 
 /// The unit's state.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

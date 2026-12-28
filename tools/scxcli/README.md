@@ -3,18 +3,18 @@
 Command-line tool for `sched_ext` schedulers, built on `scx.service`.
 
 scxcli starts a scheduler from the catalog the scx maintainers keep:
-the recommended ones (Default, Cosmos, LAVD, EEVDF, Cake) first, every
-other installed scheduler on request, and a hidden set that needs a
+the profiles first, every installed scheduler on request (the stable
+ones under what they are for, Gaming and General in the shipped file,
+then the experimental ones), and a hidden set that needs a
 configuration of its own. It reports which scheduler is running. It is
 the only program that changes what `scx.service` runs: scxtui, desktop
 widgets and scripts all go through it.
 
 ```
-scxcli list [--json]              The recommended schedulers and the
-                                  current state
-scxcli list recommended [--json]  The same
-scxcli list all [--json]          Every installed scheduler: stable,
-                                  experimental, then unlisted
+scxcli list [--json]              The profiles and the current state
+scxcli list profiles [--json]     The same
+scxcli list all [--json]          Every installed scheduler: stable by
+                                  category, experimental, then unlisted
   --catalog PATH                  List with this catalog file instead of
                                   the installed one
 scxcli get [--json]               Show which scheduler is running
@@ -48,7 +48,7 @@ take the catalog in use, add the profile, and save the whole file back:
 
 ```
 scxcli catalog show > catalog.json
-# add to "recommended":
+# add to "profiles":
 #   { "id": "latency", "label": "Low latency",
 #     "sched": "scx_eevdf", "args": ["--slice-us", "1600"] }
 sudo scxcli catalog save < catalog.json

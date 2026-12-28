@@ -299,7 +299,7 @@ mod tests {
         // A value that parsed and was then made invalid is refused,
         // and the file on disk is left as it was.
         let (mut broken, _) = read_catalog(text(LATENCY).as_bytes()).unwrap();
-        broken.recommended.clear();
+        broken.profiles.clear();
         let err = save_at(&path, &broken, false).unwrap_err();
         assert!(format!("{err:#}").contains("empty"), "{err:#}");
         assert_eq!(fs::read_to_string(&path).unwrap(), plain);

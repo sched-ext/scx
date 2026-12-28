@@ -7,7 +7,7 @@ use std::path::PathBuf;
 
 use anyhow::{Context, Result, bail};
 
-use crate::catalog::{self, Catalog, DEFAULT_ID, Recommendation, validate_arg, validate_name};
+use crate::catalog::{self, Catalog, DEFAULT_ID, Profile, validate_arg, validate_name};
 use crate::envfile::Launch;
 use crate::systemd;
 
@@ -112,7 +112,7 @@ pub fn plan(catalog: &Catalog, id: &str, dirs: &[PathBuf]) -> Result<Started> {
 /// A custom profile's command: its scheduler resolved in `dirs`, with
 /// its options. Hidden is fine, that is what a profile is for; a tool
 /// that is not a scheduler is not, with any authority.
-fn profile_launch(profile: &Recommendation, dirs: &[PathBuf]) -> Result<(String, Vec<String>)> {
+fn profile_launch(profile: &Profile, dirs: &[PathBuf]) -> Result<(String, Vec<String>)> {
     let sched = profile
         .sched()
         .expect("a custom profile names its scheduler");
@@ -265,7 +265,7 @@ run the selected scheduler; use `start SCHED`, which clears them"
     // does not match, and a selection whose profile has since changed
     // is refused rather than started as something else.
     let profile = catalog
-        .recommended
+        .profiles
         .iter()
         .filter(|p| p.is_custom())
         .find(|p| profile_launch(p, dirs).is_ok_and(|(p, a)| p == path && a == args));

@@ -1,0 +1,14 @@
+{
+  "version": 3,
+  "profiles": [
+    {
+      "id": "default",
+      "label": "D"
+    }
+  ],
+  "experimental": ["scx_flow"],
+  "descriptions": {
+    "scx_flow": "Original.",
+    "scx_flow": "Overwritten."
+  }
+}

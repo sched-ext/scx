@@ -12,7 +12,7 @@
     "ops": "cosmos"
   },
   "expected": {
-    "version": 2,
+    "version": 3,
     "scheduler": "scx_cosmos",
     "unit": {
       "active": true,
