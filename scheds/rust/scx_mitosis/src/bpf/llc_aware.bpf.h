@@ -77,6 +77,26 @@ static inline s32 llc_from_cpu(s32 cpu)
 	return (s32)llc;
 }
 
+/*
+ * Pick any online CPU of @allowed, a task's p->cpus_ptr. That can hold CPUs that
+ * are possible but offline, and mitosis_init() creates per-CPU DSQs for online
+ * CPUs only: an insert into the DSQ of an offline CPU ejects the scheduler.
+ *
+ * All CPUs of a sleeping task can be offline. Any online CPU does then: the
+ * kernel gives such a task a new affinity before it runs again.
+ */
+static __always_inline s32 pick_any_online_cpu(const struct cpumask *allowed)
+{
+	const struct cpumask *online = scx_bpf_get_online_cpumask();
+	u32 cpu = bpf_cpumask_any_and_distribute(allowed, online);
+
+	if (cpu >= nr_possible_cpus)
+		cpu = bpf_cpumask_any_distribute(online);
+	scx_bpf_put_cpumask(online);
+
+	return cpu;
+}
+
 static inline s32 choose_task_llc(struct task_ctx *tctx, s32 preferred_cpu)
 {
 	const struct cpumask *cpumask;
@@ -445,7 +465,7 @@ static inline s32 try_draining_work(u32 cell_id, u32 subcell_id, s32 local_llc, 
 					break;
 				}
 
-				cpu = bpf_cpumask_any_distribute(p->cpus_ptr);
+				cpu = pick_any_online_cpu(p->cpus_ptr);
 				if (cpu >= nr_possible_cpus || cpu >= MAX_CPUS)
 					break;
 
