@@ -8,8 +8,11 @@ use crate::ClangInfo;
 use anyhow::{Context, Result, anyhow, bail};
 use glob::glob;
 use libbpf_cargo::SkeletonBuilder;
-use libbpf_rs::Linker;
-use libbpf_rs::btf::{Btf, BtfKind, BtfType, types::DataSec};
+use libbpf_rs::btf::{
+    Btf, BtfKind, BtfType,
+    types::{Array, DataSec, Struct},
+};
+use libbpf_rs::{Linker, MapType};
 use std::collections::BTreeSet;
 use std::collections::HashMap;
 use std::env;
@@ -170,9 +173,9 @@ use tracing_subscriber::{Layer, filter, layer::SubscriberExt};
 /// - `RUSTFLAGS`: This is a generic `cargo` flag and can be useful for
 ///   specifying extra linker flags.
 ///
-/// - `SCX_ALLOW_OLD_CLANG`: Build a cid-form scheduler with a clang older
-///   than 22 anyway. clang before 22 mishandles arena memory, so such a build
-///   fails by default; setting this turns the failure into a warning.
+/// - `SCX_ALLOW_OLD_CLANG`: Build an arena or cid-form scheduler with a clang
+///   older than 22 anyway. clang before 22 mishandles arena memory, so such a
+///   build fails by default; setting this turns the failure into a warning.
 ///
 /// A common case for using the above flags is using the latest `libbpf`
 /// from the kernel tree. Let's say the kernel tree is at `$KERNEL` and
@@ -391,7 +394,7 @@ impl BpfBuilder {
 
         linker.link()?;
         fixup_arena_datasec(&linkobj)?;
-        self.check_cid_clang(&linkobj)?;
+        self.check_arena_clang(&linkobj)?;
 
         self.bindgen_bpf_intf()?;
 
@@ -435,6 +438,7 @@ impl BpfBuilder {
                 .reference_obj(true)
                 .build_and_generate(&skel_path)
         })?;
+        self.check_arena_clang(&obj)?;
 
         self.add_src_deps(deps, input)?;
 
@@ -460,21 +464,21 @@ impl BpfBuilder {
         Ok(())
     }
 
-    /// clang before 22 mishandles arena memory: memset() on it is lowered
-    /// without the address space cast. cid-form schedulers are arena based, so
-    /// refuse to build one with such a clang unless SCX_ALLOW_OLD_CLANG turns
-    /// the refusal into a warning.
-    fn check_cid_clang(&self, linkobj: &Path) -> Result<()> {
+    /// clang before 22 mishandles arena memory: memset() or stores on it can
+    /// be lowered without the address space cast. Refuse to build arena-using
+    /// or cid-form BPF objects with such a clang unless SCX_ALLOW_OLD_CLANG
+    /// turns the refusal into a warning.
+    fn check_arena_clang(&self, linkobj: &Path) -> Result<()> {
         if version_compare::compare(&self.clang.ver, "22") != Ok(version_compare::Cmp::Lt) {
             return Ok(());
         }
-        let Some(ops) = cid_struct_ops_type(linkobj)? else {
+        let Some(reason) = clang22_requirement(linkobj)? else {
             return Ok(());
         };
         let msg = format!(
-            "{} registers cid-form struct_ops {ops} but is built with clang {}, and \
-             clang before 22 mishandles arena memory (memset() on it is lowered without \
-             the address space cast), which cid-form schedulers depend on. Use clang >= 22, \
+            "{} {reason} but is built with clang {}, and \
+             clang before 22 mishandles arena memory (for example, lowering \
+             memset() or stores without the address space cast). Use clang >= 22, \
              or set SCX_ALLOW_OLD_CLANG=1 to build anyway.",
             env::var("CARGO_PKG_NAME").unwrap_or_default(),
             self.clang.ver
@@ -519,10 +523,11 @@ impl BpfBuilder {
     }
 }
 
-/// The cid-form struct_ops type the linked object registers, if any. The
-/// struct_ops DATASECs list the ops variables; a cid-form one has type struct
-/// sched_ext_ops_cid or a CO-RE variant of it.
-fn cid_struct_ops_type(linkobj: &Path) -> Result<Option<String>> {
+/// Reason a linked BPF object requires clang >= 22, if any.
+///
+/// Checks for cid-form struct_ops (struct sched_ext_ops_cid or a CO-RE variant
+/// of it), a BPF_MAP_TYPE_ARENA map in .maps, or arena globals in .addr_space.1.
+fn clang22_requirement(linkobj: &Path) -> Result<Option<String>> {
     let btf = Btf::from_path(linkobj)
         .with_context(|| format!("Failed to parse BTF from {}", linkobj.display()))?;
 
@@ -543,11 +548,54 @@ fn cid_struct_ops_type(linkobj: &Path) -> Result<Option<String>> {
             }
             let name = ty.name().unwrap_or_default().to_string_lossy();
             if name == "sched_ext_ops_cid" || name.starts_with("sched_ext_ops_cid___") {
-                return Ok(Some(name.into_owned()));
+                return Ok(Some(format!("registers cid-form struct_ops {name}")));
             }
         }
     }
+
+    if let Some(maps) = btf.type_by_name::<DataSec>(".maps") {
+        for vsi in maps.iter() {
+            let Some(var) = btf.type_by_id::<BtfType>(vsi.ty) else {
+                continue;
+            };
+            let Some(map_struct) = var
+                .next_type()
+                .map(|ty| ty.skip_mods_and_typedefs())
+                .and_then(|ty| Struct::try_from(ty).ok())
+            else {
+                continue;
+            };
+            if is_arena_map(&btf, &map_struct) {
+                let name = var.name().unwrap_or_default().to_string_lossy();
+                return Ok(Some(format!("declares arena map '{name}'")));
+            }
+        }
+    }
+
+    if btf.type_by_name::<DataSec>(ARENA_SEC).is_some() {
+        return Ok(Some(format!("defines globals in {ARENA_SEC}")));
+    }
+
     Ok(None)
+}
+
+fn is_arena_map(btf: &Btf<'_>, map_struct: &Struct<'_>) -> bool {
+    map_struct.iter().any(|member| {
+        if member.name.and_then(|n| n.to_str()) != Some("type") {
+            return false;
+        }
+        let Some(arr) = btf
+            .type_by_id::<BtfType>(member.ty)
+            .map(|ty| ty.skip_mods_and_typedefs())
+            .filter(|ty| ty.kind() == BtfKind::Ptr)
+            .and_then(|ptr| ptr.next_type())
+            .map(|ty| ty.skip_mods_and_typedefs())
+            .and_then(|ty| Array::try_from(ty).ok())
+        else {
+            return false;
+        };
+        arr.capacity() == MapType::Arena as usize
+    })
 }
 
 // libbpf's static linker (libbpf 1.7 and 1.8) mishandles an arena global that
@@ -829,5 +877,69 @@ mod tests {
         }
 
         assert!(found);
+    }
+
+    fn compile_bpf(dir: &std::path::Path, name: &str, src: &str) -> std::path::PathBuf {
+        let clang = ClangInfo::new().unwrap();
+        let src_path = dir.join(format!("{name}.bpf.c"));
+        let obj_path = dir.join(format!("{name}.bpf.o"));
+        std::fs::write(&src_path, src).unwrap();
+
+        let status = std::process::Command::new(&clang.clang)
+            .args(["-target", "bpf", "-g", "-O2", "-c"])
+            .arg(&src_path)
+            .arg("-o")
+            .arg(&obj_path)
+            .status()
+            .unwrap();
+        assert!(status.success(), "clang failed to compile {name}.bpf.c");
+        obj_path
+    }
+
+    #[test]
+    fn test_clang22_requirement() {
+        let td = tempfile::tempdir().unwrap();
+        let array_ty = super::MapType::Array as u32;
+        let arena_ty = super::MapType::Arena as u32;
+
+        let non_arena = compile_bpf(
+            td.path(),
+            "non_arena",
+            &format!(
+                r#"struct {{ int (*type)[{array_ty}]; int (*max_entries)[1]; }} arr __attribute__((section(".maps"), used));"#
+            ),
+        );
+        let arena_map = compile_bpf(
+            td.path(),
+            "arena_map",
+            &format!(
+                r#"struct {{ int (*type)[{arena_ty}]; int (*max_entries)[1]; }} arena __attribute__((section(".maps"), used));"#
+            ),
+        );
+        let cid_ops = compile_bpf(
+            td.path(),
+            "cid_ops",
+            r#"struct sched_ext_ops_cid { int flags; };
+               struct sched_ext_ops_cid ops __attribute__((section(".struct_ops.link"), used));"#,
+        );
+        let arena_sec = compile_bpf(
+            td.path(),
+            "arena_sec",
+            r#"int arena_var __attribute__((section(".addr_space.1"), used));"#,
+        );
+
+        assert_eq!(super::clang22_requirement(&non_arena).unwrap(), None);
+        assert_eq!(
+            super::clang22_requirement(&arena_map).unwrap().as_deref(),
+            Some("declares arena map 'arena'")
+        );
+        assert_eq!(
+            super::clang22_requirement(&cid_ops).unwrap().as_deref(),
+            Some("registers cid-form struct_ops sched_ext_ops_cid")
+        );
+        assert_eq!(
+            super::clang22_requirement(&arena_sec).unwrap().as_deref(),
+            Some("defines globals in .addr_space.1")
+        );
     }
 }

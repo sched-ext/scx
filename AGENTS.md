@@ -17,8 +17,8 @@ tree.
   lib/selftests/compat test`, and runs clippy with -Dwarnings on the crates
   whose Cargo.toml sets `ci.use_clippy = true` under
   `[package.metadata.scx]`.
-- cid-form schedulers need clang 22 or newer. scx_cargo refuses to build
-  them with an older one.
+- Arena and cid-form schedulers need clang 22 or newer. scx_cargo refuses
+  to build them with an older one.
 - Editing a header under scheds/include rebuilds the BPF objects, because
   scx_cargo's build script registers those files with cargo. Replacing
   rust/scx_utils/vmlinux.tar.zst does not, so run `cargo clean` after a
