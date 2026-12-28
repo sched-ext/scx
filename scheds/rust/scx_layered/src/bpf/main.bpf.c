@@ -2527,8 +2527,12 @@ static bool try_drain_layer_node_llcs(struct layer *layer, struct cpu_ctx *cpuc)
 	cnt = lnc->llc_drain_cnt++;
 	nr = nodec->nr_llcs;
 
-	/* alternate between prioritizing draining and owned */
-	if (cnt & 1)
+	/*
+	 * Alternate between prioritizing draining and owned. If the owned LLC
+	 * has nothing queued, this CPU may go idle next and leave the tasks to
+	 * drain waiting, so don't skip a turn.
+	 */
+	if ((cnt & 1) && scx_bpf_dsq_nr_queued(layer_dsq_id(layer->id, cpuc->llc_id)))
 		return false;
 
 	lstat_inc(LSTAT_LLC_DRAIN_TRY, layer, cpuc);
