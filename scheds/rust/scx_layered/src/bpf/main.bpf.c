@@ -2384,12 +2384,15 @@ static bool keep_running(struct cpu_ctx *cpuc, struct task_struct *p,
 
 		/*
 		 * If @p is in an open layer, keep running if there's any idle
-		 * CPU. If confined, keep running if and only if the layer has
-		 * idle CPUs.
+		 * CPU that isn't owned by a protected layer. If confined, keep
+		 * running if and only if the layer has idle CPUs. If grouped,
+		 * either will do.
 		 */
-		if (layer->kind != LAYER_KIND_CONFINED) {
-			has_idle = !bpf_cpumask_empty(idle_cpumask);
-		} else {
+		if (layer->kind != LAYER_KIND_CONFINED && unprotected_cpumask)
+			has_idle = bpf_cpumask_intersects(idle_cpumask,
+							  cast_mask(unprotected_cpumask));
+
+		if (layer->kind != LAYER_KIND_OPEN && !has_idle) {
 			struct cpumask *layer_cpumask;
 
 			if ((layer_cpumask = lookup_layer_cpumask(layer->id)))
@@ -2618,6 +2621,14 @@ static __always_inline bool try_consume_layer(u32 layer_id, struct cpu_ctx *cpuc
 	if (!rescue_stranded &&
 	    layer->kind == LAYER_KIND_CONFINED && cpuc->layer_id != layer_id)
 		return false;
+
+	/*
+	 * An open layer owns no CPUs that would call this from
+	 * layered_dispatch(). Drain the LLCs it has lost from here.
+	 */
+	if (!rescue_stranded && cpuc->layer_id != layer_id && nid < MAX_NUMA_NODES &&
+	    layer->node[nid].llcs_to_drain && try_drain_layer_node_llcs(layer, cpuc))
+		return true;
 
 	skip_remote_node = layer->skip_remote_node;
 
