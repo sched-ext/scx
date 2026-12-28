@@ -1309,6 +1309,9 @@ static void task_set_preferred_mempolicy_dom_mask(struct task_struct *p,
 
 	taskc->preferred_dom_mask = 0;
 
+	if (!bpf_core_field_exists(p->mempolicy))
+		return;
+
 	mempolicy = BPF_CORE_READ(p, mempolicy);
 	if (!mempolicy)
 		return;
