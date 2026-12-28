@@ -2330,17 +2330,82 @@ int apply_configured_cell_subcells(u32 cell_id, struct cell_config *config)
 }
 
 /*
+ * Re-place the tasks queued on DSQs that the configuration just applied no
+ * longer serves. A queued task stays on the DSQ it was inserted into until it
+ * runs, and dispatch() only consumes the DSQs of its CPU's own cell and
+ * subcell, so no CPU consumes the DSQs of a cell or subcell that is out of
+ * use. Such tasks are left behind when the cpu controller is not enabled in
+ * the parent of the cell cgroups: moving a task to another cgroup then does
+ * not re-enqueue it, and once the emptied cgroup is removed its cell is
+ * destroyed with the moved tasks still queued on the cell's DSQ. Re-enqueue
+ * them, so that enqueue() refreshes their placement.
+ *
+ * A subcell in use whose DSQ has queued tasks may have received CPUs that are
+ * idle and have not dispatched since; kick one of them.
+ *
+ * Called after applied_configuration_seq is bumped, so that enqueue() sees
+ * the re-enqueued tasks as stale.
+ */
+static int requeue_unserved_dsqs(void)
+{
+	u32 nr_dsqs = enable_llc_awareness ? nr_llc : 1;
+	u32 cell_id, subcell_id, llc;
+
+	bpf_for(cell_id, 0, MAX_CELLS)
+	{
+		struct cell *cell = lookup_cell(cell_id);
+
+		if (!cell)
+			return -EINVAL;
+
+		bpf_for(subcell_id, 0, MAX_SUBCELLS_PER_CELL)
+		{
+			struct subcell *subcell = lookup_subcell(cell_id, subcell_id);
+			bool queued = false;
+			bool served;
+
+			if (!subcell)
+				return -EINVAL;
+
+			served = READ_ONCE(cell->in_use) && READ_ONCE(subcell->in_use);
+
+			bpf_for(llc, 0, nr_dsqs)
+			{
+				u32 dsq_llc = enable_llc_awareness ? llc : FAKE_FLAT_SUBCELL_LLC;
+				dsq_id_t dsq_id = get_subcell_llc_dsq_id(cell_id, subcell_id, dsq_llc);
+
+				if (dsq_is_invalid(dsq_id))
+					return -EINVAL;
+				if (scx_bpf_dsq_nr_queued(dsq_id.raw) <= 0)
+					continue;
+
+				queued = true;
+				if (!served && __COMPAT_has_generic_reenq())
+					scx_bpf_dsq_reenq___compat(dsq_id.raw, 0);
+			}
+
+			if (served && queued)
+				kick_subcell_idle_cpu(cell_id, subcell_id);
+		}
+	}
+
+	return 0;
+}
+
+/*
  * Apply a complete cell configuration.
  *
  * Configuration data is read from the cell_config global struct,
  * which is populated by userspace before invoking this program.
  *
- * The function operates in five phases:
+ * The function operates in six phases:
  * 1. Mark all cells (except cell 0) as not in use
  * 2. Apply cell cpumasks, CPU mappings, and subcell state
  * 3. Apply cell assignments for owner cgroups
  * 4. Walk cgroup hierarchy to propagate cells to children
  * 5. Bump applied_configuration_seq to signal completion
+ * 6. Re-enqueue tasks queued on DSQs that are no longer served, and kick an
+ *    idle CPU of each subcell in use that has queued tasks
  *
  * Note: This is not atomic - tasks may observe intermediate states during
  * execution. On error, the scheduler may be left in a partially-configured
@@ -2521,7 +2586,8 @@ int apply_cell_config(void *ctx)
 	/* Phase 5: Bump configuration sequence to make changes visible */
 	__atomic_add_fetch(&applied_configuration_seq, 1, __ATOMIC_RELEASE);
 
-	return 0;
+	/* Phase 6: Re-place tasks no CPU serves any more, wake idle CPUs */
+	return requeue_unserved_dsqs();
 }
 
 // clang-format off
