@@ -462,7 +462,7 @@ s32 BPF_STRUCT_OPS(flow_select_cpu, struct task_struct *p, s32 prev_cpu, u64 wak
 	/* The task starts a new activation, so it has not run yet. */
 	flow_restart_burst(t);
 	scx_bpf_task_set_dsq_vtime(p, flow_score_task(p, t));
-	scx_bpf_dsq_insert(p, SCX_DSQ_LOCAL, FLOW_SLICE_BOOST_MAX_NS, 0);
+	scx_bpf_dsq_insert(p, SCX_DSQ_LOCAL, FLOW_SLICE_BOOST_MAX_NS, SCX_ENQ_IMMED);
 	flow_stat_inc(FLOW_STAT_DIRECT);
 	return cpu;
 }
