@@ -110,17 +110,10 @@ struct llc_ctx {
 	u64				affn_util_avg;  /* Affinitized task utilization average */
 
 	/*
-	 * Hot atomic field #3: idle lock - frequently contended in idle CPU selection
-	 * Separate cache line from load counters above
-	 */
-	char				__pad3[CACHE_LINE_SIZE - 7*sizeof(u64) - sizeof(u32)];
-	arena_spinlock_t		idle_lock;
-
-	/*
 	 * Read-mostly pointers - grouped together
 	 * Accessed during CPU selection but not updated frequently
 	 */
-	char				__pad4[CACHE_LINE_SIZE - sizeof(arena_spinlock_t)];
+	char				__pad3[CACHE_LINE_SIZE - 7*sizeof(u64) - sizeof(u32)];
 	struct bpf_cpumask __kptr	*cpumask;
 	struct bpf_cpumask __kptr	*big_cpumask;
 	struct bpf_cpumask __kptr	*little_cpumask;
@@ -130,6 +123,7 @@ struct llc_ctx {
 	scx_atq_t			*mig_atq;
 	scx_dhq_t			*mig_dhq;
 	u64				dhq_strand;  /* Which DHQ strand (A or B) for this LLC */
+	arena_spinlock_t __arena	*idle_lock;
 	scx_minheap_t			*idle_cpu_heap;
 } __attribute__((aligned(CACHE_LINE_SIZE)));
 
