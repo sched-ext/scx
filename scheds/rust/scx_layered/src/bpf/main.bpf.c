@@ -2622,6 +2622,14 @@ static __always_inline bool try_consume_layer(u32 layer_id, struct cpu_ctx *cpuc
 	    layer->kind == LAYER_KIND_CONFINED && cpuc->layer_id != layer_id)
 		return false;
 
+	/*
+	 * An open layer owns no CPUs that would call this from
+	 * layered_dispatch(). Drain the LLCs it has lost from here.
+	 */
+	if (!rescue_stranded && cpuc->layer_id != layer_id && nid < MAX_NUMA_NODES &&
+	    layer->node[nid].llcs_to_drain && try_drain_layer_node_llcs(layer, cpuc))
+		return true;
+
 	skip_remote_node = layer->skip_remote_node;
 
 	bpf_for(u, 0, llc_pmap->sys_end) {
