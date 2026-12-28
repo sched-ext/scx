@@ -2172,12 +2172,16 @@ int apply_configured_cell_cpumask(u32 cell_id, struct cell_config *config)
 		if (!cctx)
 			return -ENOENT;
 		/*
-		 * If the CPU is changing subcells, advance the new subcell's vtime to
+		 * A CPU that stays in this cell keeps its subcell for now.
+		 * apply_configured_cell_subcells() runs next and changes it
+		 * if the new configuration says so.
+		 *
+		 * If the CPU is new to the cell, advance the new subcell's vtime to
 		 * at least match this CPU's per-CPU vtime. Otherwise the per-CPU
 		 * DSQ and subcell DSQ are in different vtimes and dispatch
 		 * will starve the per-CPU DSQ tasks.
 		 */
-		if (cctx->cell != cell_id || cctx->subcell != 0) {
+		if (cctx->cell != cell_id) {
 			struct subcell_llc *llc_state;
 			u32 llc_idx;
 
@@ -2190,9 +2194,9 @@ int apply_configured_cell_cpumask(u32 cell_id, struct cell_config *config)
 				return -EINVAL;
 			if (time_before(READ_ONCE(llc_state->vtime_now), cctx->vtime_now))
 				WRITE_ONCE(llc_state->vtime_now, cctx->vtime_now);
+			cctx->cell = cell_id;
+			cctx->subcell = 0;
 		}
-		cctx->cell = cell_id;
-		cctx->subcell = 0;
 	}
 
 	/* Swap the new cpumask into place */
