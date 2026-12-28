@@ -304,12 +304,17 @@ static int init_cpumask(struct bpf_cpumask **mask_p)
 
 static s32 pref_idle_cpu(struct llc_ctx *llcx)
 {
+	arena_spinlock_t __arena *idle_lock = llcx->idle_lock;
+	scx_minheap_t *idle_cpu_heap = llcx->idle_cpu_heap;
 	struct scx_minheap_elem helem;
 	int ret;
 
-	scx_spin_lock(&((struct llc_ctx __arena *)llcx)->idle_lock);
-	ret = scx_minheap_pop(llcx->idle_cpu_heap, &helem);
-	scx_spin_unlock(&((struct llc_ctx __arena *)llcx)->idle_lock);
+	if (!idle_lock || !idle_cpu_heap)
+		return -EINVAL;
+
+	scx_spin_lock(idle_lock);
+	ret = scx_minheap_pop(idle_cpu_heap, &helem);
+	scx_spin_unlock(idle_lock);
 	if (ret)
 		return -EINVAL;
 
@@ -3317,10 +3322,15 @@ void BPF_STRUCT_OPS(p2dq_update_idle, s32 cpu, bool idle)
 	// Since we use a minheap convert the highest prio to lowest score.
 	idle_score = scx_bpf_now() - ((1<<7) * (u64)priority);
 
-	scx_spin_lock(&((struct llc_ctx __arena *)llcx)->idle_lock);
+	arena_spinlock_t __arena *idle_lock = llcx->idle_lock;
+	scx_minheap_t *idle_cpu_heap = llcx->idle_cpu_heap;
 
-	scx_minheap_insert(llcx->idle_cpu_heap, (u64)cpu, idle_score);
-	scx_spin_unlock(&((struct llc_ctx __arena *)llcx)->idle_lock);
+	if (!idle_lock || !idle_cpu_heap)
+		return;
+
+	scx_spin_lock(idle_lock);
+	scx_minheap_insert(idle_cpu_heap, (u64)cpu, idle_score);
+	scx_spin_unlock(idle_lock);
 
 	return;
 }
@@ -3961,7 +3971,10 @@ static s32 p2dq_init_impl()
 		bpf_for(i, 0, topo_config.nr_llcs) {
 			if (!(llcx = lookup_llc_ctx(i)))
 				return -EINVAL;
+			llcx->idle_lock = scx_static_alloc(sizeof(*llcx->idle_lock), CACHE_LINE_SIZE);
 			llcx->idle_cpu_heap = scx_minheap_alloc(llcx->nr_cpus);
+			if (!llcx->idle_lock || !llcx->idle_cpu_heap)
+				return -ENOMEM;
 		}
 	}
 
