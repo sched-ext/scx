@@ -27,3 +27,4 @@ comments in their `main.rs` or `*.bpf.c` files.
 - [scx_rburst](scx_rburst/README.md): EEVDF-style scheduler with virtual-time borrowing, whose requests follow the CPU burst, written in Rust BPF
 - [scx_rlocal](scx_rlocal/README.md): per-CPU queues with stealing inside the LLC, written in Rust BPF, with typed per-CID state
 - [scx_rvtime](scx_rvtime/README.md): weighted vtime scheduler written in Rust BPF, with typed per-task state
+- [scx_x3d_vcache](scx_x3d_vcache/README.md): hardware-PMU cache-aware scheduler for dual-CCD AMD Ryzen X3D CPUs
