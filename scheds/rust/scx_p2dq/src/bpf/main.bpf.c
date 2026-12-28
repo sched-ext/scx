@@ -3009,7 +3009,7 @@ static void p2dq_dispatch_impl(s32 cpu, struct task_struct *prev)
 			// Peek at the other CPU's affn_dsq
 			p = __COMPAT_scx_bpf_dsq_peek(other_cpuc->affn_dsq);
 			if (p && peek_cpumask_test_cpu(cpu, p) &&
-			    (vtime_before(p->scx.dsq_vtime, min_vtime) || min_vtime == 0)) {
+			    (vtime_before(p->scx.dsq_vtime, min_vtime) || !dsq_id)) {
 				min_vtime = p->scx.dsq_vtime;
 				dsq_id = other_cpuc->affn_dsq;
 			}
@@ -3019,7 +3019,7 @@ static void p2dq_dispatch_impl(s32 cpu, struct task_struct *prev)
 check_llc_dsq:
 	// LLC DSQ for vtime comparison
 	p = __COMPAT_scx_bpf_dsq_peek(cpuc->llc_dsq);
-	if (p && (vtime_before(p->scx.dsq_vtime, min_vtime) || min_vtime == 0) &&
+	if (p && (vtime_before(p->scx.dsq_vtime, min_vtime) || !dsq_id) &&
 	    peek_cpumask_test_cpu(cpu, p)) {
 		min_vtime = p->scx.dsq_vtime;
 		dsq_id = cpuc->llc_dsq;
@@ -3031,7 +3031,7 @@ check_llc_dsq:
 			pid = scx_dhq_peek_strand(cpuc->mig_dhq, cpuc->dhq_strand);
 			if (pid && (p = bpf_task_from_pid((s32)pid))) {
 				if (likely(bpf_cpumask_test_cpu(cpu, p->cpus_ptr)) &&
-				    (vtime_before(p->scx.dsq_vtime, min_vtime) || min_vtime == 0)) {
+				    (vtime_before(p->scx.dsq_vtime, min_vtime) || !dsq_id)) {
 					min_vtime = p->scx.dsq_vtime;
 					min_dhq = cpuc->mig_dhq;
 				}
@@ -3041,7 +3041,7 @@ check_llc_dsq:
 			pid = scx_atq_peek(cpuc->mig_atq);
 			if ((p = bpf_task_from_pid((s32)pid))) {
 				if (likely(bpf_cpumask_test_cpu(cpu, p->cpus_ptr)) &&
-				    (vtime_before(p->scx.dsq_vtime, min_vtime) || min_vtime == 0)) {
+				    (vtime_before(p->scx.dsq_vtime, min_vtime) || !dsq_id)) {
 					min_vtime = p->scx.dsq_vtime;
 					min_atq = cpuc->mig_atq;
 					/*
@@ -3058,7 +3058,7 @@ check_llc_dsq:
 			// Peek migration DSQ - only consider tasks that can run here
 			p = __COMPAT_scx_bpf_dsq_peek(cpuc->mig_dsq);
 			if (p && likely(peek_cpumask_test_cpu(cpu, p)) &&
-			    (vtime_before(p->scx.dsq_vtime, min_vtime) || min_vtime == 0)) {
+			    (vtime_before(p->scx.dsq_vtime, min_vtime) || !dsq_id)) {
 				min_vtime = p->scx.dsq_vtime;
 				dsq_id = cpuc->mig_dsq;
 			}
