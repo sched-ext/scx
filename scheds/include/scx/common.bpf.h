@@ -22,6 +22,7 @@
 #endif
 
 #include <bpf/bpf_helpers.h>
+#include <bpf/bpf_core_read.h>
 #include <bpf/bpf_tracing.h>
 #include <asm-generic/errno.h>
 #include "user_exit_info.bpf.h"
@@ -1269,6 +1270,46 @@ volatile u32 bpf_arena_loop_zero __weak = 0;
 	for (var = __bpf_arena_loop_start(var, start);			\
 	     var < (end) && can_loop;					\
 	     var += bpf_arena_loop_one)
+
+/* Older kernels keep the unshifted state values in a separate enum. */
+enum scx_task_state___unshifted {
+	SCX_TASK_ENABLED___unshifted = 3,
+};
+
+enum scx_ent_flags___compat {
+	SCX_TASK_STATE_SHIFT___compat = 8,
+	SCX_TASK_STATE_MASK___compat = 0x700,
+	SCX_TASK_ENABLED___compat = 0x400,
+};
+
+static __always_inline bool is_scx_enabled_task(struct task_struct *p)
+{
+	u32 state, enabled;
+
+	if (!bpf_core_enum_value_exists(enum scx_ent_flags___compat,
+					SCX_TASK_STATE_MASK___compat))
+		return false;
+
+	state = READ_ONCE(p->scx.flags) &
+		bpf_core_enum_value(enum scx_ent_flags___compat,
+				    SCX_TASK_STATE_MASK___compat);
+	if (bpf_core_enum_value_exists(enum scx_ent_flags___compat,
+				       SCX_TASK_ENABLED___compat)) {
+		enabled = bpf_core_enum_value(enum scx_ent_flags___compat,
+					      SCX_TASK_ENABLED___compat);
+	} else if (bpf_core_enum_value_exists(enum scx_task_state___unshifted,
+					      SCX_TASK_ENABLED___unshifted) &&
+		   bpf_core_enum_value_exists(enum scx_ent_flags___compat,
+					      SCX_TASK_STATE_SHIFT___compat)) {
+		enabled = bpf_core_enum_value(enum scx_task_state___unshifted,
+					      SCX_TASK_ENABLED___unshifted) <<
+			  bpf_core_enum_value(enum scx_ent_flags___compat,
+					      SCX_TASK_STATE_SHIFT___compat);
+	} else {
+		return false;
+	}
+	return state == enabled;
+}
 
 #include "compat.bpf.h"
 #include "enums.bpf.h"

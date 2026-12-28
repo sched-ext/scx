@@ -18,9 +18,10 @@
 #include <lib/cgroup.h>
 
 
-static u64 calc_weight_factor(struct task_struct *p, task_ctx *taskc)
+static u64 calc_weight_factor(struct task_struct *p, task_ctx *taskc, bool wakeup)
 {
 	u64 weight_boost = 1;
+	u32 wakeup_irq = 0;
 
 	/*
 	 * Prioritize a wake-up task since this is a clear sign of immediate
@@ -49,19 +50,31 @@ static u64 calc_weight_factor(struct task_struct *p, task_ctx *taskc)
 	 * Note that the irq-boosted criticality will flow through the forward
 	 * & backward propagation mechanism, which will be described below.
 	 */
-	if (test_task_flag(taskc, LAVD_FLAG_WOKEN_BY_HARDIRQ)) {
-		reset_task_flag(taskc, LAVD_FLAG_WOKEN_BY_HARDIRQ);
-		weight_boost += LAVD_LC_WEIGHT_BOOST_HIGHEST;
-	} else if (test_task_flag(taskc, LAVD_FLAG_WOKEN_BY_SOFTIRQ)) {
-		reset_task_flag(taskc, LAVD_FLAG_WOKEN_BY_SOFTIRQ);
-		weight_boost += LAVD_LC_WEIGHT_BOOST_HIGH;
+	if (!queued_wakeup_enabled) {
+		if (test_task_flag(taskc, LAVD_FLAG_WOKEN_BY_HARDIRQ)) {
+			reset_task_flag(taskc, LAVD_FLAG_WOKEN_BY_HARDIRQ);
+			wakeup_irq = LAVD_WAKEUP_HARDIRQ;
+		} else if (test_task_flag(taskc, LAVD_FLAG_WOKEN_BY_SOFTIRQ)) {
+			reset_task_flag(taskc, LAVD_FLAG_WOKEN_BY_SOFTIRQ);
+			wakeup_irq = LAVD_WAKEUP_SOFTIRQ;
+		}
+	} else if (wakeup) {
+		wakeup_irq = consume_wakeup_value(&taskc->wakeup_irq);
 	}
+	if (wakeup_irq == LAVD_WAKEUP_HARDIRQ)
+		weight_boost += LAVD_LC_WEIGHT_BOOST_HIGHEST;
+	else if (wakeup_irq == LAVD_WAKEUP_SOFTIRQ)
+		weight_boost += LAVD_LC_WEIGHT_BOOST_HIGH;
 
 	/*
 	 * Prioritize a task woken by an RT/DL task.
 	 */
-	if (test_task_flag(taskc, LAVD_FLAG_WOKEN_BY_RT_DL)) {
-		reset_task_flag(taskc, LAVD_FLAG_WOKEN_BY_RT_DL);
+	if (!queued_wakeup_enabled) {
+		if (test_task_flag(taskc, LAVD_FLAG_WOKEN_BY_RT_DL)) {
+			reset_task_flag(taskc, LAVD_FLAG_WOKEN_BY_RT_DL);
+			weight_boost += LAVD_LC_WEIGHT_BOOST_HIGH;
+		}
+	} else if (wakeup && consume_wakeup_value(&taskc->woken_by_rt_dl)) {
 		weight_boost += LAVD_LC_WEIGHT_BOOST_HIGH;
 	}
 
@@ -121,7 +134,7 @@ static u64 calc_wait_factor(task_ctx *taskc)
 
 static u64 calc_wake_factor(task_ctx *taskc)
 {
-	u64 freq = min(taskc->wake_freq, LAVD_LC_FREQ_MAX);
+	u64 freq = min(READ_ONCE(taskc->wake_freq), LAVD_LC_FREQ_MAX);
 	return freq + 1;
 }
 
@@ -171,7 +184,7 @@ u32 __attribute__ ((noinline)) log2x(u64 v)
 	return log2_u64(v);
 }
 
-static void calc_lat_cri(struct task_struct *p, task_ctx *taskc)
+static void calc_lat_cri(struct task_struct *p, task_ctx *taskc, bool wakeup)
 {
 	u64 weight_ft, wait_ft, wake_ft, runtime_ft, sum_runtime_ft;
 	u64 log_wwf, lat_cri, perf_cri = LAVD_SCALE, lat_cri_giver;
@@ -189,7 +202,7 @@ static void calc_lat_cri(struct task_struct *p, task_ctx *taskc)
 	 * Adjust task's weight based on the scheduling context, such as
 	 * if it is a kernel task, lock holder, etc.
 	 */
-	weight_ft = calc_weight_factor(p, taskc);
+	weight_ft = calc_weight_factor(p, taskc, wakeup);
 
 	/*
 	 * Wake frequency and wait frequency represent how much a task is used
@@ -217,7 +230,15 @@ static void calc_lat_cri(struct task_struct *p, task_ctx *taskc)
 	 * inflation of latency-criticality.
 	 *
 	 */
-	lat_cri_giver = taskc->lat_cri_waker + taskc->lat_cri_wakee;
+	if (!queued_wakeup_enabled) {
+		lat_cri_giver = taskc->lat_cri_waker + taskc->lat_cri_wakee;
+		taskc->lat_cri_waker = 0;
+		taskc->lat_cri_wakee = 0;
+	} else {
+		lat_cri_giver = consume_wakeup_value(&taskc->lat_cri_wakee);
+		if (wakeup)
+			lat_cri_giver += consume_wakeup_value(&taskc->lat_cri_waker);
+	}
 	if (lat_cri_giver > (2 * lat_cri)) {
 		/*
 		 * The amount of latency criticality inherited needs to be
@@ -229,9 +250,7 @@ static void calc_lat_cri(struct task_struct *p, task_ctx *taskc)
 		u64 receiver_max = lat_cri >> LAVD_LC_INH_RECEIVER_SHIFT;
 		lat_cri += min(giver_inh, receiver_max);
 	}
-	taskc->lat_cri = lat_cri;
-	taskc->lat_cri_waker = 0;
-	taskc->lat_cri_wakee = 0;
+	WRITE_ONCE(taskc->lat_cri, lat_cri);
 
 	/*
 	 * Normalize lat_cri to [0, 1024] scale for CPU selection
@@ -329,7 +348,7 @@ static u64 calc_adjusted_runtime(task_ctx *taskc)
 }
 
 static u64 calc_virtual_deadline_delta(struct task_struct *p,
-				       task_ctx *taskc)
+				       task_ctx *taskc, bool wakeup)
 {
 	u64 deadline, adjusted_runtime;
 	u32 greedy_penalty;
@@ -338,7 +357,7 @@ static u64 calc_virtual_deadline_delta(struct task_struct *p,
 	 * Calculate the deadline based on runtime,
 	 * latency criticality, and greedy ratio.
 	 */
-	calc_lat_cri(p, taskc);
+	calc_lat_cri(p, taskc, wakeup);
 	greedy_penalty = calc_greedy_penalty(p, taskc);
 	adjusted_runtime = calc_adjusted_runtime(taskc);
 
@@ -368,11 +387,11 @@ static u64 calc_compete_window(void)
 }
 
 __hidden
-u64 calc_when_to_run(struct task_struct *p, task_ctx *taskc)
+u64 calc_when_to_run(struct task_struct *p, task_ctx *taskc, bool wakeup)
 {
 	u64 dl_delta, clc;
 
-	dl_delta = calc_virtual_deadline_delta(p, taskc);
+	dl_delta = calc_virtual_deadline_delta(p, taskc, wakeup);
 	clc = READ_ONCE(cur_logical_clk) - calc_compete_window();
 	return clc + dl_delta;
 }
