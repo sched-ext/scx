@@ -1996,6 +1996,15 @@ skip_ddsp:
 		return;
 
 	/*
+	 * @p is the last runnable task of @task_cpu and no idle CPU can take it.
+	 * @task_cpu goes idle after this enqueue without looking at the DSQs
+	 * again. @p may be unable to run anywhere else, so ask for another
+	 * dispatch cycle.
+	 */
+	if (enq_flags & SCX_ENQ_LAST)
+		scx_bpf_kick_cpu(task_cpu, SCX_KICK_IDLE);
+
+	/*
 	 * No idle CPU, try preempting.
 	 */
 	if (layer->preempt && !yielding) {
