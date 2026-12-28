@@ -2942,12 +2942,12 @@ impl<'a> Scheduler<'a> {
         }
 
         rodata.min_open_layer_disallow_open_after_ns = match min_open {
-            u64::MAX => *DFL_DISALLOW_OPEN_AFTER_US,
-            v => v,
+            u64::MAX => *DFL_DISALLOW_OPEN_AFTER_US * 1000,
+            v => v * 1000,
         };
         rodata.min_open_layer_disallow_preempt_after_ns = match min_preempt {
-            u64::MAX => *DFL_DISALLOW_PREEMPT_AFTER_US,
-            v => v,
+            u64::MAX => *DFL_DISALLOW_PREEMPT_AFTER_US * 1000,
+            v => v * 1000,
         };
 
         // We set the pin path before loading the skeleton. This will ensure
