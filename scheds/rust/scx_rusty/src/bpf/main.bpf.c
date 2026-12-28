@@ -810,6 +810,7 @@ static bool task_set_domain(struct task_struct *p __arg_trusted,
 	struct lb_domain *new_lb_domain;
 	struct task_ctx *taskc;
 	u32 old_dom_id;
+	bool set = false;
 
 	taskc = lookup_task_ctx_mask(p, &t_cpumask);
 	if (!taskc || !t_cpumask) {
@@ -863,9 +864,15 @@ static bool task_set_domain(struct task_struct *p __arg_trusted,
 		taskc->deadline = p->scx.dsq_vtime +
 				  scale_inverse_fair(taskc->avg_runtime, taskc->weight);
 		bpf_cpumask_and(t_cpumask, cast_mask(d_cpumask), p->cpus_ptr);
+		set = true;
 	}
 
-	return taskc->target_dom == new_dom_id;
+	/*
+	 * Don't read target_dom back. The load balancer in user space may
+	 * have written to it by now, also when @p is new and its task_ctx was
+	 * just used by another task.
+	 */
+	return set;
 }
 
 

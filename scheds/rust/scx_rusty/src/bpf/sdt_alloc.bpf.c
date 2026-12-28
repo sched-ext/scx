@@ -249,10 +249,16 @@ void __arena *sdt_alloc_from_pool(struct sdt_pool *pool,
 	return ptr;
 }
 
-/* Allocate element from the pool. Must be called with a then pool lock held. */
+/*
+ * Allocate an element from the pool. Takes sdt_lock, must be called without it.
+ * Two tasks may be initialized at the same time, and an element must not be
+ * handed out twice. The lock is dropped for the sleepable page allocation, so
+ * check again afterwards.
+ */
 static SDT_TASK_FN_ATTRS
 void __arena *sdt_alloc_from_pool_sleepable(struct sdt_pool *pool)
 {
+	void __arena * __arena *next;
 	__u64 elem_size, max_elems;
 	void __arena *slab;
 	void __arena *ptr;
@@ -260,16 +266,45 @@ void __arena *sdt_alloc_from_pool_sleepable(struct sdt_pool *pool)
 	elem_size = pool->elem_size;
 	max_elems = pool->max_elems;
 
+	bpf_spin_lock(&sdt_lock);
+
 	/* If the chunk is spent, get a new one. */
 	if (pool->idx >= max_elems) {
-		slab = bpf_arena_alloc_pages(&arena, NULL,
-			div_round_up(max_elems * elem_size, PAGE_SIZE), NUMA_NO_NODE, 0);
-		pool->slab = slab;
-		pool->idx = 0;
+		if (pool->reserve) {
+			slab = pool->reserve;
+			next = (void __arena * __arena *)slab;
+			cast_kern(next);
+			pool->reserve = *next;
+			*next = NULL;
+			pool->slab = slab;
+			pool->idx = 0;
+		} else {
+			bpf_spin_unlock(&sdt_lock);
+
+			slab = bpf_arena_alloc_pages(&arena, NULL,
+				div_round_up(max_elems * elem_size, PAGE_SIZE), NUMA_NO_NODE, 0);
+			if (!slab)
+				return NULL;
+
+			bpf_spin_lock(&sdt_lock);
+
+			if (pool->idx >= max_elems) {
+				pool->slab = slab;
+				pool->idx = 0;
+			} else {
+				/* Somebody else was faster, keep ours for later. */
+				next = (void __arena * __arena *)slab;
+				cast_kern(next);
+				*next = pool->reserve;
+				pool->reserve = slab;
+			}
+		}
 	}
 
 	ptr = (void __arena *)((__u64) pool->slab + elem_size * pool->idx);
 	pool->idx += 1;
+
+	bpf_spin_unlock(&sdt_lock);
 
 	return ptr;
 }
