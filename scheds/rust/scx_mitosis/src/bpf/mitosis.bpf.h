@@ -145,6 +145,8 @@ struct task_ctx {
 	 * or subcell vtime with this task's borrowed execution.
 	 */
 	bool borrowed;
+	/* Counted in nr_queued of its LLC and not seen running since. */
+	bool llc_queued;
 	/* Last known cgroup ID for detecting cgroup moves. */
 	u64 cgid;
 	/* Which LLC this task is assigned to */

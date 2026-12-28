@@ -917,6 +917,12 @@ void BPF_STRUCT_OPS(mitosis_enqueue, struct task_struct *p, u64 enq_flags)
 	if (!(tctx = lookup_task_ctx(p)) || !(cctx = lookup_cpu_ctx(-1)))
 		return;
 
+	/*
+	 * Still counted if the kernel moved the waiting task to another rq,
+	 * which it does without calling quiescent().
+	 */
+	unaccount_subcell_llc_enqueue(tctx);
+
 	if (maybe_refresh_cell(p, tctx) < 0)
 		return;
 
@@ -1045,6 +1051,7 @@ void BPF_STRUCT_OPS(mitosis_enqueue, struct task_struct *p, u64 enq_flags)
 	 * with refresh_subcell_llc_draining() and enable draining if needed.
 	 */
 	if (enable_llc_awareness && tctx->all_cell_cpus_allowed) {
+		tctx->llc_queued = true;
 		if (account_subcell_llc_enqueue(tctx->cell, tctx->subcell, (u32)tctx->llc))
 			return;
 	}
@@ -1369,6 +1376,18 @@ void BPF_STRUCT_OPS(mitosis_quiescent, struct task_struct *p, u64 deq_flags)
 	if (!(tctx = lookup_task_ctx(p)))
 		return;
 
+	/*
+	 * A waiting task is dequeued to change its nice value, affinity, cgroup
+	 * or class. It is still on its DSQ here, unless it has been consumed.
+	 */
+	if (tctx->llc_queued) {
+		struct scx_dispatch_q *dsq = p->scx.dsq;
+
+		if (dsq && dsq->id == tctx->dsq.raw)
+			unaccount_subcell_llc_enqueue(tctx);
+		tctx->llc_queued = false;
+	}
+
 	u64 now = scx_bpf_now();
 
 	/* Dequeued without running again: close the wait it was in, if any. */
@@ -1386,6 +1405,8 @@ void BPF_STRUCT_OPS(mitosis_running, struct task_struct *p)
 
 	if (!(cctx = lookup_cpu_ctx(scx_bpf_task_cpu(p))) || !(tctx = lookup_task_ctx(p)))
 		return;
+
+	tctx->llc_queued = false;
 
 	if (enable_llc_awareness && tctx->all_cell_cpus_allowed) {
 		/*
