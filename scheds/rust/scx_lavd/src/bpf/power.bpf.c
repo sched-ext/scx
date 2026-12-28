@@ -463,7 +463,7 @@ int do_core_compaction(void)
 					continue;
 				/* This CPU is in the overflow set. */
 
-				if ((bpf_get_prandom_u32() %
+				if (!(bpf_get_prandom_u32() %
 					    LAVD_CC_CPU_PIN_INTERVAL_DIV)) {
 					/*
 					 * This is the case when a CPU belongs to the
