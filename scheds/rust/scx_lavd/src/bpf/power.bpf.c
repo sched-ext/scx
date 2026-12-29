@@ -283,7 +283,7 @@ static int calc_nr_active_cpus(void)
 
 			cpu = cpu_order[i];
 			if (cpu >= LAVD_CPU_ID_MAX)
-				break;
+				return i;
 
 			cpuc = get_cpu_ctx_id(cpu);
 			if (!cpuc || !cpuc->is_online)
@@ -331,7 +331,13 @@ static int calc_nr_active_cpus(void)
 			}
 		}
 
-		WRITE_ONCE(pco_idx, nr_pco_states - 1);
+		if (nr_pco_states > 0) {
+			int last = nr_pco_states - 1;
+
+			WRITE_ONCE(pco_idx, last);
+			if (last >= 0 && last < LAVD_PCO_STATE_MAX)
+				return pco_nr_primary[last];
+		}
 	}
 
 	return nr_cpu_ids;
@@ -422,6 +428,8 @@ int do_core_compaction(void)
 		 * Skip offline cpu
 		 */
 		cpu = cpu_order[i];
+		if (cpu >= LAVD_CPU_ID_MAX)
+			break;
 		cpuc = get_cpu_ctx_id(cpu);
 		if (!cpuc || !cpuc->is_online) {
 			bpf_cpumask_clear_cpu(cpu, active);
