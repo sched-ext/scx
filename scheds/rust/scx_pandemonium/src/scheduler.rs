@@ -2,84 +2,26 @@
 // WRAPS THE BPF SKELETON: OPEN, CONFIGURE, LOAD, ATTACH, SHUTDOWN
 // MONITORING AND ADAPTIVE CONTROL LIVE IN adaptive.rs
 
+use std::ffi::OsStr;
 use std::mem::MaybeUninit;
 
 use anyhow::Result;
-use libbpf_rs::MapCore;
+use libbpf_rs::btf::Btf;
+use libbpf_rs::btf::types::{Enum, Enum64};
 use libbpf_rs::skel::{OpenSkel, SkelBuilder};
+use libbpf_rs::{MapCore, MapFlags};
 
 use crate::bpf_skel::*;
 use crate::tuning::{OscillatorState, Regime, TuningKnobs, scaled_regime_knobs};
-use scx_pandemonium::event::EventLog;
 
-// SCX EXIT CODES (FROM KERNEL)
+// SCX EXIT KINDS (FROM KERNEL). FROM SCX_EXIT_ERROR UP THE KERNEL ENDED THE
+// SCHEDULER ON AN ERROR: ITS OWN, THE BPF's OR A STALLED TASK.
 const SCX_EXIT_NONE: i32 = 0;
-const SCX_ECODE_RST_MASK: u64 = 1 << 16;
+const SCX_EXIT_ERROR: i32 = 1024;
 
 // SCX DSQ FLAGS (STABLE KERNEL ABI -- sched_ext/sched.h)
 const SCX_DSQ_FLAG_BUILTIN: u64 = 1u64 << 63;
 const SCX_DSQ_FLAG_LOCAL_ON: u64 = 1u64 << 62;
-
-// MATCHES struct pandemonium_stats IN BPF (intf.h)
-#[repr(C)]
-#[derive(Default, Clone, Copy)]
-pub struct PandemoniumStats {
-    pub nr_dispatches: u64,
-    pub nr_idle_hits: u64,
-    pub nr_shared: u64,
-    pub nr_preempt: u64,
-    pub wake_lat_sum: u64,
-    pub wake_lat_samples: u64,
-    pub nr_keep_running: u64,
-    pub nr_hard_kicks: u64,
-    pub nr_soft_kicks: u64,
-    pub nr_enq_wakeup: u64,
-    pub nr_enq_requeue: u64,
-    pub wake_lat_idle_sum: u64,
-    pub wake_lat_idle_cnt: u64,
-    pub wake_lat_kick_sum: u64,
-    pub wake_lat_kick_cnt: u64,
-    pub nr_l2_hit_batch: u64,
-    pub nr_l2_miss_batch: u64,
-    pub nr_l2_hit_interactive: u64,
-    pub nr_l2_miss_interactive: u64,
-    pub nr_reenqueue: u64,
-    // LANES SERVED PAST codel_target_ns (intf.h nr_rescue), THE OSCILLATOR'S
-    // FORCING TERM.
-    pub nr_rescue: u64,
-    // CROSS-DOMAIN SCATTER ATTRIBUTION (PER XDOM_* PATH) -- MATCHES nr_cross_domain[8] IN
-    // intf.h. THE PLACEMENT-SIDE PATHS (0..6) SUM TO THE [KNOBS] LINE's scatter_pct;
-    // SLOTS 5 AND 7 ARE RETIRED AND READ ZERO.
-    pub nr_cross_domain: [u64; 8],
-    // OSCILLATOR ENVELOPE PARK ENTRIES (CPU-0 TICK WRITER; intf.h nr_osc_park)
-    pub nr_osc_park: u64,
-    // SPILL-KICK PREEMPTS (select_cpu seat redirected off the idle pick onto a
-    // busy spill CPU; intf.h nr_spill_kick_preempt). Confirms the tick-floor fix.
-    pub nr_spill_kick_preempt: u64,
-    // TOTAL STEALS (intf.h nr_steal). Every successful STEP 1 peer move_to_local,
-    // same-domain included -- nr_cross_domain[XDOM_STEAL] counts only the cross-
-    // domain half, which on a two-domain box is the minority. Every steal is a
-    // migration by definition, so this is the dispatch side's share of the count.
-    pub nr_steal: u64,
-    // REFUSED REQUEUE KICKS, SELF-TARGETED (intf.h nr_kick_declined). The bottom
-    // rung of the kick ladder: the price refused the act, not just its strength,
-    // and only where this CPU is the one that will dispatch. Read beside
-    // nr_soft_kicks -- a refusal is not a soft kick and must not be pooled with
-    // one, or the kick rate reports IPIs that were never issued. Its magnitude is
-    // what says whether the self-only subset is worth keeping.
-    pub nr_kick_declined: u64,
-    // STEAL MOVES LOST TO ANOTHER THIEF OR THE PEER'S OWN STEP 0 (intf.h
-    // nr_steal_lost); THE WALK WENT ON TO THE NEXT PEER.
-    pub nr_steal_lost: u64,
-    // HEADS A STEAL WALK LEFT THAT tau's BASE COST WOULD HAVE TAKEN (intf.h
-    // nr_steal_base_held): THE LIVE BASE COST's REFUSALS. ZERO ON THE BPF ARM.
-    pub nr_steal_base_held: u64,
-    // TIER 2 WAKES THAT MAY NOT CUT, SEATED BY THE CUT ON A CPU WHOSE RESIDENT
-    // DOES NOT SLEEP, AND THE ONES THAT FOUND NONE (intf.h nr_sleepless_cut,
-    // nr_sleepless_miss).
-    pub nr_sleepless_cut: u64,
-    pub nr_sleepless_miss: u64,
-}
 
 // PER-CPU QUEUE RING (intf.h struct depth_ring). One slot per bucket of the
 // BPF-side time grid; a slot is current for an epoch only when its epoch
@@ -100,7 +42,7 @@ pub struct DepthSlot {
     pub wait_us: u32,
     pub idle: u32,
     pub min_wait_us: u32,
-    pub _pad: u32,
+    pub max_wait_us: u32,
 }
 
 #[repr(C)]
@@ -109,17 +51,6 @@ pub struct DepthRing {
     pub domain: u32,
     pub _pad: u32,
     pub slot: [DepthSlot; DEPTH_RING_SLOTS],
-}
-
-// PER-CPU FLOW ROW (intf.h struct flow_row): CPU d's cumulative counts of the
-// wakes and migrations it received from each source CPU.
-pub const FLOW_ROW_CPUS: usize = 1024;
-
-#[repr(C)]
-#[derive(Clone, Copy)]
-pub struct FlowRow {
-    pub wake: [u32; FLOW_ROW_CPUS],
-    pub mig: [u32; FLOW_ROW_CPUS],
 }
 
 // PER-CPU REFILL LEDGER (intf.h struct refill_ring): stopping()'s record of each
@@ -136,23 +67,16 @@ pub struct RefillRing {
 }
 
 // COMPILE-TIME ABI SAFETY: MUST MATCH STRUCT LAYOUTS IN intf.h
-// 168 (base, after the structurally empty latcrit l2 pair) + 8*8 (nr_cross_domain)
-// + 8 (nr_osc_park) + 8 (nr_spill_kick_preempt) + 8 (nr_steal)
-// + 8 (nr_kick_declined) + 8 (nr_steal_lost) + 8 (nr_steal_base_held)
-// + 16 (nr_sleepless_cut, nr_sleepless_miss) = 296.
-const _: () = assert!(std::mem::size_of::<PandemoniumStats>() == 296);
 // 8 (head + pad) + 1024 * 8 = 8200.
 const _: () = assert!(std::mem::size_of::<RefillRing>() == 8200);
 // 8 (domain + pad) + 512 * 48 (epoch, ticks, own, lane, loc, runs, wakes,
-// wait_us, idle, min_wait_us, pad) = 24584.
+// wait_us, idle, min_wait_us, max_wait_us) = 24584.
 const _: () = assert!(std::mem::size_of::<DepthRing>() == 24584);
-// 2 * MAX_CPUS (1024) * 4 = 8192.
-const _: () = assert!(std::mem::size_of::<FlowRow>() == 8192);
-// 88 - 16 (lat_cri_thresh_high/_low, removed with the classifier that read them)
-// - 8 (spill_temp_q16, computed every tick and consumed by nothing)
-// - 8 (affinity_mode) - 8 (preempt_thresh_ns), both read nowhere in BPF
-// - 8 (burst_slice_ns, read only under longrun, which went with the overflow)
-// + 8 (phi_base_ns) + 8 (standing_targets) + 8 (waker_leave_ns) = 64.
+// EIGHT u64 FIELDS IN THE ORDER OF intf.h's struct tuning_knobs:
+// slice_ns, batch_slice_ns, codel_thresh_ns, topology_tau_ns,
+// codel_eq_ns, phi_base_ns, standing_targets, waker_leave_ns.
+// 8 * 8 = 64. THE MAP's VALUE IS THIS STRUCT, WRITTEN AND READ AS RAW
+// BYTES, SO THE TWO LAYOUTS MUST AGREE.
 const _: () = assert!(std::mem::size_of::<TuningKnobs>() == 64);
 
 // MAX_AFFINITY_CANDIDATES IS DEFINED IN intf.h. THE RUST MIRROR IN
@@ -163,19 +87,39 @@ const _: () = assert!(crate::bpf_intf::MAX_AFFINITY_CANDIDATES == crate::bpf_int
 
 // TuningKnobs LIVES IN tuning.rs (ZERO BPF DEPENDENCIES, TESTABLE OFFLINE)
 
-const KNOBS_PIN: &str = "/sys/fs/bpf/pandemonium/tuning_knobs";
+// ONE KEY OF A PER-CPU MAP, A VALUE FOR EACH POSSIBLE CPU; T IS PLAIN INTEGERS.
+// None WHEN THE READ FAILS.
+fn percpu<T: Copy>(map: &impl MapCore, key: u32) -> Option<Vec<T>> {
+    let vals = map
+        .lookup_percpu(&key.to_ne_bytes(), MapFlags::ANY)
+        .ok()??;
+    Some(
+        vals.iter()
+            .filter(|v| v.len() >= std::mem::size_of::<T>())
+            .map(|v| unsafe { std::ptr::read_unaligned(v.as_ptr() as *const T) })
+            .collect(),
+    )
+}
+
+// THE OPS FLAGS THE RUNNING KERNEL TAKES, SCX_OPS_ALL_FLAGS OF ITS OWN BTF. None
+// WHERE IT CANNOT BE READ, AND THE FLAGS THEN STAND AS WRITTEN.
+fn kernel_ops_flags() -> Option<u64> {
+    let btf = Btf::from_vmlinux().ok()?;
+    let all = Some(OsStr::new("SCX_OPS_ALL_FLAGS"));
+    if let Some(flags) = btf.type_by_name::<Enum64>("scx_ops_flags") {
+        return flags.iter().find(|m| m.name == all).map(|m| m.value as u64);
+    }
+    let flags = btf.type_by_name::<Enum>("scx_ops_flags")?;
+    flags.iter().find(|m| m.name == all).map(|m| m.value as u64)
+}
 
 pub struct Scheduler<'a> {
     skel: MainSkel<'a>,
     _link: libbpf_rs::Link,
-    pub log: EventLog,
 }
 
 impl<'a> Scheduler<'a> {
-    pub fn init(
-        open_object: &'a mut MaybeUninit<libbpf_rs::OpenObject>,
-        nr_cpus_override: Option<u64>,
-    ) -> Result<Self> {
+    pub fn init(open_object: &'a mut MaybeUninit<libbpf_rs::OpenObject>) -> Result<Self> {
         // OPEN
         let builder = MainSkelBuilder::default();
         let mut open_skel = builder.open(open_object)?;
@@ -209,8 +153,7 @@ impl<'a> Scheduler<'a> {
         // CONFIGURE RODATA (BEFORE LOAD)
         let rodata = open_skel.maps.rodata_data.as_mut().unwrap();
 
-        let possible = libbpf_rs::num_possible_cpus()? as u64;
-        rodata.nr_cpu_ids = nr_cpus_override.unwrap_or(possible);
+        rodata.nr_cpu_ids = libbpf_rs::num_possible_cpus()? as u64;
 
         // POPULATE SCX ENUM VALUES
         rodata.__SCX_DSQ_FLAG_BUILTIN = SCX_DSQ_FLAG_BUILTIN;
@@ -227,65 +170,22 @@ impl<'a> Scheduler<'a> {
         rodata.__SCX_KICK_PREEMPT = 2;
         rodata.__SCX_KICK_WAIT = 4;
 
+        // THE OBJECT CARRIES EVERY OPS FLAG IT WAS WRITTEN WITH, AND A KERNEL
+        // REFUSES A REGISTRATION WITH ONE IT HAS NO BIT FOR: BEFORE 6.15 THERE IS
+        // NO SCX_OPS_BUILTIN_IDLE_PER_NODE AND NO SCX_OPS_ALLOW_QUEUED_WAKEUP. A
+        // KERNEL WITHOUT THE FIRST HAS NO PER-NODE KFUNCS EITHER, AND THE BPF's
+        // __COMPAT CALLS FALL BACK WITH IT.
+        if let Some(known) = kernel_ops_flags() {
+            open_skel.struct_ops.pandemonium_ops_mut().flags &= known;
+        }
+
         // LOAD (VALIDATES BPF WITH KERNEL)
         let mut skel = open_skel.load()?;
 
         // ATTACH STRUCT_OPS
         let link = skel.maps.pandemonium_ops.attach_struct_ops()?;
 
-        // PIN MAPS FOR USERSPACE ACCESS (NON-FATAL: bpffs MAY NOT BE MOUNTED)
-        let pin_dir = "/sys/fs/bpf/pandemonium";
-        let bpffs_ok = std::fs::create_dir_all(pin_dir).is_ok();
-        if bpffs_ok {
-            std::fs::remove_file(KNOBS_PIN).ok();
-            skel.maps.tuning_knobs_map.pin(KNOBS_PIN).ok();
-
-            let cache_pin = "/sys/fs/bpf/pandemonium/cache_domain";
-            std::fs::remove_file(cache_pin).ok();
-            skel.maps.cache_domain.pin(cache_pin).ok();
-        } else {
-            log_warn!("BPFFS NOT AVAILABLE: map pinning skipped (scheduler still functional)");
-        }
-
-        Ok(Self {
-            skel,
-            _link: link,
-            log: EventLog::new(),
-        })
-    }
-
-    // PER-CPU STATS, UNCOLLAPSED. The BPF side keeps one PandemoniumStats
-    // per CPU and lookup_percpu hands the whole array across the boundary --
-    // the syscall, the copy and the cache traffic are paid whether or not the
-    // structure survives. It did not: every field was summed into one scalar
-    // set inside the loop that first touched it, which destroyed the spatial
-    // dimension at the boundary and left the adaptive layer steering a machine
-    // it could only see one number of. Keeping the array costs zero additional
-    // bytes; it is the absence of a discard, not a new transfer.
-    //
-    // read_stats() below folds this into the same total it always returned, so
-    // the aggregate is DERIVED from the array rather than computed beside it
-    // and the two cannot drift.
-    pub fn read_stats_percpu(&self) -> Vec<PandemoniumStats> {
-        let key = 0u32.to_ne_bytes();
-        let percpu_vals = match self
-            .skel
-            .maps
-            .stats_map
-            .lookup_percpu(&key, libbpf_rs::MapFlags::ANY)
-        {
-            Ok(Some(v)) => v,
-            _ => return Vec::new(),
-        };
-        let mut out = Vec::with_capacity(percpu_vals.len());
-        for cpu_val in &percpu_vals {
-            if cpu_val.len() >= std::mem::size_of::<PandemoniumStats>() {
-                out.push(unsafe {
-                    std::ptr::read_unaligned(cpu_val.as_ptr() as *const PandemoniumStats)
-                });
-            }
-        }
-        out
+        Ok(Self { skel, _link: link })
     }
 
     // PER-CPU DEPTH RINGS, ONE PER POSSIBLE CPU, INDEXED BY CPU. One map read a
@@ -305,24 +205,6 @@ impl<'a> Scheduler<'a> {
             .iter()
             .filter(|v| v.len() >= std::mem::size_of::<DepthRing>())
             .map(|v| unsafe { std::ptr::read_unaligned(v.as_ptr() as *const DepthRing) })
-            .collect()
-    }
-
-    pub fn read_flow_rows(&self) -> Vec<FlowRow> {
-        let key = 0u32.to_ne_bytes();
-        let percpu_vals = match self
-            .skel
-            .maps
-            .flow_rows
-            .lookup_percpu(&key, libbpf_rs::MapFlags::ANY)
-        {
-            Ok(Some(v)) => v,
-            _ => return Vec::new(),
-        };
-        percpu_vals
-            .iter()
-            .filter(|v| v.len() >= std::mem::size_of::<FlowRow>())
-            .map(|v| unsafe { std::ptr::read_unaligned(v.as_ptr() as *const FlowRow) })
             .collect()
     }
 
@@ -346,80 +228,15 @@ impl<'a> Scheduler<'a> {
             .collect()
     }
 
-    // THE BASE COST BPF APPLIES (main.bpf.c phi_base_cost_ns): tau's, OR THE
-    // LAYER's KNOB ON ITS RAIL. EMITTED BESIDE THE WRITTEN VALUE. 0 WITHOUT A
-    // MAPPED .data.
-    pub fn read_phi_base_applied(&self) -> u64 {
-        self.skel
-            .maps
-            .data_data
-            .as_ref()
-            .map_or(0, |d| d.phi_base_cost_ns)
-    }
-
-    // THE REDUCE. Separated from the read so the fold is testable without a
-    // live BPF map, and so every not-a-sum field is stated in one place:
-    // nr_cross_domain is an 8-element per-path array summed elementwise.
-    // Returning the raw vec without honoring these would silently change
-    // behavior for every existing consumer.
-    pub fn fold_stats(percpu: &[PandemoniumStats]) -> PandemoniumStats {
-        let mut total = PandemoniumStats::default();
-        for stats in percpu {
-            {
-                total.nr_dispatches += stats.nr_dispatches;
-                total.nr_idle_hits += stats.nr_idle_hits;
-                total.nr_shared += stats.nr_shared;
-                total.nr_preempt += stats.nr_preempt;
-                total.wake_lat_sum += stats.wake_lat_sum;
-                total.wake_lat_samples += stats.wake_lat_samples;
-                total.nr_keep_running += stats.nr_keep_running;
-                total.nr_hard_kicks += stats.nr_hard_kicks;
-                total.nr_soft_kicks += stats.nr_soft_kicks;
-                total.nr_enq_wakeup += stats.nr_enq_wakeup;
-                total.nr_enq_requeue += stats.nr_enq_requeue;
-                total.wake_lat_idle_sum += stats.wake_lat_idle_sum;
-                total.wake_lat_idle_cnt += stats.wake_lat_idle_cnt;
-                total.wake_lat_kick_sum += stats.wake_lat_kick_sum;
-                total.wake_lat_kick_cnt += stats.wake_lat_kick_cnt;
-                total.nr_l2_hit_batch += stats.nr_l2_hit_batch;
-                total.nr_l2_miss_batch += stats.nr_l2_miss_batch;
-                total.nr_l2_hit_interactive += stats.nr_l2_hit_interactive;
-                total.nr_l2_miss_interactive += stats.nr_l2_miss_interactive;
-                total.nr_reenqueue += stats.nr_reenqueue;
-                total.nr_rescue += stats.nr_rescue;
-                for i in 0..8 {
-                    total.nr_cross_domain[i] += stats.nr_cross_domain[i];
-                }
-                total.nr_osc_park += stats.nr_osc_park;
-                total.nr_spill_kick_preempt += stats.nr_spill_kick_preempt;
-                total.nr_steal += stats.nr_steal;
-                total.nr_kick_declined += stats.nr_kick_declined;
-                total.nr_steal_lost += stats.nr_steal_lost;
-                total.nr_steal_base_held += stats.nr_steal_base_held;
-                total.nr_sleepless_cut += stats.nr_sleepless_cut;
-                total.nr_sleepless_miss += stats.nr_sleepless_miss;
-            }
-        }
-
-        total
-    }
-
-    // THE AGGREGATE VIEW, UNCHANGED FOR EVERY EXISTING CALLER. One syscall,
-    // one fold, byte-for-byte the same total this returned before the array
-    // was preserved.
-    pub fn read_stats(&self) -> PandemoniumStats {
-        Self::fold_stats(&self.read_stats_percpu())
-    }
-
     // FIELDS THAT MUST BE IDENTICAL ON EVERY CPU.
     //
     // tuning_knobs_map is per-CPU, which makes divergence expressible -- and
-    // for these two it would be a defect rather than a feature. tau and
+    // for these three it would be a defect rather than a feature. tau and
     // codel_eq are topology-owned and drive tau-scaling, which every CPU
-    // re-derives from the same constant.
-    //
-    // Broadcast rather than trusted: the writer overwrites these in every slot
-    // from slot 0, so a caller cannot diverge them by omission.
+    // re-derives from the same constant; phi_base_ns is one price of a
+    // crossing for the whole machine. Broadcast rather than trusted: The
+    // writer overwrites these in every slot from slot 0, so a caller cannot
+    // diverge them by omission.
     fn broadcast_global_fields(per_cpu: &mut [TuningKnobs]) {
         let (first, rest) = match per_cpu.split_first_mut() {
             Some(v) => v,
@@ -433,15 +250,15 @@ impl<'a> Scheduler<'a> {
     }
 
     // WRITE ONE KNOB SET TO EVERY CPU -- CALLED BY MONITOR THREAD.
-    // Behaviorally identical to the pre-per-CPU map: every slot holds the same
-    // struct, so no CPU can observe a value another CPU does not.
+    // Every slot holds the same struct, so no CPU can observe a value another
+    // CPU does not.
     pub fn write_tuning_knobs(&self, knobs: &TuningKnobs) -> Result<()> {
         let n = libbpf_rs::num_possible_cpus()?;
         self.write_tuning_knobs_percpu(&vec![*knobs; n])
     }
 
     // WRITE PER-CPU KNOBS. The per-CPU fields (slice, batch ceiling, the CoDel
-    // rescue threshold) may differ per slot; the two global fields are
+    // rescue threshold) may differ per slot; the three global fields are
     // broadcast from slot 0 regardless of what the caller put in the others.
     pub fn write_tuning_knobs_percpu(&self, per_cpu: &[TuningKnobs]) -> Result<()> {
         let n = libbpf_rs::num_possible_cpus()?;
@@ -507,106 +324,27 @@ impl<'a> Scheduler<'a> {
             codel_target_ns: bss.codel_target_ns,
             codel_target_floor_ns: bss.codel_target_floor_ns,
             codel_target_max_ns: data.codel_target_max_ns,
-            // NEAREST-PEER PHI HOLD WARM-STAY PRICES IN (SLOT 0 = CHEAPEST
-            // PEER, THE VALUE warm_seat_pick READS FOR THE HOME CPU). CPU 0
-            // IS REPRESENTATIVE ON A HOMOGENEOUS TOPOLOGY.
-            home_dist_extra_ns: self.read_reff_value(0, 0) as u64,
         }
     }
 
-    // READ PER-CPU TUNING KNOBS. One entry per CPU; the six global fields are
+    // READ PER-CPU TUNING KNOBS. One entry per CPU; the three global fields are
     // identical across slots by construction (broadcast_global_fields).
     pub fn read_tuning_knobs_percpu(&self) -> Vec<TuningKnobs> {
-        let key = 0u32.to_ne_bytes();
-        let vals = match self
-            .skel
-            .maps
-            .tuning_knobs_map
-            .lookup_percpu(&key, libbpf_rs::MapFlags::ANY)
-        {
-            Ok(Some(v)) => v,
-            _ => return Vec::new(),
-        };
-        let sz = std::mem::size_of::<TuningKnobs>();
-        vals.iter()
-            .filter(|v| v.len() >= sz)
-            .map(|v| unsafe { std::ptr::read_unaligned(v.as_ptr() as *const TuningKnobs) })
-            .collect()
+        percpu(&self.skel.maps.tuning_knobs_map, 0).unwrap_or_default()
     }
 
     // READ CURRENT TUNING KNOBS -- CPU 0'S SLOT.
     //
-    // Every existing caller wants either a global field (tau, codel_eq) or the
-    // value it just wrote uniformly, and both are identical on every CPU, so
-    // slot 0 is the same answer this returned before the map was per-CPU. A
-    // caller that needs a PER-CPU knob must use read_tuning_knobs_percpu() --
-    // this one cannot represent divergence and must not be used to look for it.
+    // Every caller wants either a global field (tau, codel_eq, phi_base_ns) or
+    // the value it just wrote uniformly, and both are identical on every CPU,
+    // so slot 0 answers for all of them. A caller that needs a PER-CPU knob
+    // must use read_tuning_knobs_percpu() -- this one cannot represent
+    // divergence and must not be used to look for it.
     pub fn read_tuning_knobs(&self) -> TuningKnobs {
         self.read_tuning_knobs_percpu()
             .first()
             .copied()
             .unwrap_or_default()
-    }
-
-    // READ WAKEUP LATENCY HISTOGRAM: 3 TIERS x 12 BUCKETS
-    // SUMS ACROSS ALL CPUs (PERCPU_ARRAY). RETURNS CUMULATIVE COUNTS.
-    pub fn read_wake_lat_hist(&self) -> [[u64; 12]; 3] {
-        let mut result = [[0u64; 12]; 3];
-        for key_idx in 0u32..36 {
-            let key = key_idx.to_ne_bytes();
-            if let Ok(Some(percpu_vals)) = self
-                .skel
-                .maps
-                .wake_lat_hist
-                .lookup_percpu(&key, libbpf_rs::MapFlags::ANY)
-            {
-                let tier = (key_idx / 12) as usize;
-                let bucket = (key_idx % 12) as usize;
-                for cpu_val in &percpu_vals {
-                    if cpu_val.len() >= std::mem::size_of::<u64>() {
-                        let val: u64 =
-                            unsafe { std::ptr::read_unaligned(cpu_val.as_ptr() as *const u64) };
-                        result[tier][bucket] += val;
-                    }
-                }
-            }
-        }
-        result
-    }
-
-    // READ SLEEP DURATION HISTOGRAM: 4 BUCKETS
-    // SUMS ACROSS ALL CPUs (PERCPU_ARRAY). RETURNS CUMULATIVE COUNTS.
-    pub fn read_sleep_hist(&self) -> [u64; 4] {
-        let mut result = [0u64; 4];
-        for key_idx in 0u32..4 {
-            let key = key_idx.to_ne_bytes();
-            if let Ok(Some(percpu_vals)) = self
-                .skel
-                .maps
-                .sleep_hist
-                .lookup_percpu(&key, libbpf_rs::MapFlags::ANY)
-            {
-                for cpu_val in &percpu_vals {
-                    if cpu_val.len() >= std::mem::size_of::<u64>() {
-                        let val: u64 =
-                            unsafe { std::ptr::read_unaligned(cpu_val.as_ptr() as *const u64) };
-                        result[key_idx as usize] += val;
-                    }
-                }
-            }
-        }
-        result
-    }
-
-    // POPULATE CACHE DOMAIN MAP FROM TOPOLOGY DATA AT STARTUP
-    pub fn write_cache_domain(&self, cpu: u32, l2_group: u32) -> Result<()> {
-        let key = cpu.to_ne_bytes();
-        let val = l2_group.to_ne_bytes();
-        self.skel
-            .maps
-            .cache_domain
-            .update(&key, &val, libbpf_rs::MapFlags::ANY)?;
-        Ok(())
     }
 
     // POPULATE EMERGENT DOMAIN MAP (T3b.2). cpu_domain[cpu] = the
@@ -641,7 +379,7 @@ impl<'a> Scheduler<'a> {
 
     // POPULATE RESISTANCE AFFINITY RANK MAP
     // affinity_rank[cpu * MAX_AFFINITY_CANDIDATES + slot] = target_cpu
-    // SORTED BY ASCENDING R_EFF FROM LAPLACIAN PSEUDOINVERSE
+    // SORTED BY CACHE RUNG, THEN BY ASCENDING R_EFF INSIDE ONE
     pub fn write_affinity_rank(&self, cpu: u32, slot: u32, target_cpu: u32) -> Result<()> {
         // Stride = MAX_AFFINITY_CANDIDATES. Single source of truth is the
         // C macro in src/bpf/intf.h, mirrored in bpf_intf.rs. The
@@ -657,7 +395,7 @@ impl<'a> Scheduler<'a> {
     }
 
     // POPULATE R_eff COST ORACLE MAP (PAIRS 1:1 WITH affinity_rank).
-    // reff_value[cpu * MAX_AFFINITY_CANDIDATES + slot] = quantized R_eff TO THAT TARGET.
+    // reff_value[cpu * MAX_AFFINITY_CANDIDATES + slot] = R_eff TO THAT TARGET, IN NS.
     pub fn write_reff_value(&self, cpu: u32, slot: u32, value: u32) -> Result<()> {
         let stride = crate::bpf_intf::MAX_AFFINITY_CANDIDATES;
         let key = (cpu * stride + slot).to_ne_bytes();
@@ -686,8 +424,8 @@ impl<'a> Scheduler<'a> {
     // POPULATE THE DIMENSIONLESS R_eff MAP (PAIRS 1:1 WITH affinity_rank).
     // reff_frac[cpu * MAX_AFFINITY_CANDIDATES + slot] = R_eff(cpu, peer) as a Q16
     // fraction of the machine's R_eff span. 0 = adjacent, 65536 = most distant
-    // pair. (u32)-1 = unused slot. The wake-path placement price multiplies this
-    // by codel_target_ns; the steal keeps reading reff_value's tau fold.
+    // pair. (u32)-1 = unused slot. The warm stay and the steal multiply this by
+    // codel_target_ns; the requeue preempt reads reff_value's tau fold.
     pub fn write_reff_frac(&self, cpu: u32, slot: u32, value: u32) -> Result<()> {
         let stride = crate::bpf_intf::MAX_AFFINITY_CANDIDATES;
         let key = (cpu * stride + slot).to_ne_bytes();
@@ -699,27 +437,8 @@ impl<'a> Scheduler<'a> {
         Ok(())
     }
 
-    // READ ONE reff_value SLOT (ns PHI HOLD TO THAT RANKED PEER). RETURNS 0 ON
-    // MISS OR THE (u32)-1 UNUSED-SLOT SENTINEL. USED BY THE ADAPTIVE LOOP TO
-    // LEARN THE NEAREST-PEER HOLD WARM-STAY PRICES IN (SLOT 0 = CHEAPEST PEER).
-    pub fn read_reff_value(&self, cpu: u32, slot: u32) -> u32 {
-        let stride = crate::bpf_intf::MAX_AFFINITY_CANDIDATES;
-        let key = (cpu * stride + slot).to_ne_bytes();
-        match self
-            .skel
-            .maps
-            .reff_value
-            .lookup(&key, libbpf_rs::MapFlags::ANY)
-        {
-            Ok(Some(bytes)) if bytes.len() >= 4 => {
-                let v = u32::from_ne_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
-                if v == u32::MAX { 0 } else { v }
-            }
-            _ => 0,
-        }
-    }
-
-    // READ UEI EXIT INFO. RETURNS (should_restart).
+    // LOG WHY THE KERNEL RECORDS THE SCHEDULER ENDED. TRUE WHERE IT ENDED IT ON AN
+    // ERROR: A STOP, AN UNLOAD AND SysRq-S ARE NONE.
     pub fn read_exit_info(&self) -> bool {
         let data = self.skel.maps.data_data.as_ref().unwrap();
         let kind = data.uei.kind;
@@ -747,22 +466,10 @@ impl<'a> Scheduler<'a> {
             }
         }
 
-        (exit_code as u64 & SCX_ECODE_RST_MASK) != 0
+        kind >= SCX_EXIT_ERROR
     }
 
     pub fn exited(&self) -> bool {
         self.skel.maps.data_data.as_ref().unwrap().uei.kind != SCX_EXIT_NONE
-    }
-}
-
-impl Drop for Scheduler<'_> {
-    fn drop(&mut self) {
-        let _ = self.skel.maps.tuning_knobs_map.unpin(KNOBS_PIN);
-        let _ = self
-            .skel
-            .maps
-            .cache_domain
-            .unpin("/sys/fs/bpf/pandemonium/cache_domain");
-        let _ = std::fs::remove_dir("/sys/fs/bpf/pandemonium");
     }
 }

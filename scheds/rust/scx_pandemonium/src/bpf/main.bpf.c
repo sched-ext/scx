@@ -2,7 +2,7 @@
 // ADAPTIVE DESKTOP SCHEDULING FOR LINUX
 //
 // BPF: PRICED PLACEMENT + MULTI-TIER DISPATCH
-// RUST: ADAPTIVE CONTROL LOOP + REAL-TIME TELEMETRY
+// RUST: ADAPTIVE CONTROL LOOP
 //
 // ARCHITECTURE:
 //   SELECT_CPU IDLE FAST PATH -> PER-CPU DSQ (ADMISSION-BOUNDED, STEALABLE)
@@ -34,9 +34,6 @@ const volatile u64 nr_cpu_ids = 1;
 
 // BEHAVIORAL CONSTANTS
 
-#define TRACE_SCHED 0
-
-
 // PAIR LEDGER DEPTH. same_waker_runs COUNTS CONSECUTIVE WAKES FROM ONE PID.
 // MIN IS HOW MANY LOOKS is_handoff_partner OWES BEFORE IT BELIEVES THE COUNT;
 // CAP BOUNDS THE CREDIT A LONG-LIVED PAIR BANKS.
@@ -47,24 +44,20 @@ const volatile u64 nr_cpu_ids = 1;
 // SLEEP: THE EVIDENCE THE PAIR LEDGER ASKS BEFORE IT NAMES A PARTNER.
 #define SLEEPLESS_CONFIRM PAIR_OBS_MIN
 
-
-// RT SCHEDULING POLICIES (UAPI VALUES; NOT ALWAYS MACRO-EXPORTED VIA vmlinux.h).
-#ifndef SCHED_FIFO
-#define SCHED_FIFO 1
-#endif
-#ifndef SCHED_RR
-#define SCHED_RR   2
-#endif
-
 #define WEIGHT_INTERACTIVE   192   // 1.5X
 #define WEIGHT_BATCH         128   // 1X
 
-// STARVATION BOUND: THE AGE AT WHICH sweep_bound_preempt FORCES A HEAD OFF ITS
-// CPU. TAU-DERIVED IN apply_tau_scaling() VIA K_LAG_CAP, CLAMPED [8MS, 80MS];
-// 13.3MS AT THE 12C REFERENCE. NOT AN ORDERING BOUND -- task_deadline() RETURNS
-// THE ARRIVAL STAMP AND READS NOTHING ELSE. THE VALUE BELOW IS A FALLBACK HELD
-// ONLY UNTIL THE FIRST CPU-0 TICK DERIVES THE REAL ONE.
+// STARVATION BOUND: THE AGE OF A QUEUE'S HEAD AT WHICH sweep_bound_preempt OWES
+// ITS CPU AN ORDER. TAU-DERIVED IN apply_tau_scaling() VIA K_LAG_CAP, CLAMPED
+// [8MS, 80MS]; 13.3MS AT THE 12C REFERENCE. NOT AN ORDERING BOUND -- task_deadline()
+// RETURNS THE ARRIVAL STAMP AND READS NOTHING ELSE. THE VALUE BELOW IS A FALLBACK
+// HELD UNTIL RUST WRITES tau AND ANY CPU's NEXT TICK DERIVES THE REAL ONE.
 static u64 lag_cap_ns = 40000000ULL;
+
+// THE LANES' LEVELLING PACE: HOW LONG A CPU LEAVES BETWEEN ASKING ITS PEERS' LANES
+// AGAINST ITS OWN (lane_level). ONE tau, ON lag_cap_ns's RAIL AND SET BESIDE IT IN
+// apply_tau_scaling(). THE VALUE BELOW IS HELD ONLY UNTIL THE FIRST TICK.
+static u64 lane_level_ns = 40000000ULL;
 
 // A REQUEUE THIS SOON AFTER ITS OWN CUT IS THE CUT'S KICK LANDING ON THE WAKEE
 // (THE MEASURED STALLS RAN 5-8US AFTER THE WAKE BEFORE THE KICK HIT).
@@ -73,7 +66,7 @@ static u64 lag_cap_ns = 40000000ULL;
 // FIEDLER-SCALED TIMING CONSTANTS, Q16 DIMENSIONLESS RATIOS.
 // target_ns = K_i * tau / 65536. EACH K_i IS A DIMENSIONLESS RATIO TO tau AND
 // APPLIES TO EVERY TOPOLOGY UNCHANGED -- ONLY tau VARIES, 13.3MS AT THE 12C
-// REFERENCE. K_LAG_CAP = 1.0 IS ONE COMMUTE TIME OF THE TOPOLOGY GRAPH.
+// REFERENCE. K_LAG_CAP = 1.0 IS ONE tau, THE TOPOLOGY GRAPH'S MIXING SCALE.
 #define K_Q16_SHIFT             16
 #define K_CODEL_FLOOR             1147u   // 0.0175
 #define K_CODEL_MAX               3277u   // 0.05
@@ -96,15 +89,15 @@ static u64 lag_cap_ns = 40000000ULL;
 static u32 nr_nodes;
 // nr_domains: NUMBER OF DISTINCT L3 cache DOMAINS IN llc_domain[]. SET BY RUST AT
 // TOPOLOGY DETECT VIA write_nr_domains (.data SECTION, POST-LOAD MUTABLE). MORE
-// THAN ONE ARMS THE TIGHT SEAT.
+// THAN ONE HAS enqueue ASK ALL OF A TASK'S OWN DOMAIN BEFORE THE NODE.
 volatile u32 nr_domains = 1;
 
 // affinity_domain_peers: HOW MANY affinity_rank SLOTS STAY INSIDE A CPU'S OWN
 // cache DOMAIN. WRITTEN BY RUST AT TOPOLOGY DETECT AS THE MINIMUM OVER CPUs,
 // FLOORED AT 1, SO A BUDGET BOUNDED BY IT CANNOT LEAVE ANY CPU'S DOMAIN.
-// affinity_rank IS SORTED BY R_eff ASCENDING, SO EVERY SAME-DOMAIN PEER PRECEDES
-// EVERY CROSS-DOMAIN ONE AND THIS ALONE DECIDES WHETHER find_idle_by_affinity
-// MAY LEAVE THE DOMAIN.
+// affinity_rank IS SORTED BY CACHE RUNG FIRST AND BY R_eff INSIDE A RUNG, SO EVERY
+// SAME-DOMAIN PEER PRECEDES EVERY CROSS-DOMAIN ONE AND THIS ALONE DECIDES WHETHER
+// find_idle_by_affinity MAY LEAVE THE DOMAIN.
 // INITIALISED TO 3, THE LEGACY CLAMP FLOOR, NOT TO ZERO. A ZERO INITIALISER
 // PLACES IT IN .bss RATHER THAN .data, WHERE THE POST-LOAD WRITER CANNOT REACH.
 volatile u32 affinity_domain_peers = 3;
@@ -130,17 +123,27 @@ volatile u32 affinity_domain_peers = 3;
 //   cut_ns                A SEAT'S ONLY: WHEN THE LATEST CUT ONTO IT WAS MADE.
 //                         WRITTEN BY seat_task, READ BY AGE AT enqueue's TIER 3,
 //                         NEVER CLEARED
+//   ordered_ns            A SEAT'S ONLY: WHEN THE LATEST ORDER TO DROP THIS CPU's
+//                         RESIDENT WAS CLAIMED (order_claim), FOR ITS SEAT OR FOR ITS
+//                         LANE. ONE STAMP A CPU, SINCE ONE RESIDENT LEAVES FOR EITHER
+//   levelled_ns           A LANE'S ONLY: WHEN ITS CPU LAST ASKED ITS PEERS' LANES AGAINST
+//                         THIS ONE (lane_level). IT SHARES THE SEAT'S ordered_ns WORD, AS
+//                         resumed_since SHARES cut_ns, AND THE CLOCK STAYS ONE LINE
 struct queue_clock {
 	u64 arrivals;
 	u64 departures;
 	u64 progress_ns;
 	u64 last_sojourn_ns;
 	u64 next_act;
-	u64 acts;
+	u32 acts;
 	u32 resumed_n;
 	union {
 		u64 resumed_since;
 		u64 cut_ns;
+	};
+	union {
+		u64 ordered_ns;
+		u64 levelled_ns;
 	};
 } __attribute__((aligned(64)));
 
@@ -182,14 +185,14 @@ static __always_inline u32 cpu_slot(u32 cpu)
 #define REENQ_BURST_NS         2000000ULL  // SHORT BURST BEFORE THROTTLING
 static u64 reenq_credit[MAX_CPUS];
 static u64 reenq_last[MAX_CPUS];
-// THE PLACEMENT BASE COST: WHAT ANY MIGRATION COSTS IN L1 RESIDENCY, WHATEVER
-// THE DISTANCE. tau's IS 0.0005 OF tau; THE ADAPTIVE LAYER's IS THE REFILL IT
-// MEASURED (intf.h phi_base_ns). BOTH HOLD TO intf.h's RAIL. tick() RESOLVES
-// WHICH STANDS INTO THE APPLIED COST, EXPOSED (NON-STATIC) SO THE LAYER EMITS IT
-// BESIDE WHAT IT WROTE.
+// WHAT A MOVE COSTS. THE BASE EVERY MOVE PAYS, WHATEVER THE DISTANCE, IS ITS L1
+// RESIDENCY: 0.0005 OF tau, ON intf.h's RAIL. A MOVE ACROSS AN L3 PAYS ON TOP OF
+// IT THE REFILL THE ADAPTIVE LAYER MEASURED FOR THAT CROSSING (intf.h
+// phi_base_ns), ON THE SAME RAIL AND 0 UNTIL IT HAS A READING: THE COST BINDS ON
+// THE RUNG IT WAS MEASURED ON AND ON NO OTHER.
 #define K_PHI_BASE_Q16   33ULL          // 0.0005 in Q16
-static u64 phi_base_tau_ns = 20000ULL;  // tau's; init fallback until tau lands
-u64 phi_base_cost_ns = 20000ULL;        // APPLIED (READ BY THE ADAPTIVE LOOP)
+static u64 phi_base_cost_ns = 20000ULL; // tau's; init fallback until tau lands
+static u64 phi_cross_ns;                // THE LAYER's, APPLIED BY tick()
 
 // PAIR-WARM SEAT MARKER -- THE STEAL-SIDE HALF OF TIGHT-PAIR COLOCATION.
 // THE SEAT SITES STAMP THE PARTNER'S PER-CPU SEAT HERE; STEP 1'S STEAL READS IT
@@ -198,9 +201,11 @@ u64 phi_base_cost_ns = 20000ULL;        // APPLIED (READ BY THE ADAPTIVE LOOP)
 // LONGER SOJOURN.
 static u64 pair_warm_ns[MAX_CPUS];
 
-// WHEN EACH CPU's RESIDENT LAST BEGAN TO RUN, STAMPED IN running() ON THAT CPU.
-// A REMOTE READER GETS THE RESIDENT's SERVICE IN THIS RUN EXACTLY, WHERE ITS
-// scx.slice MOVES ONLY AT THAT CPU's TICK OR NEXT SCHEDULING EVENT.
+// WHEN EACH CPU's RESIDENT BEGAN ITS TURN, STAMPED IN running() ON THAT CPU, AND
+// SET BACK BY WHAT THE TURN HAD RUN WHERE THE TASK WAS TAKEN OFF WITH ITS SLICE
+// LEFT AND CAME BACK WITH NO QUEUE AND NO SLEEP BETWEEN (turn_ran). A REMOTE
+// READER GETS THE RESIDENT's SERVICE IN THIS TURN, WHERE ITS scx.slice MOVES
+// ONLY AT THAT CPU's TICK OR NEXT SCHEDULING EVENT.
 static u64 run_start_ns[MAX_CPUS];
 
 // WHETHER EACH CPU's RESIDENT HAS KEPT RUNNING THROUGH ITS LAST
@@ -208,18 +213,24 @@ static u64 run_start_ns[MAX_CPUS];
 // A REMOTE READER LEARNS THE RESIDENT NEVER BLOCKS IN ONE INDEXED LOAD.
 static u8 resident_sleepless[MAX_CPUS];
 
+// WHETHER EACH CPU IS OFF: THE KERNEL'S ONLINE MASK AT init, KEPT BY cpu_offline()
+// AND cpu_online() FROM THERE. RUST WRITES THE RANKS AGAIN UP TO A SECOND AFTER A
+// HOTPLUG AND A TASK REMEMBERS THE CPU IT RAN ON, SO THE SEAT, THE HOME AND THE
+// SWEEP ASK HERE.
+static u8 cpu_off[MAX_CPUS];
+
 // CODEL STALL DETECTION WITH OSCILLATOR-ADAPTED TARGET
-// BINARY FLOWING/STALLED DECISION (CoDel): IF MIN SOJOURN STAYS ABOVE THE
-// TARGET FOR AN INTERVAL, THE DSQ IS DECLARED STALLED AND RESCUE FIRES.
+// A QUEUE IS ACTED ON ONCE ITS WAIT (queue_wait: ITS LAST DEPARTURE'S SOJOURN
+// PLUS THE TIME SINCE) REACHES THE TARGET; A PACED SITE THEN FOLLOWS CoDel's LAW.
 // THE TARGET ITSELF FOLLOWS THE FULL DAMPED HARMONIC OSCILLATOR EQUATION:
 //   ẍ + 2γẋ + ω₀²(x - c_eq) = F(t)
 // F(t):    RESCUE-DRIVEN NEGATIVE IMPULSE (DETECT STALLS SOONER)
 // 2γẋ:    DAMPING (BIT-SHIFT VELOCITY DECAY)
 // ω₀²x:   SPRING (RESTORING TOWARD R_eff EQUILIBRIUM c_eq)
-// CRITICALLY DAMPED: γ = ω₀ -> spring_shift = 2*damping_shift + 2.
+// UNDERDAMPED AT ζ = 2^(-1/2): spring_shift = 2*damping_shift + 1.
 // ALL OSCILLATOR PARAMETERS (DAMPING, SPRING, PULL SCALE, VELOCITY CAP,
-// EQUILIBRIUM, TARGET FLOOR/MAX) ARE TAU-DERIVED AT init() AND
-// RE-DERIVED ON HOTPLUG VIA apply_tau_scaling().
+// EQUILIBRIUM, TARGET FLOOR/MAX) ARE TAU-DERIVED ONCE RUST WRITES tau
+// AND RE-DERIVED ON HOTPLUG VIA apply_tau_scaling().
 // REFERENCE: NICHOLS-JACOBSON CoDel (ACM QUEUE 2012, RFC 8289) + DAMPED OSCILLATOR.
 #define OSCILLATOR_PULL_NS  8000     // BASE TIGHTEN IMPULSE
 
@@ -232,14 +243,14 @@ extern int CONFIG_HZ __kconfig __weak;
 // BEFORE THEN.
 static u64 depth_bucket_ns;
 
-// CORE-SCALED CONSTANTS (SET ONCE IN init())
+// CORE-SCALED CONSTANTS (SET IN apply_tau_scaling(), AGAIN AT A HOTPLUG)
 static u32 oscillator_damping_shift;      // VELOCITY DECAY SHIFT (2γ TERM)
 static u32 oscillator_spring_shift;       // SPRING RESTORE SHIFT (ω₀² TERM).
-                                          // SET TO 2*damping_shift + 2 IN
+                                          // SET TO 2*damping_shift + 1 IN
                                           // apply_tau_scaling() -- DISCRETE
-                                          // EQUIVALENT OF γ = ω₀ (CRITICAL
-                                          // DAMPING). NO OVERSHOOT, FASTEST
-                                          // STABLE RETURN TO EQUILIBRIUM.
+                                          // EQUIVALENT OF ζ = 2^(-1/2), WITH
+                                          // ~4.3% OVERSHOOT ON THE RETURN TO
+                                          // EQUILIBRIUM.
 static u32 oscillator_pull_scale;         // RESCUE IMPULSE MULTIPLIER
 static s64 oscillator_velocity_cap;       // VELOCITY CLAMP
 // EXPOSED TO USERSPACE (NON-STATIC) SO THE ADAPTIVE LOOP CAN READ OSCILLATOR
@@ -255,8 +266,8 @@ static u64 global_rescue_count;        // ATOMIC CROSS-CPU RESCUE ACCUMULATOR
 // OSCILLATOR ENVELOPE: A DECAYED ENERGY RESERVOIR DRIVING THE OSCILLATOR'S OWN
 // RECOMPUTE CADENCE. FULL EVERY-TICK WHEN HOT, A GRADED BAND BELOW THE RELEASE
 // THRESHOLD, A TRUE PARK BELOW THE PARK THRESHOLD -- ZERO ARITHMETIC, TARGET
-// PINNED AT ITS CLOSED-FORM FIXED POINT. CPU-0 TICK IS THE SINGLE WRITER;
-// DISPATCH READS codel_target_ns WITH NO KNOWLEDGE THE ENVELOPE EXISTS.
+// PINNED AT ITS CLOSED-FORM FIXED POINT. CPU 0's TICK WRITES IT AND runnable()
+// UN-PARKS IT FROM ANY CPU; DISPATCH READS codel_target_ns AND KNOWS NO ENVELOPE.
 #define OSC_ENV_DECAY_SHIFT     3    // RESERVOIR DECAY: env -= env >> 3 PER UPDATE
 #define OSC_ENV_GRADED_DIV      4    // GRADED BAND: RECOMPUTE EVERY 4TH TICK
 #define OSC_ENV_HEARTBEAT_TICKS 1024 // MAX-PARK SAFETY VALVE (~1s @ 1kHz, ~4s @ 250Hz)
@@ -273,7 +284,7 @@ static u64 osc_env_park_ticks;       // TICKS SPENT PARKED (HEARTBEAT CAP)
 // pandemonium_runnable (WAKE EDGE). RE-PRIMES THE RESERVOIR ABOVE RELEASE SO A
 // BURSTY WAKE CANNOT IMMEDIATELY RE-PARK, AND RESETS THE GRADED-BAND DIVIDER
 // AND HEARTBEAT. DOES NOT TOUCH oscillator_velocity_ns OR codel_target_ns --
-// THE INTEGRATOR STAYS SINGLE-WRITER ON CPU 0.
+// CPU 0's TICK INTEGRATES THEM, AND cpu_offline() ZEROES THE VELOCITY.
 static __always_inline void osc_env_unpark(void)
 {
 	u64 env_floor = (1ULL << (2 * oscillator_damping_shift)) +
@@ -289,8 +300,9 @@ static __always_inline void osc_env_unpark(void)
 // VALUE IS THE PRE-tau FALLBACK.
 u64 codel_target_max_ns = 2000000ULL;             // READ BY THE ADAPTIVE LOOP
 
-// TAU-SCALING: SNAPSHOT OF LAST knobs->topology_tau_ns APPLIED.
-// TICK() ON CPU 0 COMPARES AGAINST THE CURRENT KNOB VALUE; IF CHANGED,
+// TAU-SCALING: SNAPSHOT OF THE LAST knobs->topology_tau_ns AND
+// knobs->codel_eq_ns APPLIED, tau IN THE LOW HALF AND THE EQUILIBRIUM IN THE
+// HIGH. TICK() COMPARES AGAINST THE CURRENT KNOB VALUES; IF EITHER CHANGED,
 // ALL TAU-DERIVED STATICS ARE REDERIVED. ZERO MEANS RUST HAS NOT YET
 // WRITTEN tau (PRE-FIRST-TICK FALLBACK CONSTANTS REMAIN IN EFFECT).
 static u64 last_tau_snapshot;
@@ -302,9 +314,9 @@ static u64 last_tau_snapshot;
 // FALLBACK 2MS UNTIL RUST WRITES; SAME ORDER AS codel_target_max_ns.
 static u64 codel_seed_ns = 2000000ULL;
 
-// PHI MIGRATION POTENTIAL: THE DISTANCE PENALTY b*R_eff IS PRE-FOLDED INTO THE
-// reff_value MAP IN NS BY RUST AT TOPOLOGY DETECT, SO STEP 1 READS IT DIRECTLY.
-// NO BPF-SIDE SCALE GLOBAL, NO PER-TICK MIRROR, NO PER-STEAL MULTIPLY.
+// PHI MIGRATION POTENTIAL: RUST WRITES BOTH DISTANCE MAPS AT TOPOLOGY DETECT.
+// reff_value HOLDS b*R_eff IN NS, AND THE REQUEUE PREEMPT READS ITS SLOT 0;
+// reff_frac HOLDS R_eff AS A FRACTION, FOR THE STEAL AND THE WARM STAY.
 
 // USER EXIT
 
@@ -329,22 +341,8 @@ struct {
 	__uint(type, BPF_MAP_TYPE_PERCPU_ARRAY);
 	__uint(max_entries, 1);
 	__type(key, u32);
-	__type(value, struct pandemonium_stats);
-} stats_map SEC(".maps");
-
-struct {
-	__uint(type, BPF_MAP_TYPE_PERCPU_ARRAY);
-	__uint(max_entries, 1);
-	__type(key, u32);
 	__type(value, struct depth_ring);
 } depth_ring SEC(".maps");
-
-struct {
-	__uint(type, BPF_MAP_TYPE_PERCPU_ARRAY);
-	__uint(max_entries, 1);
-	__type(key, u32);
-	__type(value, struct flow_row);
-} flow_rows SEC(".maps");
 
 // THE REFILL LEDGER (intf.h struct refill_ring): stopping() APPENDS, THE 1HZ
 // LOOP DRAINS WHAT IS NEW SINCE ITS LAST READ AND PAIRS IT PER TASK.
@@ -355,18 +353,9 @@ struct {
 	__type(value, struct refill_ring);
 } refill_ring SEC(".maps");
 
-// CACHE DOMAIN MAP: l2_domain[cpu] = group_id
-// POPULATED BY RUST AT STARTUP FROM SYSFS TOPOLOGY
-struct {
-	__uint(type, BPF_MAP_TYPE_ARRAY);
-	__uint(max_entries, MAX_CPUS);
-	__type(key, u32);
-	__type(value, u32);
-} cache_domain SEC(".maps");
-
 // EMERGENT DOMAIN MAP: cpu_domain[cpu] = DOMAIN ID FROM THE MIN-CONDUCTANCE
-// TREE, PARTITIONED AT L3 GRANULARITY. THE SPILL STAYS INSIDE A DOMAIN, THE
-// SCATTER COUNTERS COUNT CROSSINGS OF ONE AND THE DEPTH RING CARRIES IT.
+// TREE, PARTITIONED AT L3 GRANULARITY. THE SPILL STAYS INSIDE A DOMAIN AND THE
+// DEPTH RING CARRIES IT.
 // POPULATED BY RUST AT TOPOLOGY DETECT; READ BY cpu_domain_of().
 struct {
 	__uint(type, BPF_MAP_TYPE_ARRAY);
@@ -377,9 +366,9 @@ struct {
 
 // RESISTANCE AFFINITY MAP: PER-CPU RANKED PLACEMENT TARGETS
 // affinity_rank[cpu * MAX_AFFINITY_CANDIDATES + slot] = target_cpu
-// SORTED BY ASCENDING EFFECTIVE RESISTANCE (LAPLACIAN PSEUDOINVERSE).
+// SORTED BY CACHE RUNG, THEN BY ASCENDING EFFECTIVE RESISTANCE INSIDE ONE.
 // SLOT 0 = CHEAPEST MIGRATION TARGET (TYPICALLY L2 SIBLING).
-// POPULATED BY RUST AT STARTUP FROM EXACT R_EFF COMPUTATION.
+// POPULATED BY RUST AT STARTUP AND AGAIN ON HOTPLUG.
 // SENTINEL: (u32)-1 MARKS END OF VALID ENTRIES.
 struct {
 	__uint(type, BPF_MAP_TYPE_ARRAY);
@@ -388,11 +377,11 @@ struct {
 	__type(value, u32);
 } affinity_rank SEC(".maps");
 
-// PHI STEAL PENALTY, PRE-FOLDED IN NS. PAIRS 1:1 WITH affinity_rank -- THE RANK
-// GIVES WHICH CPU, THIS GIVES ITS STEAL DELAY.
+// PHI DISTANCE PENALTY, PRE-FOLDED IN NS. PAIRS 1:1 WITH affinity_rank -- THE
+// RANK GIVES WHICH CPU, THIS GIVES THE EXTRA WAIT A MOVE THAT FAR OWES.
 // reff_value[cpu * MAX_AFFINITY_CANDIDATES + slot] = (R_eff(cpu, target) * b) >> 16
-// WHERE b = phi_dist_scale_q16, FOLDED BY RUST AT TOPOLOGY DETECT. THE STEAL
-// READS IT DIRECTLY AS dist_extra -- NO RUNTIME MULTIPLY.
+// WHERE b = phi_dist_scale_q16, FOLDED BY RUST AT TOPOLOGY DETECT AND CAPPED AT
+// TWO EQUILIBRIA. requeue_kick_flag READS SLOT 0; THE STEAL READS reff_frac.
 // ALL-ZERO UNTIL RUST WRITES IT AT TOPOLOGY DETECT, GIVING A FLAT codel_target.
 // SENTINEL (u32)-1 = SLOT PAST THE TOPOLOGY END, TREATED AS 0 PENALTY.
 struct {
@@ -406,8 +395,8 @@ struct {
 // EMERGENT-DOMAIN CROSSING PRICE. PAIRS 1:1 WITH affinity_rank.
 // domain_phi[cpu * MAX_AFFINITY_CANDIDATES + slot] = phi * 1e6 OF THE LOWEST
 // COMMON-ANCESTOR CUT SEPARATING cpu FROM THAT SLOT'S TARGET, TAKEN FROM THE
-// MIN-CONDUCTANCE DOMAIN TREE. A LOW phi IS A LOOSE SEAM (SOCKET OR CROSS-L3,
-// FAR); A HIGH phi IS A TIGHT SEAM (NEAR).
+// MIN-CONDUCTANCE DOMAIN TREE. phi RISES WITH HOW TIGHT A SEAM IS, AND WITH THE
+// SIZE OF THE SET IT CUTS, SO OVER MANY L3s A FAR SEAM CAN READ ABOVE A NEAR ONE.
 // SENTINEL (u32)-1 = SAME LEAF, AND ALSO SLOTS PAST THE TOPOLOGY END.
 // THIS IS THE CONTINUOUS REPLACEMENT FOR A SAME/DIFFERENT-DOMAIN TEST.
 // POPULATED BY RUST AT TOPOLOGY DETECT.
@@ -422,8 +411,8 @@ struct {
 // affinity_rank. 0 = ADJACENT (SMT SIBLING), 65536 = THE MOST DISTANT PAIR ON
 // THIS MACHINE, (u32)-1 = UNUSED SLOT. POPULATED BY RUST AT TOPOLOGY DETECT.
 // THE SAME R_eff SHAPE AS reff_value WITH NO TIME UNIT ON IT. reff_value FOLDS
-// AGAINST tau FOR THE STEAL; THE WAKE-PATH SITES COMPARE AGAINST ONE
-// codel_target, TWO ORDERS SMALLER, SO THEY MULTIPLY THIS FRACTION BY THAT
+// AGAINST tau; THE STEAL AND THE WARM STAY COMPARE AGAINST ONE
+// codel_target, FAR SMALLER THAN tau, SO THEY MULTIPLY THIS FRACTION BY THAT
 // YARDSTICK INSTEAD.
 // DIMENSIONLESS IS WHAT MAKES IT TOPOLOGY-INVARIANT: THE FRACTION STAYS IN
 // [0,1] WHEN SLOT 0 CHANGES RUNG, SO EVERY PRICE BUILT ON IT STAYS BOUNDED.
@@ -447,30 +436,11 @@ struct {
 	__type(value, u64);
 } last_spill_scan SEC(".maps");
 
-// WAKEUP LATENCY HISTOGRAM: 3 TIERS x 12 BUCKETS = 36 ENTRIES PER CPU
-// BPF INCREMENTS IN running(); RUST READS ONCE PER SECOND IN MONITOR LOOP
-struct {
-	__uint(type, BPF_MAP_TYPE_PERCPU_ARRAY);
-	__uint(max_entries, 36);
-	__type(key, u32);
-	__type(value, u64);
-} wake_lat_hist SEC(".maps");
-
-// SLEEP DURATION HISTOGRAM: 4 BUCKETS PER CPU
-// BPF INCREMENTS IN running(); RUST READS ONCE PER SECOND
-struct {
-	__uint(type, BPF_MAP_TYPE_PERCPU_ARRAY);
-	__uint(max_entries, 4);
-	__type(key, u32);
-	__type(value, u64);
-} sleep_hist SEC(".maps");
-
 // PER-TASK CONTEXT
 
 struct task_ctx {
 	u64 last_woke_at;
 	u64 cached_weight;
-	u64 sleep_start_ns;  // SET IN quiescent(), USED IN running()
 	u64 wait_since;      // WHEN THIS QUEUE WAIT BEGAN; 0 = NOT WAITING. STAMPED ON
 	                     // THE FIRST INSERT AFTER A RUN, PRESERVED ACROSS REQUEUES,
 	                     // CLEARED IN running() AND quiescent(). THE SOJOURN BASE.
@@ -499,34 +469,38 @@ struct task_ctx {
 	                     // TASK RAN ON; NEVER CHASES last_cpu. WARM-STAY ANCHOR
 	                     // SO THE TASK RETURNS HOME INSTEAD OF DRIFTING. THE
 	                     // RESTORING FORCE -- SEE THE ANCHOR IN warm_seat_pick.
-	u8  dispatch_path;   // 0=IDLE, 1=HARD_KICK, 2=SOFT_KICK
 	u8  ran_since_wake;  // is_wakeup = !ran_since_wake; SET 1 IN running(), 0 ON WAKE
 	u8  sync_wake;       // THIS WAKE CARRIED SCX_WAKE_SYNC. SET IN select_cpu, WHICH
 	                     // RUNS BEFORE enqueue ON THE SAME WAKE; CLEARED IN running().
 	u8  fanout_wake;     // THIS WAKE CAME FROM A FAN-OUT WAKER (fanout_wake()). SET
 	                     // IN select_cpu WITH sync_wake; CLEARED IN running().
-	u8  idle_seat;       // select_cpu SEATED THIS WAKE ON AN IDLE CPU, COUNTED IN
-	                     // nr_idle_hits. running() ADDS IT TO THE RING; CLEARED THERE.
+	u8  pair_wake;       // THIS WAKE'S WAKER HAS WOKEN THIS TASK AND NO OTHER ITS LAST
+	                     // PAIR_OBS_MIN TIMES (fanout_wake()): THE WAKER'S SIDE OF A
+	                     // PAIR. SET IN select_cpu WITH sync_wake; CLEARED IN running().
+	u8  idle_seat;       // select_cpu SEATED THIS WAKE ON AN IDLE CPU: AN IDLE HIT.
+	                     // running() ADDS IT TO THE RING; CLEARED THERE.
 	u32 wake_waker;      // PID + 1 OF THIS WAKE'S WAKER, 0 = NONE. STAMPED IN
 	                     // select_cpu, WHERE THE WAKER IS current, FOR enqueue,
 	                     // WHICH A QUEUED WAKEUP RUNS ON THE WAKEE'S CPU; CLEARED
 	                     // IN running().
-	u32 wake_cpu;        // CPU + 1 THIS WAKE'S WAKER RAN ON, 0 = NONE. STAMPED IN
-	                     // select_cpu WITH wake_waker; THE WAKE FLOW'S SOURCE.
+	u32 wake_cpu;        // CPU + 1 THIS WAKE'S WAKER RAN ON, 0 = NONE, AS WHERE
+	                     // AN INTERRUPT ISSUED IT (wake_by_task). STAMPED IN
+	                     // select_cpu WITH wake_waker; wake_class READS IT.
 	                     // CLEARED IN running().
 	u8  wake_class;      // THE RUN running() STARTED ENDED A WAKE FROM ANOTHER CPU
 	                     // IN THE WAKER's L3 (1) OR ACROSS IT (2); 0 = NOT A WAKE,
-	                     // OR ONE research t14 HOLDS OUT (THE WAKER's OWN CPU, THE
+	                     // OR ONE THE LEDGER HOLDS OUT (THE WAKER's OWN CPU, THE
 	                     // IDLE TASK AS WAKER, A KTHREAD WAKEE). stopping() LOGS
 	                     // AND CLEARS IT.
-	u8  leaves_after_wake; // CONSECUTIVE WAKES THIS TASK BLOCKED WITHIN
-	                     // waker_leave_ns OF, SATURATING AT PAIR_OBS_CAP; RESET BY
-	                     // ONE IT OUTSTAYED. A LEDGER, LIKE same_waker_runs.
+	u8  leaves_after_wake; // CONSECUTIVE WAKES THIS TASK BLOCKED WITHIN THE BOUND
+	                     // OF (waker_leave_bound), SATURATING AT PAIR_OBS_CAP; RESET
+	                     // BY ONE IT OUTSTAYED. A LEDGER, LIKE same_waker_runs.
 	u8  sleepless_runs;  // CONSECUTIVE STOPS THAT LEFT THIS TASK RUNNABLE (A
 	                     // PREEMPTION OR A SLICE'S END), SATURATING AT
 	                     // PAIR_OBS_CAP; RESET BY A STOP THAT BLOCKS. stopping().
 	u64 woke_at;        // WHEN THIS TASK LAST WOKE ANOTHER, 0 ONCE ITS STOP IS
-	                     // COUNTED. STAMPED ONLY WHILE waker_leave_ns IS NONZERO.
+	                     // COUNTED. STAMPED BY A SYNC WAKE, AND BY ANY OTHER ONLY
+	                     // WHILE waker_leave_ns IS NONZERO.
 	u64 cut_at;          // WHEN seat_cut LAST SEATED THIS TASK, 0 ONCE ITS NEXT
 	                     // REQUEUE HAS BEEN JUDGED. enqueue READS AND CLEARS IT.
 	u64 wake_svc_ns;     // SERVICE RENDERED SINCE THIS TASK LAST WOKE. ZEROED IN
@@ -535,6 +509,10 @@ struct task_ctx {
 	u16 resumed;         // SLOT + 1 OF THE LANE THIS TASK WAS RESUMED AT THE HEAD
 	                     // OF (enqueue's TIER 3), 0 = NONE. CLEARED IN
 	                     // qclock_depart, WHICH TAKES IT OFF THAT LANE'S RECORD.
+	u32 turn_ran;        // WHAT THIS TURN HAD RUN, IN NS, WHEN THIS TASK LAST
+	                     // STOPPED WITH ITS SLICE LEFT, 0 = A NEW TURN. KEPT IN
+	                     // stopping(); running() BEGINS THE TURN THAT FAR BACK;
+	                     // CLEARED IN enqueue AND ON A SLEEP (quiescent).
 };
 
 struct {
@@ -701,7 +679,7 @@ static __always_inline bool queue_act(struct queue_clock *q, u64 wait, u64 bound
 		return true;
 	if (now < q->next_act)
 		return false;
-	u64 n = q->acts + 1;
+	u32 n = q->acts + 1;
 	if (n > QCLOCK_ACTS_CAP)
 		n = QCLOCK_ACTS_CAP;
 	q->acts = n;
@@ -709,24 +687,47 @@ static __always_inline bool queue_act(struct queue_clock *q, u64 wait, u64 bound
 	return true;
 }
 
-// CROSS-DOMAIN SCATTER BUMP. COUNTS A CROSS-DOMAIN LANDING ON PATH `idx` (XDOM_*)
-// WHEN THE TASK'S HOME CPU AND THE CHOSEN CPU SIT IN DIFFERENT cache domains.
-// last_home < 0 (NO PRIOR CPU) IS NOT A MIGRATION. FREE-COMPUTE: ONE cpu_domain_of
-// COMPARE ON AN ALREADY-TAKEN PLACEMENT BRANCH. SUMMED INTO THE [KNOBS] LINE's
-// scatter_pct AND SURFACED PER-RUN BY THE BENCH SUITE.
-static __always_inline void cross_domain_bump(struct pandemonium_stats *s, u32 idx,
-				      s32 last_home, s32 dst)
+// A RESIDENT STILL OWED ITS FIRST TARGET: IT HAS RUN UNDER codel_target_ns
+// SINCE IT TOOK THE CPU, SO IT HAS NOT YET HAD WHAT THE CLOCK PROMISES ANY TASK
+// BEFORE IT IS JUDGED. PREEMPTED THERE IT REQUEUES WITH ITS WORK LEFT, AND ONE
+// THAT WOULD HAVE BLOCKED IN A FEW MICROSECONDS PAYS A SWITCH AND ITS CACHE FOR
+// NOTHING. A STAMP AHEAD OF now IS A RUN THAT JUST BEGAN.
+static __always_inline bool resident_owed(u32 cpu, u64 now)
 {
-	if (!s || idx >= 8 || last_home < 0)
-		return;
-	if (cpu_domain_of(last_home) != cpu_domain_of(dst))
-		s->nr_cross_domain[idx] += 1;
+	u64 start = run_start_ns[cpu_slot(cpu)];
+	return start > now || now - start < codel_target_ns;
 }
 
-static __always_inline struct pandemonium_stats *get_stats(void)
+// ONE ORDER A CPU A TARGET, WHICHEVER QUEUE IT IS FOR. THE TICK AND THE SWEEP EACH ORDER A
+// RESIDENT OFF FOR THE SEAT OR THE LANE BEHIND IT, EACH BY ITS OWN QUEUE'S CLOCK, AND AN
+// ORDER LANDS MICROSECONDS AFTER IT IS SENT, ON WHOEVER RUNS THERE THEN. TWO SENT IN ONE
+// TICK, A CPU'S OWN FOR ITS LANE AND A PEER'S SWEEP FOR ITS SEAT OR ITS LANE, TOOK OFF THE
+// RESIDENT AND THEN THE TASK BROUGHT IN FOR IT, MICROSECONDS INTO ITS TURN, AND THAT ONE
+// WENT TO THE BACK OF ITS LANE: ON TWO CPUS FULL OF TASKS THAT NEVER SLEEP, 31 OF 100 TURNS.
+// THE STAMP IS THE SEAT'S (ordered_ns), ON THE LINE EVERY SENDER HAS ALREADY READ.
+// AND NONE WHILE THE RESIDENT IS OWED ITS FIRST TARGET (resident_owed), WHICHEVER CLOCK ASKS.
+// ONE THAT CAME IN JUST AHEAD OF THE TICK, THE TASK BEFORE IT HAVING LEFT, WAS ORDERED OFF FOR
+// THE LANE BEHIND IT AND WAITED A ROUND OF IT: WHERE EVERY TASK LEFT 900 US INTO ITS TURN, 49
+// OF 100 TURNS.
+// order_barred: NO ORDER MAY GO TO cpu NOW. ASKED AHEAD OF A PACED JUDGE, SO ONE THAT MAY NOT
+// SEND COUNTS NO ACT.
+static __always_inline bool order_barred(u32 cpu, u64 now)
 {
-	u32 zero = 0;
-	return bpf_map_lookup_elem(&stats_map, &zero);
+	u64 sent = pcpu_qclock[cpu_slot(cpu)].ordered_ns;
+
+	return sent > now || now - sent < codel_target_ns || resident_owed(cpu, now);
+}
+
+// order_claim: TRUE FOR THE ONE SENDER THAT MAY SEND cpu ITS ORDER NOW. TWO THAT ASK
+// TOGETHER READ THE SAME STAMP, AND THE COMPARE-AND-SWAP GIVES IT TO ONE OF THEM.
+static __always_inline bool order_claim(u32 cpu, u64 now)
+{
+	u64 *at = &pcpu_qclock[cpu_slot(cpu)].ordered_ns;
+	u64 sent = *at;
+
+	if (sent > now || now - sent < codel_target_ns || resident_owed(cpu, now))
+		return false;
+	return __sync_bool_compare_and_swap(at, sent, now);
 }
 
 static __always_inline struct tuning_knobs *get_knobs(void)
@@ -756,6 +757,7 @@ static __always_inline struct depth_slot *depth_slot_now(struct depth_ring *r, u
 		sl->wait_us = 0;
 		sl->idle = 0;
 		sl->min_wait_us = 0;
+		sl->max_wait_us = 0;
 	}
 	return sl;
 }
@@ -773,41 +775,16 @@ static __always_inline struct task_ctx *ensure_task_ctx(struct task_struct *p)
 				    BPF_LOCAL_STORAGE_GET_F_CREATE);
 }
 
-// L2 CACHE AFFINITY INSTRUMENTATION
-// COMPARE SELECTED CPU'S L2 DOMAIN WITH TASK'S LAST_CPU DOMAIN.
-// INCREMENT PER-TIER HIT/MISS COUNTERS. CALLED FROM select_cpu() AND enqueue().
-
-static __always_inline void count_l2_affinity(struct pandemonium_stats *s,
-					       const struct task_ctx *tctx,
-					       s32 cpu, bool wq)
-{
-	u32 lcpu = (u32)tctx->last_cpu;
-	u32 ncpu = (u32)cpu;
-	u32 *ld = bpf_map_lookup_elem(&cache_domain, &lcpu);
-	u32 *nd = bpf_map_lookup_elem(&cache_domain, &ncpu);
-	bool hit = ld && nd && *ld == *nd;
-
-	// TWO LANES, KEYED ON PF_WQ_WORKER DIRECTLY -- KWORKER VERSUS USERSPACE.
-	// THE COUNTERS KEEP THEIR EXPORTED NAMES BECAUSE THE RUST SIDE READS THEM.
-	if (wq) {
-		if (hit) s->nr_l2_hit_interactive += 1;
-		else     s->nr_l2_miss_interactive += 1;
-	} else {
-		if (hit) s->nr_l2_hit_batch += 1;
-		else     s->nr_l2_miss_batch += 1;
-	}
-}
-
 // RESISTANCE AFFINITY: IDLE CPU SEARCH BY EFFECTIVE RESISTANCE.
 // WALKS THE R_eff-RANKED LIST FROM THE LAPLACIAN PSEUDOINVERSE. SLOT 0 IS THE
 // CHEAPEST TARGET, SLOTS 1+ ASCEND. NO DEPTH GATE, NO DISPATCH, PURE SEARCH.
 // REFERENCE: KLEIN-RANDIC 1993, CHANDRA ET AL. 1989 (R_eff); CHRISTIANO ET AL. 2011
 
-// AFFINITY IDLE-SEARCH BUDGET, IN ONLINE CANDIDATES CHECKED RATHER THAN SLOTS
-// WALKED -- THE EXPENSIVE OP IS scx_bpf_test_and_clear_cpu_idle, AND AN OFFLINE
-// ENTRY SKIPS WITHOUT CHARGING.
-//   budget = K_AFFINITY_SEARCH / tau = lambda_2 / 4
-// HALF THE SPILL BUDGET'S DIVISOR BECAUSE THE PREDICATE COSTS MORE. 3 AT 12C,
+// AFFINITY IDLE-SEARCH BUDGET, IN CANDIDATES TESTED RATHER THAN SLOTS WALKED --
+// THE EXPENSIVE OP IS scx_bpf_test_and_clear_cpu_idle, AND A CPU OUTSIDE THE
+// TASK'S MASK SKIPS WITHOUT CHARGING.
+//   budget = K_AFFINITY_SEARCH / tau = sqrt(lambda_2 * N) / 4
+// HALF THE SPILL BUDGET BECAUSE THE PREDICATE COSTS MORE. 3 AT 12C,
 // 8 AT 32C, SATURATING AT MAX_AFFINITY_CANDIDATES. SET IN apply_tau_scaling().
 static u32 affinity_search_online = 3;
 
@@ -845,21 +822,70 @@ __noinline s32 find_idle_by_affinity(struct task_struct *p __arg_trusted,
 		// SENTINEL OR MISSING -> END OF LIST, STOP.
 		if (!val || *val == (u32)-1)
 			break;
-		// OFFLINE CPU POST-HOTPLUG -> SKIP WITHOUT COSTING BUDGET.
-		// affinity_rank IS BUILT AT INIT FROM THE FULL TOPOLOGY;
-		// HOTPLUG DOESN'T REBUILD IT.
+		// AN ID PAST THIS LOAD'S CPUs -> SKIP WITHOUT COSTING BUDGET.
+		// affinity_rank RANGES OVER THE CPUS THAT ARE ONLINE, AND A HOTPLUG
+		// WRITES IT AGAIN (topology.rs poll_hotplug).
 		if (*val >= nr_cpu_ids)
 			continue;
 		if (allowed && !bpf_cpumask_test_cpu((s32)*val, allowed))
 			continue;
 		if (scx_bpf_test_and_clear_cpu_idle((s32)*val))
 			return (s32)*val;
-		// BUDGET IS ONLINE CANDIDATES, NOT SLOTS WALKED.
+		// BUDGET IS CANDIDATES TESTED, NOT SLOTS WALKED.
 		if (++checked >= affinity_search_online)
 			break;
 	}
 
 	return -1;
+}
+
+// THE NEAREST IDLE CPU LEFT IN src_cpu'S OWN DOMAIN, OR -1, ASKED ONCE THE BUDGETED
+// WALK HAS MISSED AND BEFORE A TASK LEAVES THE DOMAIN. INSIDE IT A MOVED TASK READS
+// ITS WORKING SET BACK FROM THE L3 IT LEFT IT IN: 26US AGAINST 136US ACROSS ONE,
+// FOR 256KB ON A TWO-L3 ZEN 2.
+// NO BUDGET: THE IDLE MASK IS READ, AND ONLY A CPU THAT STANDS IDLE IN IT IS CLAIMED,
+// SO A DOMAIN AT WORK COSTS A LOAD A CPU, A NODE AT WORK THE ONE READ OF ITS MASK, AND
+// NEITHER WRITES TO THE MASK EVERY CPU SHARES. THE RANK SORTS BY RUNG FIRST, SO THE
+// FIRST CANDIDATE OUTSIDE THE DOMAIN ENDS IT. THE CPU IT RETURNS IS CLAIMED, AS THE
+// WALK'S ABOVE IS.
+__noinline s32 find_idle_in_domain(struct task_struct *p __arg_trusted,
+				   s32 src_cpu)
+{
+	const struct cpumask *allowed = p->cpus_ptr;
+
+	if (src_cpu < 0 || (u32)src_cpu >= nr_cpu_ids)
+		return -1;
+
+	const struct cpumask *idle = __COMPAT_scx_bpf_get_idle_cpumask_node(
+		__COMPAT_scx_bpf_cpu_node(src_cpu));
+	if (allowed && !bpf_cpumask_intersects(idle, allowed)) {
+		scx_bpf_put_idle_cpumask(idle);
+		return -1;
+	}
+
+	u32 dom = cpu_domain_of(src_cpu);
+	u32 base = (u32)src_cpu * MAX_AFFINITY_CANDIDATES;
+	s32 found = -1;
+	int i;
+	bpf_for(i, 0, MAX_AFFINITY_CANDIDATES) {
+		u32 key = base + (u32)i;
+		u32 *val = bpf_map_lookup_elem(&affinity_rank, &key);
+		if (!val || *val == (u32)-1)
+			break;
+		if (*val >= nr_cpu_ids)
+			continue;
+		if (cpu_domain_of((s32)*val) != dom)
+			break;
+		if (allowed && !bpf_cpumask_test_cpu((s32)*val, allowed))
+			continue;
+		if (bpf_cpumask_test_cpu((s32)*val, idle) &&
+		    scx_bpf_test_and_clear_cpu_idle((s32)*val)) {
+			found = (s32)*val;
+			break;
+		}
+	}
+	scx_bpf_put_idle_cpumask(idle);
+	return found;
 }
 
 // DIRECT HAND-OFF. A SEAT THAT IS STILL THE CLAIMED IDLE CPU, WITH NOTHING ON
@@ -878,14 +904,14 @@ static __always_inline bool seat_direct(struct task_struct *p, s32 seat,
 	return true;
 }
 
-// THE CUT, SEATED. A WAKE THAT MAY CUT (wake_cuts) GOES TO ITS SEAT'S LOCAL
-// DSQ WITH THE PREEMPT AND THE SEAT IS KICKED, SO IT RUNS AHEAD OF THE SEAT'S
-// PER-CPU DSQ: THE RESIDENT'S SLICE IS ZEROED, THE SEAT RESCHEDULES, AND
-// NOTHING ON THE PER-CPU DSQ RUNS AHEAD OF IT. THE PER-CPU DSQ IS
+// THE CUT, SEATED. A WAKE THAT MAY CUT (wake_cuts) GOES TO THE BACK OF ITS
+// SEAT'S LOCAL DSQ AND THE SEAT IS KICKED, SO IT RUNS AHEAD OF THE SEAT'S
+// PER-CPU DSQ: THE KICK ZEROES THE RESIDENT'S SLICE, THE SEAT RESCHEDULES, AND
+// THE KERNEL DRAINS THE LOCAL DSQ BEFORE IT ASKS dispatch(). THE PER-CPU DSQ IS
 // OLDEST-FIRST, SO A KICKED SEAT USED TO PREEMPT ITS RESIDENT AND THEN RUN
 // ITS QUEUE AHEAD OF THE WAKE THE KICK WAS FOR, ONE TICK AT A TIME.
-// THE PARTNER SEAT KEEPS ITS OWN RULE AND THE WAKER IS NOT PREEMPTED. THE
-// CALLER RECORDS THE ARRIVAL ON THE SEAT'S CLOCK AS FOR A HAND-OFF.
+// THE PARTNER SEAT KEEPS ITS OWN RULE AND THE WAKER IS NOT PREEMPTED. A CUT
+// NEVER STANDS IN THE SEAT'S QUEUE, SO seat_task KEEPS IT OFF THAT QUEUE'S CLOCK.
 // A REMOTE LOCAL DSQ IS A VERDICT THE KERNEL ENFORCES: A SEAT OUTSIDE THE
 // TASK'S MASK, OR ANY SEAT BUT ITS OWN FOR A MIGRATION-DISABLED TASK, EJECTS
 // THE SCHEDULER. SUCH A WAKE IS REFUSED HERE AND TAKES THE QUEUE INSTEAD.
@@ -900,8 +926,8 @@ static __always_inline bool seat_cut(struct task_struct *p, s32 seat, u64 sl,
 		return false;
 	scx_bpf_dsq_insert(p, SCX_DSQ_LOCAL_ON | (u64)seat, sl,
 			   enq_flags | SCX_ENQ_HEAD | SCX_ENQ_PREEMPT);
-	// THE FLAG ALONE DOES NOT WAKE THE SEAT; THE WAKE WAITS FOR THE TICK. THE
-	// KICK IS THE PREEMPT THAT LANDS.
+	// BOTH FLAG NAMES ARE WEAK AND READ 0 (THE LOADER SETS NEITHER), SO THE
+	// INSERT LANDS AT THE BACK. THE KICK IS THE PREEMPT THAT LANDS.
 	scx_bpf_kick_cpu(seat, SCX_KICK_PREEMPT);
 	return true;
 }
@@ -919,12 +945,12 @@ static __always_inline s32 phi_warm_target(struct task_struct *p, s32 anchor)
 	return find_idle_by_affinity(p, anchor);
 }
 
-// WARM-STAY GATE. RETURNS THE ANCHOR TO HOLD THE WAKEE ON WHILE THAT ANCHOR IS
-// UNCONGESTED, OR -1 WHEN THE CALLER SHOULD IDLE-SEEK.
-// CONGESTION IS THE ANCHOR'S OWN QUEUE WAIT -- THE SAME SIGNAL STEP 1's STEAL
-// READS -- AGAINST codel_target_ns PLUS THE
-// ANCHOR'S SLOT-0 DISTANCE. SO A WAKEE STAYS WARM RIGHT UP TO THE SOJOURN AT
-// WHICH THE STEAL WOULD HAVE RELOCATED IT ANYWAY.
+// WARM-STAY GATE (warm_seat_pick). RETURNS THE ANCHOR TO HOLD THE WAKEE ON WHILE
+// THAT ANCHOR IS UNCONGESTED, OR -1 WHEN THE CALLER SHOULD IDLE-SEEK.
+// CONGESTION IS THE ANCHOR'S FULL WAIT, ITS QUEUE'S PLUS WHAT ITS RESIDENT HAS
+// LEFT OF ITS SLICE, AGAINST codel_target_ns PLUS THE
+// ANCHOR'S SLOT-0 DISTANCE. PAST THAT A STEAL, WHICH ASKS FOR LESS, WOULD TAKE
+// THE WAKEE OFF THE QUEUE ANYWAY, SO IT IS PLACED AFRESH.
 // THE CALLER MUST ROUTE A HELD WAKEE THROUGH A PREEMPT-KICKED PLACEMENT, NEVER
 // select_cpu's IDLE FAST PATH -- SCX_KICK_IDLE ON A BUSY ANCHOR IS A NO-OP AND
 // STRANDS THE WAKEE. select_cpu THEREFORE ONLY DEFERS HERE.
@@ -932,6 +958,89 @@ static __always_inline s32 phi_warm_target(struct task_struct *p, s32 anchor)
 // MUST BE VALID AND IN THE WAKEE'S ALLOWED MASK.
 // STICKINESS IS MIGRATION RESISTANCE, NOT AN ADAPTIVE-ONLY FEATURE, SO IT
 // ENGAGES IN BPF-ONLY MODE TOO.
+
+// WHO ISSUED A WAKE. current IS THE WAKER ONLY WHERE A TASK ISSUED IT. A HARD
+// INTERRUPT, A TIMER'S EXPIRY OR A DEVICE'S COMPLETION, COMES IN OVER WHATEVER
+// RAN, AND SO DOES THE SOFTIRQ IT LEAVES TO SERVE. THE KERNEL COUNTS BOTH IN THE
+// PREEMPT COUNT (include/linux/preempt.h), ON x86 A PER-CPU VALUE:
+// __preempt_count, AND FROM 6.2 TO 6.14 A FIELD OF pcpu_hot. BOTH ARE ASKED FOR
+// WEAKLY, AND THE ONE THE RUNNING KERNEL HAS IS READ.
+// THROUGH 7.2 HARD INTERRUPTS ARE ITS BITS 16 TO 19, WITH THE NMIs ABOVE THEM. 7.3
+// COUNTS INTERRUPT-DISABLE DEPTH AT 16 TO 23, HARD INTERRUPTS AT 24 TO 27 AND THE
+// NMIs ABOVE THOSE. NO TYPE SAYS WHICH, SO THE TICK DOES (irq_ctx_learn): IT RUNS
+// INSIDE A HARD INTERRUPT, AND THE FIELD SET THERE IS THE ONE THAT COUNTS THEM. A
+// SOFTIRQ BEING SERVED IS BIT 8 ON EVERY KERNEL.
+#ifdef bpf_target_x86
+#define IRQ_HARD_LOW   0x000f0000u
+#define IRQ_HARD_HIGH  0x0f000000u
+#define IRQ_CTX_LOW    0x00ff0000u   // HARD INTERRUPTS AND NMIs THROUGH 7.2
+#define IRQ_CTX_HIGH   0x7f000000u   // AND FROM 7.3
+#define SOFTIRQ_SERVED 0x00000100u
+static u32 irq_ctx_bits;             // ONE OF THE TWO, 0 UNTIL A TICK HAS SAID
+
+extern const int __preempt_count __ksym __weak;
+
+struct pcpu_hot___pandemonium {
+	int preempt_count;
+} __attribute__((preserve_access_index));
+
+extern struct pcpu_hot___pandemonium pcpu_hot __ksym __weak;
+
+static __always_inline u32 preempt_count_now(void)
+{
+	if (bpf_ksym_exists(&__preempt_count))
+		return (u32)*(const int *)bpf_this_cpu_ptr(&__preempt_count);
+	if (bpf_ksym_exists(&pcpu_hot) &&
+	    bpf_core_field_exists(pcpu_hot.preempt_count))
+		return (u32)((struct pcpu_hot___pandemonium *)
+			     bpf_this_cpu_ptr(&pcpu_hot))->preempt_count;
+	return 0;
+}
+#endif
+
+// THE TICK'S READ. THE HIGH FIELD IS FINAL: NO KERNEL THAT COUNTS HARD INTERRUPTS
+// AT 16 TO 19 SETS A BIT AT 24 TO 27. THE LOW ONE STANDS ONLY UNTIL A TICK READS
+// THE HIGH ONE, SINCE A TICK A WORKER RUNS FOR ANOTHER CPU IS INSIDE NO INTERRUPT
+// AND MAY CARRY INTERRUPT-DISABLE DEPTH THERE.
+static __always_inline void irq_ctx_learn(void)
+{
+#ifdef bpf_target_x86
+	if (irq_ctx_bits == IRQ_CTX_HIGH)
+		return;
+	u32 pc = preempt_count_now();
+	if (pc & IRQ_HARD_HIGH)
+		irq_ctx_bits = IRQ_CTX_HIGH;
+	else if (!irq_ctx_bits && (pc & IRQ_HARD_LOW))
+		irq_ctx_bits = IRQ_CTX_LOW;
+#endif
+}
+
+// FALSE WHERE AN INTERRUPT ISSUED THE WAKE BEING PLACED. A SOFTIRQ SERVED INSIDE
+// A SYSTEM CALL IS THE CALLER'S OWN, AS A LOOPBACK SEND'S IS: THE CALL'S ENTRY
+// LEFT ITS NUMBER IN orig_ax, WHERE AN INTERRUPT OUT OF USER MODE LEAVES -1. ONE
+// SERVED AFTER AN INTERRUPT THAT LANDED INSIDE A CALL READS THE SAME AND STAYS
+// THE CALLER'S. UNTIL A TICK HAS SAID WHICH BITS COUNT, AND OFF x86, EVERY WAKE IS
+// current's.
+static __always_inline bool wake_by_task(void)
+{
+#ifdef bpf_target_x86
+	u32 bits = irq_ctx_bits;
+	if (!bits)
+		return true;
+	u32 pc = preempt_count_now();
+	if (pc & bits)
+		return false;
+	if (!(pc & SOFTIRQ_SERVED))
+		return true;
+	struct task_struct *waker = bpf_get_current_task_btf();
+	if (waker->flags & PF_KTHREAD)
+		return false;
+	struct pt_regs *regs = (struct pt_regs *)bpf_task_pt_regs(waker);
+	return (s64)regs->orig_ax >= 0;
+#else
+	return true;
+#endif
+}
 
 // IPC HANDOFF DISCRIMINATOR: TRUE WHEN ONE PID HAS WOKEN THIS TASK PAIR_OBS_MIN
 // TIMES CONSECUTIVELY. USED TO FAST-PATH A REQUEUE, WHERE is_wakeup IS FALSE AND
@@ -954,16 +1063,19 @@ static __always_inline bool is_handoff_partner(const struct task_ctx *tctx)
 // CUTS. FROM ANY OTHER WAKER IT IS ONE OF MANY A PRODUCER FANS OUT, AND CUTTING
 // FOR EACH ONE SPLITS THE WAKEE'S WORK INTO ONE-MESSAGE RUNS: EVERY CUT IS A
 // SWITCH, A RESUME FOR THE STEAL TO MOVE, AND ANOTHER SLEEP-WAKE CYCLE. THAT
-// WAKEE WAITS IN ORDER BEHIND THE RESIDENT, BOUNDED BY THE TICK BAND AND THE
-// SWEEP. A TIMER, IRQ OR FORK WAKE IS NEVER SYNC AND ALWAYS CUTS, AND SO DOES A
-// WAKE THAT NEVER PASSED THROUGH select_cpu.
+// WAKEE WAITS BEHIND THE RESIDENT UNTIL IT YIELDS OR THE TICK OR THE SWEEP
+// ORDERS IT OFF. A FORK WAKE AND ONE THAT NEVER PASSED select_cpu ALWAYS CUT. A
+// TIMER OR IRQ WAKE CUTS UNLESS fanout_wake READS THE TASK IT INTERRUPTED AS ITS WAKER.
+// A PARTNER IS ONE BY BOTH SIDES OF THE LEDGER. THE WAKEE'S OWN READS PARTNER OF
+// ANY WAKER THAT ALONE WAKES IT, A PRODUCER WRITING TO ITS WORKERS IN TURN AMONG
+// THEM; pair_wake, THAT WAKER'S OWN COUNT, DOES NOT.
 static __always_inline bool wake_cuts(const struct task_ctx *tctx)
 {
 	if (!tctx)
 		return true;
 	if (tctx->fanout_wake)
 		return false;
-	return !tctx->sync_wake || is_handoff_partner(tctx);
+	return !tctx->sync_wake || (tctx->pair_wake && is_handoff_partner(tctx));
 }
 
 // A FAN-OUT WAKE. A FUTEX WAKE IS NEVER SYNC, SO wake_cuts LET EVERY ONE CUT,
@@ -973,10 +1085,15 @@ static __always_inline bool wake_cuts(const struct task_ctx *tctx)
 // PID. A NON-SYNC WAKE OF A THREAD OF THE WAKER'S OWN PROCESS, FROM A WAKER
 // WHOSE LAST WAKES WENT TO OTHERS, IS A FAN-OUT AND TAKES THE QUEUE. A FORK
 // NEVER IS. MEASURED STATE ONLY; THE LEDGER ADVANCES ON EVERY WAKE.
-static __always_inline bool fanout_wake(struct task_struct *p, u64 wake_flags)
+// THE SAME COUNT IS THE WAKER'S SIDE OF A PAIR, OF ANY PROCESS AND SYNC OR NOT:
+// *pair SAYS ITS LAST PAIR_OBS_MIN WAKES WERE ALL OF p.
+static __always_inline bool fanout_wake(struct task_struct *p, u64 wake_flags,
+					bool *pair)
 {
 	struct task_struct *waker = bpf_get_current_task_btf();
 	struct task_ctx *wc = lookup_task_ctx(waker);
+
+	*pair = false;
 	if (!wc)
 		return false;
 	if (wc->last_wakee_pid == p->pid) {
@@ -986,9 +1103,43 @@ static __always_inline bool fanout_wake(struct task_struct *p, u64 wake_flags)
 		wc->last_wakee_pid = p->pid;
 		wc->same_wakee_runs = 0;
 	}
+	*pair = wc->same_wakee_runs >= PAIR_OBS_MIN;
 	if (wake_flags & (SCX_WAKE_SYNC | SCX_WAKE_FORK))
 		return false;
 	return waker->tgid == p->tgid && wc->same_wakee_runs < PAIR_OBS_MIN;
+}
+
+// WHETHER NO CPU p MAY USE STANDS IDLE ON cpu's NODE: ONE READ OF THE NODE'S IDLE MASK.
+static __always_inline bool none_idle(const struct task_struct *p, s32 cpu)
+{
+	const struct cpumask *idle = __COMPAT_scx_bpf_get_idle_cpumask_node(
+		__COMPAT_scx_bpf_cpu_node(cpu));
+	bool any = bpf_cpumask_intersects(idle, p->cpus_ptr);
+
+	scx_bpf_put_idle_cpumask(idle);
+	return !any;
+}
+
+// THE TASK'S OWN CPU, THE ONE IT LAST RAN ON, WHERE ITS WAKE BELONGS WITH NO SEARCH, OR
+// -1. A WAKE THAT MAY CUT STARTS AT ONCE WHEREVER IT GOES AND INTERRUPTS WHOEVER RUNS
+// THERE. WITH NO CPU IDLE A MOVE SAVES IT NO WAIT, INTERRUPTS SOMEONE ELSE AND LEAVES ITS
+// CACHE BEHIND. seat_wait COUNTS THE RESIDENT'S LEFTOVER SLICE, WHICH IS NO WAIT TO A WAKE
+// THAT CUTS, AND BY THAT READING THE HOLD REFUSED HOME AND THE SPILL SENT THE WAKE TO CUT A
+// NEIGHBOR.
+// ONLY FROM A TASK THAT NEVER SLEEPS. WHERE A WORKER HOLDS THE CPU, OFTEN ONE THAT CUT IN
+// THERE ITSELF, THE WAKE IS PLACED BY THE TIERS, SO WORKERS DO NOT PILE UP ON ONE CPU.
+// THE RESIDENT IS ONE ARRAY LOAD AND IS ASKED FIRST, SO A WAKE ONTO AN IDLE CPU READS NO
+// MASK. THE MASK IS THE NODE'S OWN: enqueue ASKS THE OTHER NODES BEFORE IT SEATS.
+static __always_inline s32 own_seat(const struct task_struct *p,
+				    const struct task_ctx *tctx)
+{
+	s32 own = tctx ? tctx->last_cpu : -1;
+
+	if (own < 0 || (u32)own >= nr_cpu_ids ||
+	    !resident_sleepless[cpu_slot((u32)own)] || !wake_cuts(tctx) ||
+	    !bpf_cpumask_test_cpu(own, p->cpus_ptr))
+		return -1;
+	return none_idle(p, own) ? own : -1;
 }
 
 // THE KICK'S PRICE, ONE DEFINITION FOR EVERY TIER.
@@ -997,10 +1148,11 @@ static __always_inline bool fanout_wake(struct task_struct *p, u64 wake_flags)
 // wait_since IS STAMPED ON THE FIRST INSERT AFTER A RUN AND PRESERVED ACROSS
 // REQUEUES, SO A TASK PASSED OVER N TIMES KEEPS ITS ORIGINAL CLAIM AND RISES AS
 // THE CLOCK MOVES. THE SEAT'S JUDGE PACES IT: AN OWED REQUEUE PREEMPTS AT MOST
-// ONCE PER SEAT PER TARGET, SHARED WITH EVERY OTHER PREEMPT OF THAT SEAT.
-// THE THRESHOLD IS codel_target_ns + THE TARGET'S SLOT-0 R_eff PENALTY, WHICH IS
-// WHAT STEP 1's phi_thresh AND warm_seat_pick's STAY BOUND ALSO RELEASE AT. THE
-// STAY AND THE STEAL MUST RELEASE TOGETHER OR THEY FIGHT.
+// ONCE PER SEAT PER TARGET, SHARED WITH EVERY OTHER PREEMPT OF THAT SEAT, AND NOT
+// WHILE THE SEAT'S RESIDENT IS OWED ITS FIRST TARGET (order_barred).
+// THE THRESHOLD IS codel_target_ns + THE TARGET'S SLOT-0 R_eff PENALTY FROM
+// reff_value, FOLDED AGAINST tau. THE STEAL AND warm_seat_pick's STAY PRICE A
+// DISTANCE AS A FRACTION OF ONE TARGET INSTEAD (reff_frac).
 // A REFUSED KICK TAKES SCX_KICK_IDLE, WHICH WAKES AN IDLE SEAT AND IS DROPPED
 // ON A BUSY ONE BY can_skip_idle_kick(); kick_cpu(cpu, 0) WOULD QUEUE AN IPI
 // UNCONDITIONALLY FOR A RESIDENT THE KERNEL KEEPS WHILE IT HAS SLICE.
@@ -1026,8 +1178,10 @@ static __always_inline u64 requeue_kick_flag(const struct task_ctx *tctx,
 	u64 rnow = bpf_ktime_get_ns();
 	u64 claimed = (tctx && tctx->wait_since && rnow > tctx->wait_since)
 		    ? rnow - tctx->wait_since : 0;
-	if (queue_act(&pcpu_qclock[cpu_slot((u32)target)], claimed,
-		      codel_target_ns + near_extra, codel_target_ns, rnow))
+	if (!order_barred((u32)target, rnow) &&
+	    queue_act(&pcpu_qclock[cpu_slot((u32)target)], claimed,
+		      codel_target_ns + near_extra, codel_target_ns, rnow) &&
+	    order_claim((u32)target, rnow))
 		return SCX_KICK_PREEMPT;
 	// SILENCE IS SAFE FOR A SELF-TARGET AND A BET FOR A PEER. THE PER-CPU DSQ IS
 	// A VTIME DSQ KEYED ON wait_since, SO THE REQUEUE ALREADY SITS WHERE IT
@@ -1039,17 +1193,6 @@ static __always_inline u64 requeue_kick_flag(const struct task_ctx *tctx,
 	if (target == (s32)bpf_get_smp_processor_id())
 		return KICK_NONE;
 	return SCX_KICK_IDLE;
-}
-
-// A RESIDENT STILL OWED ITS FIRST TARGET: IT HAS RUN UNDER codel_target_ns
-// SINCE IT TOOK THE CPU, SO IT HAS NOT YET HAD WHAT THE CLOCK PROMISES ANY TASK
-// BEFORE IT IS JUDGED. PREEMPTED THERE IT REQUEUES WITH ITS WORK LEFT, AND ONE
-// THAT WOULD HAVE BLOCKED IN A FEW MICROSECONDS PAYS A SWITCH AND ITS CACHE FOR
-// NOTHING. A STAMP AHEAD OF now IS A RUN THAT JUST BEGAN.
-static __always_inline bool resident_owed(u32 cpu, u64 now)
-{
-	u64 start = run_start_ns[cpu_slot(cpu)];
-	return start > now || now - start < codel_target_ns;
 }
 
 // A RESIDENT A WAKE THAT MAY NOT CUT STILL MAY: ONE THAT HAS NOT BLOCKED ACROSS
@@ -1106,38 +1249,58 @@ __noinline s32 find_sleepless_by_affinity(struct task_struct *p __arg_trusted,
 	return -1;
 }
 
+// A CPU THAT IS OFF SERVES NEITHER OF ITS QUEUES, SO NO TASK IS SEATED ON ONE.
+// IT GOES TO THE KERNEL'S GLOBAL QUEUE, WHICH EVERY CPU SERVES AHEAD OF ITS OWN
+// AND WHERE THE KERNEL ITSELF PUTS A TASK SENT TO THE LOCAL QUEUE OF SUCH A CPU.
+// A QUEUE THE TASK IS STILL RECORDED ON IS LEFT HERE, AS AT A CUT.
+static __always_inline bool seat_off(struct task_struct *p,
+				     struct task_ctx *tctx, s32 seat, u64 sl,
+				     u64 enq_flags)
+{
+	if ((u64)seat >= nr_cpu_ids || !cpu_off[cpu_slot((u32)seat)])
+		return false;
+	scx_bpf_dsq_insert(p, SCX_DSQ_GLOBAL, sl, enq_flags);
+	qclock_depart(tctx, bpf_ktime_get_ns(), false);
+	return true;
+}
+
 // THE SEAT. EVERY PLACE A TASK IS PUT ON A CPU'S SEAT DOES THE SAME FOUR
 // THINGS IN THIS ORDER: HAND IT OFF IF THE SEAT IS THE CLAIMED IDLE CPU WITH
 // AN EMPTY QUEUE (seat_direct); CUT IF THE WAKE MAY AND THE SEAT IS ITS OWN
-// PER-CPU QUEUE (seat_cut); ELSE INSERT IT ON dsq IN DEADLINE ORDER; RECORD
-// THE ARRIVAL ON THAT QUEUE'S CLOCK; AND, ONLY WHEN IT WAS QUEUED, ISSUE THE
-// CALLER'S PRICED KICK. THE CALLER DECIDES THE SEAT, THE QUEUE, WHETHER THE
-// WAKE MAY CUT AND WHAT THE KICK IS. THE SIX SEATS IN select_cpu AND enqueue
-// ARE THIS ONE SHAPE.
-enum seat_how { SEAT_QUEUED = 0, SEAT_HANDOFF = 1, SEAT_CUT = 2 };
-
-static __always_inline enum seat_how seat_task(struct task_struct *p,
-					       struct task_ctx *tctx, s32 seat,
-					       s32 claimed, u64 dsq, u64 sl,
-					       u64 dl, bool may_cut, u64 kick,
-					       u64 enq_flags)
+// PER-CPU QUEUE (seat_cut), WHICH ENDS THERE; ELSE INSERT IT ON dsq IN DEADLINE
+// ORDER; RECORD THE ARRIVAL ON THAT QUEUE'S CLOCK; AND, ONLY WHEN IT WAS QUEUED,
+// ISSUE THE CALLER'S PRICED KICK. THE CALLER DECIDES THE SEAT, THE QUEUE, WHETHER THE
+// WAKE MAY CUT AND WHAT THE KICK IS. THE EIGHT SEATS IN select_cpu AND enqueue
+// ARE THIS ONE SHAPE. A SEAT THAT IS OFF TAKES NONE OF THE FOUR (seat_off).
+static __always_inline void seat_task(struct task_struct *p,
+				      struct task_ctx *tctx, s32 seat,
+				      s32 claimed, u64 dsq, u64 sl,
+				      u64 dl, bool may_cut, u64 kick,
+				      u64 enq_flags)
 {
-	enum seat_how how = SEAT_QUEUED;
+	bool handoff = false;
+	if (seat_off(p, tctx, seat, sl, enq_flags))
+		return;
 	if (seat_direct(p, seat, claimed, sl, enq_flags))
-		how = SEAT_HANDOFF;
+		handoff = true;
 	else if (may_cut && dsq == (u64)seat &&
 		 seat_cut(p, seat, sl, enq_flags)) {
-		how = SEAT_CUT;
+		// THE CLOCK READS THOSE WHO STAND IN THE QUEUE. A CUT ENTERED ON IT LEFT
+		// MICROSECONDS LATER, AND queue_wait READ THAT FOR TASKS STILL STANDING
+		// THERE: CUTS CLOSER TOGETHER THAN THE LANE'S WAIT KEPT THE SEAT YOUNGER
+		// THAN THE LANE, AND A WAKE THAT MAY NOT CUT STOOD THERE A SECOND.
 		u64 cut_now = bpf_ktime_get_ns();
+
+		qclock_depart(tctx, cut_now, false);
 		pcpu_qclock[cpu_slot((u32)seat)].cut_ns = cut_now;
 		if (tctx)
 			tctx->cut_at = cut_now;
+		return;
 	} else
 		scx_bpf_dsq_insert_vtime(p, dsq, sl, dl, enq_flags);
 	qclock_arrive(tctx, dsq, bpf_ktime_get_ns());
-	if (how == SEAT_QUEUED && kick != KICK_NONE)
+	if (!handoff && kick != KICK_NONE)
 		scx_bpf_kick_cpu(seat, kick);
-	return how;
 }
 
 static __always_inline s32 warm_seat_pick(struct task_struct *p,
@@ -1174,11 +1337,11 @@ static __always_inline s32 warm_seat_pick(struct task_struct *p,
 	// SLICE. A HOME WHOSE RESIDENT KEEPS RUNNING -- A WAKER THAT DOES NOT BLOCK
 	// -- IS NOT A FREE SEAT, HOWEVER EMPTY ITS QUEUE.
 	u64 sojourn = seat_wait(lc, p, now);
-	// PHI-PRICED STAY. THE STAY AND THE STEP-1 STEAL MUST RELEASE AT THE SAME
-	// THRESHOLD OR THEY FIGHT, SO THE HOLD READS THE HOME'S OWN SLOT-0 DISTANCE --
-	// ITS NEAREST PEER, THE CHEAPEST RELIEF TARGET. BELOW THE THRESHOLD THE TASK
+	// PHI-PRICED STAY. THE HOLD READS THE HOME'S OWN SLOT-0 DISTANCE -- ITS NEAREST
+	// PEER, THE CHEAPEST RELIEF TARGET -- BY THE FRACTION STEP 1's STEAL PRICES A
+	// PEER BY. BELOW THE THRESHOLD THE TASK
 	// STAYS, BECAUSE RELIEF WOULD BE A CHEAP NEAR MOVE; ABOVE IT THE TASK IS
-	// RELEASED TO IDLE-SEEK, BECAUSE IT WAS ABOUT TO BE STOLEN ANYWAY AND MAY AS
+	// RELEASED TO IDLE-SEEK, BECAUSE A STEAL WOULD TAKE IT ANYWAY AND IT MAY AS
 	// WELL BE PLACED WELL. A NEAR HOME RELEASES QUICKLY, A FAR HOME HOLDS HARD.
 	// THE HOLD IS A FRACTION OF A TARGET, NOT OF tau. reff_frac IS BOUNDED [0,1]
 	// BY CONSTRUCTION, SO THIS RELEASES BETWEEN ONE AND TWO TARGETS AT EVERY
@@ -1198,7 +1361,7 @@ static __always_inline s32 warm_seat_pick(struct task_struct *p,
 // LIST AS find_idle_by_affinity WITH "HAS ROOM" AS THE PREDICATE INSTEAD OF
 // "IS IDLE", ROUTING A WAKEE PAST ADMISSION INTO A SIBLING PER-CPU DSQ, REACHED
 // AT DISPATCH STEP 0 OR STEP 1.
-//   budget = K_SPILL_BUDGET / tau_ns = lambda_2 / 2
+//   budget = K_SPILL_BUDGET / tau_ns = sqrt(lambda_2 * N) / 2
 // 6 AT 12C, 16 AT 32C. CLAMPED [6, MAX_AFFINITY_CANDIDATES]. SET IN
 // apply_tau_scaling().
 static u32 pcpu_spill_search_budget = 6;
@@ -1395,30 +1558,34 @@ static __always_inline u64 scale_tau(u64 tau_ns, u64 k_q16)
 
 // TAU-SCALING RE-DERIVATION.
 //   pandemonium_init() RUNS BEFORE RUST WRITES topology_tau_ns, SO IT
-//   SETS FALLBACK MIDPOINT CONSTANTS. THE FIRST TICK ON CPU 0 CALLS
-//   THIS AFTER READING KNOBS; IF tau DIFFERS FROM last_tau_snapshot,
+//   SETS FALLBACK MIDPOINT CONSTANTS. EVERY CPU's TICK CALLS THIS AFTER
+//   READING KNOBS; IF tau OR THE EQUILIBRIUM DIFFERS FROM last_tau_snapshot,
 //   EVERY TAU-SCALED STATIC IS RE-DERIVED VIA scale_tau() AND CLAMPED
 //   TO ITS SAFETY RAIL. HOTPLUG FLOWS THROUGH THE SAME PATH (RUST
 //   RE-WRITES tau, NEXT TICK PICKS IT UP). tau == 0 LEAVES THE
 //   FALLBACK CONSTANTS IN PLACE.
 static __always_inline void apply_tau_scaling(u64 tau_ns, u64 codel_eq_ns)
 {
-	// SHORT-CIRCUIT ON UNCHANGED OR ZERO tau. THE ZERO CASE COVERS THE
-	// ~1MS WINDOW BEFORE RUST WRITES THE KNOB AFTER struct_ops ATTACH;
-	// INIT-TIME MIDPOINT CONSTANTS STAND UNTIL tau ARRIVES. AFTER THAT,
-	// EVERY CHANGE TO tau (HOTPLUG) RE-DERIVES THE FULL SET.
+	// SHORT-CIRCUIT ON A ZERO tau, AND ON tau AND THE EQUILIBRIUM BOTH
+	// UNCHANGED. THE ZERO CASE COVERS THE ~1MS WINDOW BEFORE RUST WRITES
+	// THE KNOB AFTER struct_ops ATTACH; INIT-TIME MIDPOINT CONSTANTS STAND
+	// UNTIL tau ARRIVES. AFTER THAT, EVERY CHANGE TO EITHER (HOTPLUG)
+	// RE-DERIVES THE FULL SET. TWO SETS OF CPUS CAN SHARE A tau AND REST AT
+	// DIFFERENT EQUILIBRIA, AND RUST WRITES THE NEW ONE UP TO A SECOND AFTER
+	// THE FIRST TICK PAST THE HOTPLUG HAS APPLIED THE OLD.
 	//
-	// last_tau_snapshot HAS TWO WRITERS: THIS FUNCTION (CPU 0 tick) AND
+	// last_tau_snapshot HAS TWO WRITERS: THIS FUNCTION (ANY CPU's tick) AND
 	// THE HOTPLUG CALLBACKS (ANY CPU, CLEAR-TO-ZERO). CAS THE TRANSITION
-	// snap -> tau_ns SO A CONCURRENT HOTPLUG CLEAR CAN'T BE OVERWRITTEN
+	// snap -> key SO A CONCURRENT HOTPLUG CLEAR CAN'T BE OVERWRITTEN
 	// MID-RACE; IF CAS FAILS, HOTPLUG WON AND THE NEXT TICK WILL SEE
 	// snap=0 AND RE-DERIVE FROM THE FRESH KNOB VALUES.
 	if (tau_ns == 0)
 		return;
+	u64 key = tau_ns | (codel_eq_ns << 32);
 	u64 snap = __sync_fetch_and_add(&last_tau_snapshot, 0);
-	if (tau_ns == snap)
+	if (key == snap)
 		return;
-	if (!__sync_bool_compare_and_swap(&last_tau_snapshot, snap, tau_ns))
+	if (!__sync_bool_compare_and_swap(&last_tau_snapshot, snap, key))
 		return;
 
 	// DERIVE EACH TIMING CONSTANT VIA k_i * tau, THEN CLAMP AS A
@@ -1430,12 +1597,11 @@ static __always_inline void apply_tau_scaling(u64 tau_ns, u64 codel_eq_ns)
 	if (v > 800000ULL) v = 800000ULL;
 	codel_target_floor_ns = v;
 
-	// THE BASE COST, TAU-DERIVED LIKE EVERY OTHER BOUND IN THE GATE. tick()
-	// APPLIES IT WHILE THE LAYER HAS WRITTEN NONE.
+	// THE BASE COST OF ANY MOVE, TAU-DERIVED LIKE EVERY OTHER BOUND IN THE GATE.
 	v = scale_tau(tau_ns, K_PHI_BASE_Q16);
 	if (v < PHI_BASE_MIN_NS) v = PHI_BASE_MIN_NS;
 	if (v > PHI_BASE_MAX_NS) v = PHI_BASE_MAX_NS;
-	phi_base_tau_ns = v;
+	phi_base_cost_ns = v;
 
 	v = scale_tau(tau_ns, K_CODEL_MAX);
 	// NO FIXED FLOOR: A FIXED 1ms FLOOR PINS codel_target_max AT 12C
@@ -1492,11 +1658,11 @@ static __always_inline void apply_tau_scaling(u64 tau_ns, u64 codel_eq_ns)
 	// THE BUTTERWORTH-OPTIMAL DAMPING POINT -- FLAT PASSBAND, MINIMIZES
 	// SETTLING TIME + INTEGRATED ABSOLUTE ERROR TRADE-OFF, AND PRODUCES
 	// ~4.3% STEP-RESPONSE OVERSHOOT PER ADAPTATION (vs 0% AT ζ = 1.0).
-	// THE SMALL OVERSHOOT IS THE EXPLORATION TERM SONTAG'S LOG-RATE
-	// CONVEXITY RESULT NAMES AS NECESSARY TO KEEP THE CONTROLLER'S
-	// OPERATING POINT ON THE CONVEX SIDE OF ITS RESPONSE CURVE -- THE
-	// OSCILLATOR PROBES THE CONVEX-RESPONSE BOUNDARY ON EACH IMPULSE
-	// INSTEAD OF PARKING SAFELY INSIDE IT. DERIVED VALUES: damp=1 -> shift=3
+	// THE TARGET PASSES ITS EQUILIBRIUM A LITTLE ON THE WAY BACK FROM AN
+	// IMPULSE AND SETTLES SOONER THAN IT DID AT THE PRIOR VALUE. A
+	// LARGER SHIFT IS A WEAKER SPRING: damp SETS HOW LONG THE RETURN
+	// TAKES, AND THE TWO SHIFTS TOGETHER HOLD ζ AT EVERY WIDTH.
+	// DERIVED VALUES: damp=1 -> shift=3
 	// (12C, FAST RESTORE), damp=5 -> shift=11 (2C, GENTLE RESTORE).
 	oscillator_spring_shift = 2 * damp + 1;
 
@@ -1515,11 +1681,11 @@ static __always_inline void apply_tau_scaling(u64 tau_ns, u64 codel_eq_ns)
 	// velocity_cap PRESERVES COUPLING TO pull_scale.
 	oscillator_velocity_cap = (s64)((u64)OSC_VELOCITY_CAP_PER_PULL * (u64)pull);
 
-	// SPILL SEARCH BUDGET. budget = K_SPILL_BUDGET / tau = lambda_2 / 2.
+	// SPILL SEARCH BUDGET. budget = K_SPILL_BUDGET / tau = sqrt(lambda_2 * N) / 2.
 	// CLAMPED TO [6, min(nr_cpu_ids - 1, MAX_AFFINITY_CANDIDATES)]. THE
 	// nr_cpu_ids - 1 RUNTIME CEILING LETS THE BUDGET COVER THE FULL
 	// TOPOLOGY ON SYSTEMS WHERE THE TABLE WIDTH ALLOWS; ON SYSTEMS LARGER
-	// THAN MAX_AFFINITY_CANDIDATES (= 64), THE COMPILE-TIME BOUND TAKES OVER.
+	// THAN MAX_AFFINITY_CANDIDATES (= 128), THE COMPILE-TIME BOUND TAKES OVER.
 	{
 		u32 b = (u32)(K_SPILL_BUDGET / tau_ns);
 		u32 ceil = (nr_cpu_ids > 1) ? (u32)(nr_cpu_ids - 1) : 1;
@@ -1530,7 +1696,7 @@ static __always_inline void apply_tau_scaling(u64 tau_ns, u64 codel_eq_ns)
 	}
 
 	// AFFINITY IDLE-SEARCH BUDGET. budget = K_AFFINITY_SEARCH / tau =
-	// lambda_2 / 4. SMALLER DIVISOR THAN SPILL BUDGET BECAUSE THE PREDICATE
+	// sqrt(lambda_2 * N) / 4. HALF THE SPILL BUDGET BECAUSE THE PREDICATE
 	// (test_and_clear_cpu_idle) IS MORE EXPENSIVE. CLAMPED TO
 	// [min(3, affinity_domain_peers), min(nr_cpu_ids - 1, MAX_AFFINITY_CANDIDATES)]
 	// -- SAME TOPOLOGY-AWARE CEILING AS THE SPILL BUDGET ABOVE, AND A FLOOR THAT
@@ -1555,58 +1721,26 @@ static __always_inline void apply_tau_scaling(u64 tau_ns, u64 codel_eq_ns)
 	if (v < 8000000ULL)  v = 8000000ULL;
 	if (v > 80000000ULL) v = 80000000ULL;
 	lag_cap_ns = v;
+	// THE LANES' LEVELLING PACE IS ONE tau AS WELL, ON THE SAME RAIL.
+	lane_level_ns = v;
 }
 
 // PREEMPT cpu's RESIDENT FOR THE WORK WAITING ON cpu's OWN QUEUE, WHEN THE
 // SEAT'S JUDGE SAYS THE WAIT HAS REACHED bound. UNPACED: THE TICK FIRES AT MOST
 // ONCE PER HZ PER CPU ALREADY. A WAIT IS 0 ON AN EMPTY QUEUE, SO AN EMPTY SEAT IS
-// NEVER KICKED. RETURNS TRUE IFF IT KICKED.
+// NEVER KICKED. THE ORDER IS THE CPU'S ONE, AND WAITS FOR ITS RESIDENT'S FIRST TARGET
+// (order_claim). RETURNS TRUE IFF IT KICKED.
 static bool pcpu_kick_owed(u32 cpu, u64 wait, u64 bound, u64 now)
 {
 	if (cpu >= MAX_CPUS)
 		return false;
 	if (!queue_act(&pcpu_qclock[cpu_slot(cpu)], wait, bound, 0, now))
 		return false;
+	if (!order_claim(cpu, now))
+		return false;
 	scx_bpf_kick_cpu(cpu, SCX_KICK_PREEMPT);
 	return true;
 }
-
-// HISTOGRAM BUCKETING: MATCHES HIST_EDGES_NS AND SLEEP_EDGES_NS IN RUST
-
-static __always_inline u32 lat_bucket(u64 lat_ns)
-{
-	if (lat_ns <= 10000) return 0;
-	if (lat_ns <= 25000) return 1;
-	if (lat_ns <= 50000) return 2;
-	if (lat_ns <= 100000) return 3;
-	if (lat_ns <= 250000) return 4;
-	if (lat_ns <= 500000) return 5;
-	if (lat_ns <= 1000000) return 6;
-	if (lat_ns <= 2000000) return 7;
-	if (lat_ns <= 5000000) return 8;
-	if (lat_ns <= 10000000) return 9;
-	if (lat_ns <= 20000000) return 10;
-	return 11;
-}
-
-static __always_inline u32 sleep_bucket(u64 sleep_ns)
-{
-	if (sleep_ns <= 1000000) return 0;
-	if (sleep_ns <= 10000000) return 1;
-	if (sleep_ns <= 100000000) return 2;
-	return 3;
-}
-
-// TRACE: FAST 4-BYTE comm CHECK, CATCHING "pandemonium" WITH NO MAP OVERHEAD.
-// THE DEFINITION IS ITSELF GATED ON TRACE_SCHED BECAUSE EVERY CALL SITE IS, AND
-// CLANG WARNS -Wunused-function OTHERWISE.
-#if TRACE_SCHED
-static __always_inline bool is_sched_task(const struct task_struct *p)
-{
-	return p->comm[0] == 'p' && p->comm[1] == 'a' &&
-	       p->comm[2] == 'n' && p->comm[3] == 'd';
-}
-#endif
 
 // EFFECTIVE WEIGHT: NICE WEIGHT TIMES A TWO-LEVEL MULTIPLIER READ FROM
 // PF_WQ_WORKER. UNITS OF 128, SO THE SHIFT DIVIDES.
@@ -1737,16 +1871,29 @@ static __always_inline u64 task_slice(const struct task_ctx *tctx,
 // AND SOJOURN RESCUE. ADMISSION-BOUNDED: PAST ONE TARGET THE SPILL TAKES A
 // NEAR SIBLING'S SEAT.
 // THE CPU IS IDLE SO IT ENTERS dispatch() IMMEDIATELY AND DRAINS.
+// THE BOUND A WAKER'S DEPARTURE IS JUDGED BY: THE LAYER'S KNOB, AND FOR A SYNC WAKE
+// WAKER_LEAVE_NS WHILE THE KNOB IS ZERO (THE BPF ARM). 0 = NOT JUDGED.
+static __always_inline u64 waker_leave_bound(bool is_sync)
+{
+	struct tuning_knobs *knobs = get_knobs();
+	u64 bound = knobs ? knobs->waker_leave_ns : 0;
+
+	return bound || !is_sync ? bound : WAKER_LEAVE_NS;
+}
+
 // THE WAKER IS LEAVING: IT BLOCKED WITHIN waker_leave_ns OF EACH OF ITS LAST
 // PAIR_OBS_MIN WAKES. eventfd AND SEMAPHORE WAKES CARRY NO WF_SYNC, BUT A WAKER
 // THAT DEMONSTRABLY BLOCKS RIGHT AFTER WAKING FREES ITS CORE THE SAME WAY, WITH
-// WHAT IT JUST PRODUCED STILL HOT THERE (research t30b). STAMPS THE WAKE FOR
-// stopping() TO JUDGE. A ZERO KNOB (THE BPF ARM) DISABLES BOTH.
-static __always_inline bool waker_leaving(void)
+// WHAT IT JUST PRODUCED STILL HOT THERE. STAMPS THE WAKE FOR
+// stopping() TO JUDGE. A ZERO KNOB (THE BPF ARM) DISABLES BOTH FOR A WAKE THAT IS
+// NOT SYNC. A SYNC WAKE IS JUDGED ON BOTH ARMS (waker_leave_bound): ITS FLAG SAYS
+// THE WAKER IS ABOUT TO BLOCK, AND ONE THAT WRITES TO ITS WORKERS AND RUNS ON
+// CARRIES IT TOO.
+static __always_inline bool waker_leaving(bool is_sync)
 {
-	struct tuning_knobs *knobs = get_knobs();
+	u64 bound = waker_leave_bound(is_sync);
 
-	if (!knobs || !knobs->waker_leave_ns)
+	if (!bound)
 		return false;
 	struct task_ctx *wc = lookup_task_ctx(bpf_get_current_task_btf());
 
@@ -1757,10 +1904,44 @@ static __always_inline bool waker_leaving(void)
 	// WAKER RAN THROUGH IT TO THIS ONE, AND THE STOP stopping() JUDGES WOULD SEE
 	// ONLY THE NEWER STAMP. frame's main WAKES render, SIMULATES 1.5ms AND STOPS
 	// ONLY AFTER ITS NEXT WAKES.
-	if (wc->woke_at && now - wc->woke_at > knobs->waker_leave_ns)
+	if (wc->woke_at && now - wc->woke_at > bound)
 		wc->leaves_after_wake = 0;
 	wc->woke_at = now;
 	return wc->leaves_after_wake >= PAIR_OBS_MIN;
+}
+
+// WHETHER A WAKEE SEATED ON cpu RUNS THERE NEXT, ONCE THE WAKER THAT RUNS THERE
+// STOPS: NOTHING STANDS ON THE SEAT, AND THE LANE IS INSIDE THE STARVATION BOUND.
+// THE SEAT IS OLDEST-FIRST, SO A WAKEE RUNS AFTER WHAT STANDS THERE, AND BEHIND AN
+// AGED SEAT IT GETS NO PAIR'S MARK, SO dispatch() SERVES THE OLDER LANE AHEAD OF
+// IT. PAST lag_cap_ns dispatch() SERVES THE LANE FIRST WHATEVER THE MARK SAYS.
+static __always_inline bool seat_next(s32 cpu, u64 now)
+{
+	u32 slot = cpu_slot((u32)cpu);
+	const struct queue_clock *lane = &lane_qclock[slot];
+
+	return !queue_wait(&pcpu_qclock[slot], now) &&
+	       queue_wait(lane, now) < lag_cap_ns &&
+	       lane_resumed_wait(lane, now) < lag_cap_ns;
+}
+
+// A RESIDENT DISPLACED BY A CUT: A REQUEUE WITHIN ONE LIVE TARGET OF A CUT ONTO ITS
+// SEAT (cut_ns, THE STAMP seat_task WRITES), WITH UNDER ONE LIVE TARGET OF SERVICE
+// SINCE ITS WAKE. NO CLASS, NO SCORE, NO AVERAGE: TWO MEASURED AGES AGAINST THE
+// LIVE TARGET.
+static __always_inline bool displaced_by_cut(const struct task_struct *p,
+					     const struct task_ctx *tctx, u64 now)
+{
+	s32 cpu = scx_bpf_task_cpu(p);
+
+	if (!tctx || (u64)cpu >= nr_cpu_ids ||
+	    cpu != (s32)bpf_get_smp_processor_id() ||
+	    tctx->wake_svc_ns >= codel_target_ns ||
+	    !bpf_cpumask_test_cpu(cpu, p->cpus_ptr))
+		return false;
+	u64 cut_ns = pcpu_qclock[cpu_slot((u32)cpu)].cut_ns;
+
+	return now >= cut_ns && now - cut_ns < codel_target_ns;
 }
 
 s32 BPF_STRUCT_OPS(pandemonium_select_cpu, struct task_struct *p,
@@ -1768,16 +1949,23 @@ s32 BPF_STRUCT_OPS(pandemonium_select_cpu, struct task_struct *p,
 {
 	bool is_idle = false;
 
-	// THE SEAT LADDER: A PARTNER'S SYNC HANDOFF TAKES THE WAKER'S CORE, THEN PHI'S
-	// R_eff WALK TAKES THE NEAREST IDLE CPU, AND ONLY WHEN THE WALK FINDS NONE
-	// DOES AN UNCONGESTED HOME HOLD THE WAKEE (warm_seat_pick, BELOW THE WALKS).
+	// THE SEAT LADDER: A PARTNER'S SYNC HANDOFF TAKES THE WAKER'S CORE, AND WITH NO
+	// CPU IDLE SO DOES A SYNC WAKE FROM A WAKER THAT BLOCKS AFTER ITS WAKES. WITH NO CPU
+	// IDLE A WAKE THAT MAY CUT TAKES ITS OWN CPU BACK FROM A TASK THAT NEVER SLEEPS
+	// (own_seat). ELSE PHI'S R_eff WALK TAKES THE NEAREST IDLE CPU, AND ONLY WHEN THE
+	// WALK FINDS NONE DOES AN UNCONGESTED HOME HOLD A PARTNER OR A TASK YET TO RUN
+	// (warm_seat_pick, BELOW THE WALKS). enqueue's TIER 0 HOLDS ANY OTHER WAKE THAT CUTS.
 	{
 		struct task_ctx *tc = lookup_task_ctx(p);
 		if (tc) {
+			bool pair;
+
 			tc->sync_wake = (wake_flags & SCX_WAKE_SYNC) ? 1 : 0;
-			tc->fanout_wake = fanout_wake(p, wake_flags) ? 1 : 0;
+			tc->fanout_wake = fanout_wake(p, wake_flags, &pair) ? 1 : 0;
+			tc->pair_wake = pair ? 1 : 0;
 			tc->wake_waker = (u32)bpf_get_current_task_btf()->pid + 1;
-			tc->wake_cpu = (u32)bpf_get_smp_processor_id() + 1;
+			tc->wake_cpu = wake_by_task()
+				? (u32)bpf_get_smp_processor_id() + 1 : 0;
 		}
 	}
 
@@ -1799,9 +1987,16 @@ s32 BPF_STRUCT_OPS(pandemonium_select_cpu, struct task_struct *p,
 	// NOTHING ELSE OF THE SYNC PATH: THE PHI REMAINDER STAYS SYNC-ONLY.
 	// A FAN-OUT WAKE NEVER TAKES THE WAKER'S SEAT: ONE PRODUCER'S WORKERS WOULD
 	// QUEUE ON ITS ONE CPU, AND ITS NEXT WAKE IS NOT THE ONE IT BLOCKS AFTER.
+	// THE SEAT COSTS THE WAKEE ITS CUT, SO IT IS TAKEN ONLY WHERE THE WAKEE RUNS
+	// NEXT (seat_next). ANYWHERE ELSE IT WAITED OUT THE LANE, AND IT CUTS INSTEAD,
+	// AS IT DOES WITH THE KNOB AT ZERO.
+	// A SYNC WAKE'S WAKER IS JUDGED BY ITS STOPS TOO (leaving), ON BOTH ARMS.
 	bool is_sync = wake_flags & SCX_WAKE_SYNC;
 	struct task_ctx *wt = lookup_task_ctx(p);
-	bool leave = !is_sync && !(wt && wt->fanout_wake) && waker_leaving();
+	bool leaving = (is_sync || !(wt && wt->fanout_wake)) &&
+		       waker_leaving(is_sync);
+	bool leave = !is_sync && leaving &&
+		     seat_next(bpf_get_smp_processor_id(), bpf_ktime_get_ns());
 	if (is_sync || leave) {
 		struct task_ctx *tctx = lookup_task_ctx(p);
 		s32 waker_cpu = bpf_get_smp_processor_id();
@@ -1824,7 +2019,22 @@ s32 BPF_STRUCT_OPS(pandemonium_select_cpu, struct task_struct *p,
 		// ON ONE DOMAIN AS ON SEVERAL: ON A MONOLITHIC L3 THERE IS NO CACHE TO
 		// BUY, BUT THE SEAT STILL SAVES THE CUT, ITS IPI AND THE RESIDENT IT
 		// WOULD DISPLACE, SINCE THE WAKER'S OWN CPU FREES IN MICROSECONDS.
-		if (is_handoff_partner(tctx) &&
+		// A SYNC HANDOFF NEEDS THE WAKER'S SIDE OF THE LEDGER TOO (pair_wake). THE
+		// FLAG SAYS THE WAKER IS ABOUT TO BLOCK AND IS SET BY THE CALL IT WAKES
+		// THROUGH, NOT BY WHAT IT DOES NEXT: ONE THAT WRITES TO ITS WORKERS IN TURN
+		// RUNS ON, EACH OF THEM READS AS ITS PARTNER, AND ONE SEATED HERE WAITS
+		// BEHIND IT UNTIL ANOTHER CPU PULLS IT OFF. A WAKER MEASURED TO LEAVE HAS
+		// SHOWN AS MUCH ITSELF.
+		// SO HAS ONE THAT WAKES SEVERAL AND BLOCKS WITHIN THE BOUND OF THE LAST
+		// (leaving), WHICH IS NO PAIR BY ITS OWN COUNT: WHERE NO CPU THE WAKEE MAY
+		// USE IS IDLE IT TAKES THE WAKER'S CPU AND RUNS THERE ONCE THE WAKER HAS
+		// BLOCKED, IN PLACE OF WAITING OUT A RESIDENT OR CUTTING ONE ON ITS OWN.
+		// THE WAKEE'S OWN LEDGER IS NOT ASKED THERE: ONE THAT SEVERAL SUCH WAKERS
+		// WAKE IN TURN, A PRODUCER COLLECTING ITS WORKERS' ANSWERS, IS NO ONE'S
+		// PARTNER AND TAKES THE CPU OF THE WORKER THAT WOKE IT ALL THE SAME.
+		if (((is_handoff_partner(tctx) &&
+		      (leave || (tctx && tctx->pair_wake))) ||
+		     (tctx && is_sync && leaving && none_idle(p, waker_cpu))) &&
 		    (u64)waker_cpu < nr_cpu_ids &&
 		    bpf_cpumask_test_cpu(waker_cpu, p->cpus_ptr)) {
 			struct tuning_knobs *knobs = get_knobs();
@@ -1834,12 +2044,18 @@ s32 BPF_STRUCT_OPS(pandemonium_select_cpu, struct task_struct *p,
 			s32 dst_cpu;
 			u64 dst_dsq = pick_pcpu_dsq_with_spill(p, waker_cpu, p->cpus_ptr,
 							       true, true, &dst_cpu);
+			// THE SPILL CAN NAME A CPU THAT WENT OFF WITHIN THE SECOND.
+			if (seat_off(p, tctx, dst_cpu, sl, 0))
+				return dst_cpu;
 			scx_bpf_dsq_insert_vtime(p, dst_dsq, sl, dl, 0);
 			qclock_arrive(tctx, dst_dsq, bpf_ktime_get_ns());
 			// THE KICK IS ASYMMETRIC AND MUST STAY THAT WAY. PREEMPT ONLY WHEN
 			// THE SPILL MOVED THE SEAT OFF THE WAKER, WHERE NO IMMINENT YIELD
-			// IS COMING. WHEN THE SEAT IS THE WAKER ITSELF, KICK_IDLE -- IT
-			// BLOCKS IN MICROSECONDS AND ITS OWN STEP 0 TAKES THE WAKEE.
+			// IS COMING, AND ONLY FOR A WAKE THAT MAY CUT (wake_cuts): ONE
+			// SEATED HERE FOR ITS WAKER'S LEAVING ALONE WAITS IN ORDER ON THE
+			// SPILL SEAT AS IT WOULD ON ANY OTHER. WHEN THE SEAT IS THE WAKER
+			// ITSELF, KICK_IDLE -- IT BLOCKS IN MICROSECONDS AND ITS OWN STEP 0
+			// TAKES THE WAKEE.
 			// MAKING THIS UNCONDITIONAL WAS TRIED AND IT COLLAPSES THE BOX. A
 			// 1:1 PAIR HOPS TENS OF THOUSANDS OF TIMES A SECOND, SO PREEMPTING
 			// THE WAKER ON EVERY HOP IS ONE IPI PER WAKE: MEASURED H=59079
@@ -1849,23 +2065,12 @@ s32 BPF_STRUCT_OPS(pandemonium_select_cpu, struct task_struct *p,
 			// IS EXACTLY THE POPULATION THAT STORMS, BECAUSE IT IS THE ONE THAT
 			// WAKES ITS PARTNER CONSTANTLY.
 			scx_bpf_kick_cpu(dst_cpu,
-				dst_cpu != waker_cpu ? SCX_KICK_PREEMPT
-						     : SCX_KICK_IDLE);
+				dst_cpu != waker_cpu && wake_cuts(tctx)
+					? SCX_KICK_PREEMPT : SCX_KICK_IDLE);
 			// THE LEAVING WAKER STILL RUNS ON THE SEAT, SO THAT SEAT IS NO
 			// IDLE HIT FOR THE REGIME LENSES TO COUNT.
-			if (tctx) {
-				tctx->dispatch_path = 0;
+			if (tctx)
 				tctx->idle_seat = leave ? 0 : 1;
-			}
-			struct pandemonium_stats *s = get_stats();
-			if (s) {
-				if (!leave)
-					s->nr_idle_hits += 1;
-				s->nr_dispatches += 1;
-				cross_domain_bump(s, XDOM_SEL_TIGHT,
-						  tctx ? tctx->last_cpu : -1,
-						  dst_cpu);
-			}
 			return dst_cpu;
 		}
 		s32 anchor = (prev_cpu >= 0 && (u64)prev_cpu < nr_cpu_ids)
@@ -1893,18 +2098,8 @@ s32 BPF_STRUCT_OPS(pandemonium_select_cpu, struct task_struct *p,
 					  wake_cuts(tctx),
 					  dst_cpu != target && wake_cuts(tctx)
 						  ? SCX_KICK_PREEMPT : SCX_KICK_IDLE, 0);
-				if (tctx) {
-					tctx->dispatch_path = 0;
+				if (tctx)
 					tctx->idle_seat = 1;
-				}
-				struct pandemonium_stats *s = get_stats();
-				if (s) {
-					s->nr_idle_hits += 1;
-					s->nr_dispatches += 1;
-					cross_domain_bump(s, XDOM_SEL_SYNC, tctx ? tctx->last_cpu : -1, dst_cpu);
-					if (dst_cpu != target)
-						s->nr_spill_kick_preempt += 1;
-				}
 				return dst_cpu;
 			}
 			// MISS: THE ANCHOR'S affinity_rank HAD NO NEAR IDLE. WHEN THE
@@ -1915,6 +2110,15 @@ s32 BPF_STRUCT_OPS(pandemonium_select_cpu, struct task_struct *p,
 			if (tctx && anchor == tctx->last_cpu)
 				last_cpu_idle_miss = true;
 		}
+	}
+
+	// NO CPU IDLE AND A TASK THAT NEVER SLEEPS ON ITS OWN: THE WAKE STAYS HOME
+	// (own_seat). RETURNED WITHOUT DISPATCHING, AS THE HOLD BELOW IS, SO enqueue SEATS
+	// IT BY THE CUT.
+	{
+		s32 own = own_seat(p, lookup_task_ctx(p));
+		if (own >= 0)
+			return own;
 	}
 
 	// WARM PLACEMENT, AHEAD OF THE dfl ANY-IDLE PICK. dfl IS TOPOLOGY-BLIND AND
@@ -1950,26 +2154,16 @@ s32 BPF_STRUCT_OPS(pandemonium_select_cpu, struct task_struct *p,
 					  wake_cuts(tctx),
 					  seat_cpu != target && wake_cuts(tctx)
 						  ? SCX_KICK_PREEMPT : SCX_KICK_IDLE, 0);
-				tctx->dispatch_path = 0;
 				tctx->idle_seat = 1;
-				struct pandemonium_stats *s = get_stats();
-				if (s) {
-					s->nr_idle_hits += 1;
-					s->nr_dispatches += 1;
-					count_l2_affinity(s, tctx, seat_cpu, p->flags & PF_WQ_WORKER);
-					cross_domain_bump(s, XDOM_SEL_NORMAL, anchor, seat_cpu);
-					if (seat_cpu != target)
-						s->nr_spill_kick_preempt += 1;
-				}
 				return seat_cpu;
 			}
 		}
 	}
 
-	// PHI FOUND NO IDLE SEAT NEAR THE ANCHOR. AN UNCONGESTED HOME HOLDS THE
-	// WAKEE: RETURN IT WITHOUT DISPATCHING, SO enqueue SEATS IT WITH A
-	// PREEMPT-PRICED KICK. THE HOLD COMES BEFORE dfl, WHICH IGNORES DISTANCE AND
-	// WOULD TRADE A WARM HOME FOR ANY IDLE CPU ON THE NODE.
+	// PHI FOUND NO IDLE SEAT NEAR THE ANCHOR. AN UNCONGESTED HOME HOLDS A PARTNER
+	// OR A TASK YET TO RUN, AHEAD OF dfl, WHICH IGNORES DISTANCE: IT IS RETURNED
+	// UNDISPATCHED AND enqueue SEATS IT WITH A PRICED KICK. runnable() CLEARS
+	// ran_since_wake AFTER THIS, SO ANY OTHER WAKE GOES ON TO dfl AND enqueue's TIER 0.
 	{
 		struct task_ctx *tc = lookup_task_ctx(p);
 		s32 hold = warm_seat_pick(p, tc, get_knobs(),
@@ -1979,7 +2173,14 @@ s32 BPF_STRUCT_OPS(pandemonium_select_cpu, struct task_struct *p,
 			return hold;
 	}
 
-	s32 cpu = scx_bpf_select_cpu_dfl(p, prev_cpu, wake_flags, &is_idle);
+	// THE WAKER'S CPU IS GIVEN AT ONE PLACE, THE PARTNER SEAT ABOVE, TO A PAIR OR BY
+	// A WAKER THAT LEAVES IT. dfl HAS A SYNC RULE OF ITS OWN: A SYNC WAKE WHOSE WAKER
+	// HAS NOTHING QUEUED TAKES THE WAKER'S CPU WHILE ANY CPU OF THE NODE IDLES, AND
+	// dfl CALLS THAT CPU IDLE.
+	// THE WAKEE WOULD BE SEATED BEHIND A WAKER THAT RUNS ON AND COUNTED AN IDLE
+	// HIT. WITHOUT THE FLAG dfl ANSWERS WHAT IT IS ASKED HERE: WHETHER A CPU IDLES.
+	s32 cpu = scx_bpf_select_cpu_dfl(p, prev_cpu, wake_flags & ~(u64)SCX_WAKE_SYNC,
+					 &is_idle);
 	s32 dst_cpu = cpu;
 
 	if (is_idle) {
@@ -2000,35 +2201,20 @@ s32 BPF_STRUCT_OPS(pandemonium_select_cpu, struct task_struct *p,
 			  dst_cpu != cpu && wake_cuts(tctx)
 				  ? SCX_KICK_PREEMPT : SCX_KICK_IDLE, 0);
 
-		if (tctx) {
-			tctx->dispatch_path = 0;
+		if (tctx)
 			tctx->idle_seat = 1;
-		}
-
-		struct pandemonium_stats *s = get_stats();
-		if (s) {
-			s->nr_idle_hits += 1;
-			s->nr_dispatches += 1;
-			if (tctx)
-				count_l2_affinity(s, tctx, dst_cpu, p->flags & PF_WQ_WORKER);
-			cross_domain_bump(s, XDOM_SEL_DFL, tctx ? tctx->last_cpu : -1, dst_cpu);
-			if (dst_cpu != cpu)
-				s->nr_spill_kick_preempt += 1;
-		}
-
-#if TRACE_SCHED
-		if (is_sched_task(p))
-			bpf_printk("PAND: select_cpu pid=%d cpu=%d", p->pid, dst_cpu);
-#endif
 	}
 
 	return dst_cpu;
 }
 
 // ENQUEUE: FOUR-TIER PLACEMENT, NO CLASS INPUT AT ANY TIER
+// AHEAD OF THEM: A WAKE WHOSE OWN CPU A TASK THAT NEVER SLEEPS HOLDS, WITH NO CPU
+//         IDLE -> THAT CPU, BY THE CUT, WITH NO SEARCH (own_seat)
 // TIER 1: IDLE CPU BY PHI'S R_eff WALK -> THAT CPU'S PER-CPU DSQ + KICK
 // TIER 0: WARM-STAY WHEN THE WALK MISSES -- AN UNCONGESTED HOME KEEPS THE
-//         TASK, NO SPILL -- THEN THE NODE-WIDE IDLE PICK FOR TIER 1
+//         TASK, NO SPILL -- THEN, FOR TIER 1, AN IDLE CPU LEFT IN ITS OWN
+//         DOMAIN AND THE NODE-WIDE IDLE PICK
 // TIER 2: WAKEUP PREEMPTION -> PER-CPU DSQ (ADMISSION-GATED) + HARD PREEMPT
 // TIER 3: FALLBACK -> THE TASK'S OWN CPU'S PER-CPU DSQ + PRICED KICK
 void BPF_STRUCT_OPS(pandemonium_enqueue, struct task_struct *p,
@@ -2039,6 +2225,10 @@ void BPF_STRUCT_OPS(pandemonium_enqueue, struct task_struct *p,
 
 	struct task_ctx *tctx = lookup_task_ctx(p);
 
+	// HANDED BACK TO THE SCHEDULER, ITS TURN IS OVER.
+	if (tctx)
+		tctx->turn_ran = 0;
+
 	struct tuning_knobs *knobs = get_knobs();
 	u64 sl = tctx ? task_slice(tctx, knobs) : 1000000;
 	u64 dl;
@@ -2046,12 +2236,19 @@ void BPF_STRUCT_OPS(pandemonium_enqueue, struct task_struct *p,
 	// CLASSIFY: WAKEUP VS RE-ENQUEUE
 	bool is_wakeup = tctx && !tctx->ran_since_wake;
 
+	// HELD TO ITS CPU. A TASK TAKEN OFF WHILE THE KERNEL BARS IT FROM MOVING COMES
+	// HERE WITH ITS WHOLE MASK STILL SHOWING, AND LINUX 6.13 ENDS THE SCHEDULER THAT
+	// SENDS IT TO ANOTHER CPU'S LOCAL DSQ. IT TAKES NO SEAT BUT ITS OWN CPU'S: NO
+	// IDLE PICK AT TIER 1, NO SPILL AT TIER 2. A WAKE OF ONE SEES A MASK OF THAT CPU
+	// ALONE, AND FROM 6.14 THE KERNEL KEEPS SUCH A TASK FROM enqueue ITSELF.
+	bool held = !is_wakeup && is_migration_disabled(p);
+
 	// THE CUT'S OWN KICK. seat_cut's PREEMPT KICK ZEROES WHATEVER IS CURRENT WHEN
 	// IT LANDS; WHEN THE SEAT RESCHEDULED FIRST, THAT IS THE WAKEE THE CUT SEATED,
 	// AND IT ARRIVES HERE A FEW MICROSECONDS INTO ITS RUN AS A REQUEUE THE LANE
 	// WOULD QUEUE BEHIND THE RESIDENT IT DISPLACED UNTIL THE NEXT TICK. IT
-	// RETURNS TO THE HEAD OF THIS CPU'S LOCAL DSQ WITH ITS SLICE, ONCE PER CUT,
-	// WITH NO KICK: A CUT, NEVER A QUEUE, SO NO QUEUE CLOCK IS TOUCHED.
+	// RETURNS TO THE BACK OF THIS CPU'S LOCAL DSQ (SCX_ENQ_HEAD READS 0) WITH ITS
+	// SLICE, ONCE PER CUT, NO KICK: A CUT, NEVER A QUEUE, SO NO QUEUE CLOCK IS TOUCHED.
 	if (tctx && !is_wakeup && tctx->cut_at) {
 		u64 since = bpf_ktime_get_ns() - tctx->cut_at;
 		bool self_kicked = since < CUT_SELF_KICK_NS &&
@@ -2064,7 +2261,7 @@ void BPF_STRUCT_OPS(pandemonium_enqueue, struct task_struct *p,
 		}
 	}
 
-	// FLOW SIGNATURE: RECORD THIS WAKEUP'S WAKER IN THE PAIR LEDGER.
+	// THE PAIR LEDGER: RECORD THIS WAKEUP'S WAKER.
 	// SCX_OPS_ALLOW_QUEUED_WAKEUP IS ON, SO A WAKE THE KERNEL QUEUES ON THE
 	// WAKEE'S CPU (ACROSS AN LLC, OR ONTO AN IDLE CPU) RUNS THIS THERE, WHERE
 	// current IS THAT CPU'S TASK. THE WAKER IS READ FROM select_cpu's STAMP. A
@@ -2076,17 +2273,36 @@ void BPF_STRUCT_OPS(pandemonium_enqueue, struct task_struct *p,
 					 ? (s32)(tctx->wake_waker - 1)
 					 : (s32)(bpf_get_current_pid_tgid() & 0xffffffff));
 
+	// HOME, WITH NO SEARCH (own_seat). THE PICK SPANS EVERY NODE AND CLAIMS WHAT IT
+	// FINDS, SO THE WAKE CUTS IN AT HOME ONLY WHERE NO CPU IT MAY USE IS IDLE ANYWHERE,
+	// AND ELSE TAKES THE ONE FOUND AT TIER 1.
+	s32 cpu = -1;
+	s32 own = is_wakeup ? own_seat(p, tctx) : -1;
+	if (own >= 0) {
+		cpu = __COMPAT_scx_bpf_pick_idle_cpu_node(p->cpus_ptr, node, 0);
+		if (cpu < 0) {
+			seat_task(p, tctx, own, -1, (u64)own, sl,
+				  task_deadline(tctx, knobs), true,
+				  SCX_KICK_PREEMPT, enq_flags);
+			return;
+		}
+	}
+
 	// TIER 1: IDLE CPU -> THAT CPU'S PER-CPU DSQ + KICK. PLACEMENT IS THE R_eff
 	// WALK, WITH NO CLASS GATE IN FRONT OF IT. find_idle_by_affinity WALKS
 	// affinity_rank IN ASCENDING R_eff, SO DISTANCE DEGRADES CONTINUOUSLY RATHER
 	// THAN FALLING OFF A CLIFF INTO AN UNORDERED NODE-WIDE PICK, AND THE BIAS IS
 	// EXPRESSED BY *WHICH* IDLE CPU WINS. affinity_search_online IS TAU-DERIVED,
 	// 3 AT 12C AND 8 AT 32C, SO THE BUDGET SCALES WITHOUT A KNOB.
-	// THE NODE-WIDE pick_idle_cpu BELOW IS THE FALLBACK WHEN THE WALK MISSES.
-	s32 cpu = -1;
-	if (tctx)
+	// WHEN THE WALK MISSES, THE REST OF THE TASK'S DOMAIN (find_idle_in_domain) AND
+	// THEN THE NODE-WIDE pick_idle_cpu ARE THE FALLBACK BELOW.
+	bool displaced = false;
+	if (own < 0 && tctx && !held)
 		cpu = find_idle_by_affinity(p, tctx->last_cpu);
 	if (cpu < 0) {
+		u64 now = bpf_ktime_get_ns();
+
+		displaced = !is_wakeup && displaced_by_cut(p, tctx, now);
 		// TIER 0 -- WARM-STAY, REACHED ONLY WHEN PHI'S WALK FOUND NO IDLE CPU.
 		// AN UNCONGESTED HOME KEEPS THE TASK, THE DUAL OF THE DISPATCH STEAL
 		// THRESHOLD, SEATED DIRECTLY ON ITS PER-CPU DSQ WITH NO SPILL: A
@@ -2098,10 +2314,15 @@ void BPF_STRUCT_OPS(pandemonium_enqueue, struct task_struct *p,
 		// ON THE NODE FIRST, AND ONLY WHEN THERE IS NONE IS IT SEATED AT TIER
 		// 2. HELD AT A BUSY HOME IT WAITS OUT THE RESIDENT WHILE ANOTHER CPU
 		// IDLES.
+		// A DISPLACED PARTNER IS HELD ONLY WHERE IT RUNS NEXT (seat_next).
+		// BEHIND OTHERS ON THE SEAT, OR A LANE PAST THE STARVATION BOUND, IT
+		// IS THE YOUNGEST CLAIM THERE AND WAITED THEM OUT, SO IT RESUMES AT
+		// TIER 3.
 		{
-			s32 hold = (is_wakeup && !wake_cuts(tctx)) ? -1
-				 : warm_seat_pick(p, tctx, knobs, is_wakeup,
-						  bpf_ktime_get_ns());
+			bool passed = is_wakeup ? !wake_cuts(tctx)
+				: displaced && !seat_next(scx_bpf_task_cpu(p), now);
+			s32 hold = passed ? -1
+				 : warm_seat_pick(p, tctx, knobs, is_wakeup, now);
 			if (hold >= 0) {
 				u64 hdl = task_deadline(tctx, knobs);
 				u64 hnow = bpf_ktime_get_ns();
@@ -2119,34 +2340,19 @@ void BPF_STRUCT_OPS(pandemonium_enqueue, struct task_struct *p,
 				// WHAT THE TASK IS OWED INSTEAD, AND A TASK THAT JUST RAN IS
 				// OWED NOTHING.
 				u64 hold_kick = requeue_kick_flag(tctx, hold, is_wakeup);
-				if (seat_task(p, tctx, hold, -1, (u64)hold, sl, hdl,
-					      is_wakeup && wake_cuts(tctx), hold_kick,
-					      enq_flags) == SEAT_CUT)
-					hold_kick = SCX_KICK_PREEMPT;
-				tctx->dispatch_path = 1;
-				struct pandemonium_stats *s = get_stats();
-				if (s) {
-					s->nr_shared += 1;
-					s->nr_dispatches += 1;
-					// COUNT THE KICK BY WHAT WAS ISSUED. A TRUTHFUL HARD
-					// COUNT IS WHAT LETS A STORM LOG DISTINGUISH A REAL IPI
-					// STORM FROM IDLE RE-ENQUEUE CHURN.
-					if (hold_kick == SCX_KICK_PREEMPT)
-						s->nr_hard_kicks += 1;
-					else if (hold_kick != KICK_NONE)
-						s->nr_soft_kicks += 1;
-					else
-						s->nr_kick_declined += 1;
-					if (is_wakeup)
-						s->nr_enq_wakeup += 1;
-					else
-						s->nr_enq_requeue += 1;
-					count_l2_affinity(s, tctx, hold, p->flags & PF_WQ_WORKER);
-				}
+				seat_task(p, tctx, hold, -1, (u64)hold, sl, hdl,
+					  is_wakeup && wake_cuts(tctx), hold_kick, enq_flags);
 				return;
 			}
 		}
-		cpu = __COMPAT_scx_bpf_pick_idle_cpu_node(p->cpus_ptr, node, 0);
+		// THE WALK'S BUDGET REACHED NO IDLE CPU. WHERE THERE IS MORE THAN ONE
+		// DOMAIN THE REST OF THE TASK'S OWN IS ASKED BEFORE THE NODE: THE
+		// NODE-WIDE PICK IGNORES DISTANCE AND SENT IT ACROSS PAST AN IDLE CPU
+		// BESIDE IT.
+		if (!held && tctx && nr_domains > 1)
+			cpu = find_idle_in_domain(p, tctx->last_cpu);
+		if (!held && cpu < 0)
+			cpu = __COMPAT_scx_bpf_pick_idle_cpu_node(p->cpus_ptr, node, 0);
 	}
 	if (cpu >= 0 && (u64)cpu < nr_cpu_ids) {
 		// SEAT THE WAKEE ON THAT CPU'S OWN PER-CPU DSQ AND KICK IT. KICK ==
@@ -2166,43 +2372,13 @@ void BPF_STRUCT_OPS(pandemonium_enqueue, struct task_struct *p,
 		// wake_cuts SAYS IT MAY, A REQUEUE BUYS IT WITH ITS OWN wait_since
 		// CLAIM. A REFUSED WAKE ON A SEAT THAT WENT BUSY HAS THAT SEAT'S
 		// TICK BEHIND IT, SO IT WAITS RATHER THAN STRANDS.
-		// DELETING THE REQUEUE PREEMPT ENTIRELY STALLS THE BOX -- IN
-		// --no-adaptive THE TICK PREEMPT NEVER FIRES, SO THIS KICK IS THE ONLY
-		// MECHANISM DISLODGING A RESIDENT. THE PRICE BOUNDS WHEN IT FIRES,
+		// THE REQUEUE PREEMPT IS THE ORDER A TASK COMING BACK BUYS WITH ITS OWN
+		// WAIT. THE TICK ORDERS ITS CPU TOO, ON BOTH ARMS, ONCE A QUEUE HAS WAITED
+		// A LIVE TARGET. THE PRICE BOUNDS WHEN THIS ONE FIRES,
 		// NEVER WHETHER.
 		u64 kick_flag = requeue_kick_flag(tctx, cpu, is_wakeup);
-		if (seat_task(p, tctx, cpu, cpu, tier1_dsq, sl, dl,
-			      is_wakeup && wake_cuts(tctx), kick_flag,
-			      enq_flags) == SEAT_CUT)
-			kick_flag = SCX_KICK_PREEMPT;
-
-		if (tctx) {
-			tctx->dispatch_path = 0;
-		}
-
-		struct pandemonium_stats *s = get_stats();
-		if (s) {
-			s->nr_shared += 1;
-			s->nr_dispatches += 1;
-			// COUNT BY THE FLAG ACTUALLY ISSUED.
-			if (kick_flag == SCX_KICK_PREEMPT)
-				s->nr_hard_kicks += 1;
-			else if (kick_flag != KICK_NONE)
-				s->nr_soft_kicks += 1;
-			else
-				s->nr_kick_declined += 1;
-			cross_domain_bump(s, XDOM_ENQ_T1, tctx ? tctx->last_cpu : -1, cpu);
-			if (is_wakeup)
-				s->nr_enq_wakeup += 1;
-			else
-				s->nr_enq_requeue += 1;
-			if (tctx)
-				count_l2_affinity(s, tctx, cpu, p->flags & PF_WQ_WORKER);
-		}
-#if TRACE_SCHED
-		if (is_sched_task(p))
-			bpf_printk("PAND: enq tier1 pid=%d cpu=%d", p->pid, cpu);
-#endif
+		seat_task(p, tctx, cpu, cpu, tier1_dsq, sl, dl,
+			  is_wakeup && wake_cuts(tctx), kick_flag, enq_flags);
 		return;
 	}
 
@@ -2214,9 +2390,10 @@ void BPF_STRUCT_OPS(pandemonium_enqueue, struct task_struct *p,
 	// DISPATCHES; STEP 1's STEAL COVERS A SIBLING LANDING.
 	//
 	// THE CLASS TEST ADMITS WAKES AND HANDOFF PARTNERS ONLY. A WAKE THAT MAY NOT
-	// CUT IS SEATED HERE LIKE ANY OTHER AND WAITS IN ORDER; A PLAIN REQUEUE
-	// FALLS PAST THIS TIER TO TIER 3, ITS OWN CPU'S LANE.
-	if (tctx && (is_wakeup || is_handoff_partner(tctx))) {
+	// CUT IS SEATED HERE LIKE ANY OTHER AND WAITS IN ORDER; A PLAIN REQUEUE, A
+	// DISPLACED PARTNER AND A TASK HELD TO ITS CPU FALL PAST THIS TIER TO TIER 3,
+	// THEIR OWN CPU'S LANE.
+	if (tctx && (is_wakeup || (is_handoff_partner(tctx) && !displaced && !held))) {
 		// WARM-ANCHOR: PREFER THE WAKEE'S OWN LAST CORE. pick_pcpu_dsq_with_spill
 		// THEN SEATS IT ON THAT cpu'S PER-CPU DSQ (WARM), A NEAR R_eff SIBLING,
 		// OR THE WARM SEAT OVER TARGET.
@@ -2233,7 +2410,6 @@ void BPF_STRUCT_OPS(pandemonium_enqueue, struct task_struct *p,
 			// RESIDENT THAT WILL NOT YIELD UNTIL ITS SLICE ENDS.
 			bool sleepless_walk = is_wakeup && !t2_cuts &&
 					      !is_migration_disabled(p);
-			bool sleepless_seat = false;
 			if (sleepless_walk) {
 				s32 hc = find_sleepless_by_affinity(p, cpu,
 								    bpf_ktime_get_ns());
@@ -2241,7 +2417,6 @@ void BPF_STRUCT_OPS(pandemonium_enqueue, struct task_struct *p,
 					t2_cpu = hc;
 					tier2_dsq = (u64)hc;
 					t2_cuts = true;
-					sleepless_seat = true;
 				}
 			}
 
@@ -2251,36 +2426,8 @@ void BPF_STRUCT_OPS(pandemonium_enqueue, struct task_struct *p,
 			// THE SPILL FIRES, AND THE HELPER TESTS THE SEAT THAT WILL
 			// ACTUALLY HOLD THE TASK.
 			u64 kick_flag = requeue_kick_flag(tctx, t2_cpu, is_wakeup);
-			bool t2_cut = seat_task(p, tctx, t2_cpu, -1, tier2_dsq, sl, dl,
-						t2_cuts, kick_flag, enq_flags) == SEAT_CUT;
-			if (t2_cut)
-				kick_flag = SCX_KICK_PREEMPT;
-			tctx->dispatch_path = 1;
-
-			struct pandemonium_stats *s = get_stats();
-			if (s) {
-				if (sleepless_seat && t2_cut)
-					s->nr_sleepless_cut += 1;
-				else if (sleepless_walk)
-					s->nr_sleepless_miss += 1;
-				s->nr_shared += 1;
-				s->nr_dispatches += 1;
-				// COUNT BY THE FLAG ACTUALLY ISSUED.
-				if (kick_flag == SCX_KICK_PREEMPT)
-					s->nr_hard_kicks += 1;
-				else if (kick_flag != KICK_NONE)
-					s->nr_soft_kicks += 1;
-				else
-					s->nr_kick_declined += 1;
-				if (is_wakeup)
-					s->nr_enq_wakeup += 1;
-				else
-					s->nr_enq_requeue += 1;
-			}
-#if TRACE_SCHED
-			if (is_sched_task(p))
-				bpf_printk("PAND: enq tier2 pid=%d cpu=%d dsq=%llu", p->pid, cpu, tier2_dsq);
-#endif
+			seat_task(p, tctx, t2_cpu, -1, tier2_dsq, sl, dl,
+				  t2_cuts, kick_flag, enq_flags);
 			return;
 		}
 	}
@@ -2295,25 +2442,22 @@ void BPF_STRUCT_OPS(pandemonium_enqueue, struct task_struct *p,
 	// KICK IS PRICED AS AT EVERY OTHER TIER: A REQUEUE ON THE CPU RUNNING THIS
 	// enqueue IS SILENT, SINCE THIS CPU REACHES dispatch() ON ITS OWN.
 	s32 tcpu = scx_bpf_task_cpu(p);
-	s32 t3_cpu = allowed_seat(p, tcpu);
+	s32 t3_cpu = held ? tcpu : allowed_seat(p, tcpu);
 	u64 t3_dsq = is_wakeup ? (u64)t3_cpu : lane_dsq((u32)t3_cpu);
 	dl = tctx ? task_deadline(tctx, knobs) : bpf_ktime_get_ns();
 
 	// THE RESUME. A RESIDENT DISPLACED BY A CUT RESUMES FROM THE HEAD OF ITS
-	// LANE. A CUT PUTS ITS WAKE ON THE SEAT'S LOCAL DSQ AND KICKS, AND THE
-	// RESIDENT, TAKEN OFF WITH ITS WORK LEFT, WENT TO THE BACK OF ITS LANE AS THE
-	// YOUNGEST CLAIM, BEHIND EVERY REQUEUE THAT HAS HAD ITS RUN AND BEHIND THE
-	// SEAT, WHICH A FORK STORM KEEPS FED. MEASURED ON PipeWire's DATA LOOP UNDER
-	// THE BURST, A PLAIN THREAD OF 48US A RUN ON A 21.3MS PERIOD: TAKEN A MEDIAN
-	// 38US IN AND BACK 2MS TO 13MS LATER, WHERE EEVDF TAKES IT THREE TIMES AS
-	// OFTEN AND HAS IT BACK IN 96US.
-	// A REQUEUE WITHIN ONE LIVE TARGET OF A CUT ONTO ITS SEAT (cut_ns, THE STAMP
-	// seat_task WRITES), WITH UNDER ONE LIVE TARGET OF SERVICE SINCE ITS WAKE, IS
-	// THAT RESIDENT, AND IT TAKES THE LANE'S HEAD: EVERY CUT STILL RUNS AHEAD OF
-	// IT, THE SEAT IS JUDGED AGAINST THE LANE AS BEFORE, AND WHEN THE LANE IS
-	// NEXT SERVED THE TASK THAT WAS INTERRUPTED RUNS ON, NOT ONE THAT HAS HAD ITS
-	// RUN. NO CLASS, NO SCORE, NO AVERAGE: TWO MEASURED AGES AGAINST THE LIVE
-	// TARGET.
+	// LANE, A HANDOFF PARTNER AS ANY OTHER. A CUT PUTS ITS WAKE ON THE SEAT'S
+	// LOCAL DSQ AND KICKS, AND THE RESIDENT, TAKEN OFF WITH ITS WORK LEFT, WENT TO
+	// THE BACK OF ITS LANE AS THE YOUNGEST CLAIM, BEHIND EVERY REQUEUE THAT HAS HAD
+	// ITS RUN AND BEHIND THE SEAT, WHICH A FORK STORM KEEPS FED. MEASURED ON
+	// PipeWire's DATA LOOP UNDER THE BURST, A PLAIN THREAD OF 48US A RUN ON A
+	// 21.3MS PERIOD: TAKEN A MEDIAN 38US IN AND BACK 2MS TO 13MS LATER, WHERE EEVDF
+	// TAKES IT THREE TIMES AS OFTEN AND HAS IT BACK IN 96US.
+	// THAT RESIDENT (displaced_by_cut) TAKES THE LANE'S HEAD: EVERY CUT STILL RUNS
+	// AHEAD OF IT, THE SEAT IS JUDGED AGAINST THE LANE AS BEFORE, AND WHEN THE LANE
+	// IS NEXT SERVED THE TASK THAT WAS INTERRUPTED RUNS ON, NOT ONE THAT HAS HAD
+	// ITS RUN.
 	// THE CUT IS READ FROM ITS STAMP AND NOT FROM THE LOCAL DSQ: THE KERNEL RUNS
 	// dispatch BEFORE IT REQUEUES THE RESIDENT, SO THE LOCAL DSQ HOLDS A
 	// SUCCESSOR AT NEARLY EVERY REQUEUE, AND A TEST ON THAT, OR NONE, RESUMES
@@ -2324,78 +2468,39 @@ void BPF_STRUCT_OPS(pandemonium_enqueue, struct task_struct *p,
 	// AGAINST 308. IT IS KEPT OUT OF THE LANE'S CLOCK AND ON THE LANE'S OWN
 	// RECORD OF ITS HEAD (resumed_n, resumed_since), SO THE CLOCK KEEPS READING
 	// THE LANE'S OWN WORK. NO KICK: THIS CPU REACHES dispatch() ON ITS OWN.
-	// THE CLOCK IS READ ONLY FOR A REQUEUE THAT PASSES THE TESTS THAT COST
-	// NOTHING, SO A WAKE AND A TASK THAT HAS HAD ITS TARGET PAY NO READ HERE.
-	if (tctx && !is_wakeup && t3_cpu == tcpu &&
-	    tcpu == (s32)bpf_get_smp_processor_id() &&
-	    tctx->wake_svc_ns < codel_target_ns && (u64)tcpu < nr_cpu_ids) {
+	if (tctx && displaced) {
 		u32 rslot = cpu_slot((u32)tcpu);
 		u64 t3_now = bpf_ktime_get_ns();
-		u64 cut_ns = pcpu_qclock[rslot].cut_ns;
+		struct queue_clock *rq = &lane_qclock[rslot];
 
-		if (t3_now >= cut_ns && t3_now - cut_ns < codel_target_ns) {
-			struct queue_clock *rq = &lane_qclock[rslot];
-
-			qclock_depart(tctx, t3_now, false);
-			scx_bpf_dsq_insert_vtime(p, t3_dsq, sl, 1, enq_flags);
-			if (__sync_fetch_and_add(&rq->resumed_n, 1) == 0)
-				rq->resumed_since = t3_now;
-			tctx->resumed = (u16)(rslot + 1);
-			tctx->dispatch_path = 2;
-			struct pandemonium_stats *rs = get_stats();
-			if (rs) {
-				rs->nr_shared += 1;
-				rs->nr_kick_declined += 1;
-				rs->nr_enq_requeue += 1;
-			}
-			return;
-		}
+		qclock_depart(tctx, t3_now, false);
+		scx_bpf_dsq_insert_vtime(p, t3_dsq, sl, 1, enq_flags);
+		if (__sync_fetch_and_add(&rq->resumed_n, 1) == 0)
+			rq->resumed_since = t3_now;
+		tctx->resumed = (u16)(rslot + 1);
+		return;
 	}
 
 	u64 kick_flag = requeue_kick_flag(tctx, t3_cpu, is_wakeup);
-	if (seat_task(p, tctx, t3_cpu, -1, t3_dsq, sl, dl,
-		      is_wakeup && wake_cuts(tctx), kick_flag,
-		      enq_flags) == SEAT_CUT)
-		kick_flag = SCX_KICK_PREEMPT;
-
-#if TRACE_SCHED
-	if (is_sched_task(p))
-		bpf_printk("PAND: enq tier3 pid=%d cpu=%d", p->pid, t3_cpu);
-#endif
-
-	if (tctx)
-		tctx->dispatch_path = is_wakeup ? 1 : 2;
-
-	struct pandemonium_stats *s = get_stats();
-	if (s) {
-		s->nr_shared += 1;
-		// COUNT THE KICK BY WHAT WAS ISSUED, NOT BY WHAT THE TASK IS.
-		if (kick_flag == SCX_KICK_PREEMPT)
-			s->nr_hard_kicks += 1;
-		else if (kick_flag != KICK_NONE)
-			s->nr_soft_kicks += 1;
-		else
-			s->nr_kick_declined += 1;
-		if (is_wakeup)
-			s->nr_enq_wakeup += 1;
-		else
-			s->nr_enq_requeue += 1;
-	}
+	seat_task(p, tctx, t3_cpu, -1, t3_dsq, sl, dl,
+		  is_wakeup && wake_cuts(tctx), kick_flag, enq_flags);
 }
 
 #define BOUND_SWEEP_BUDGET 8
 
 // UNIFIED SOJOURN BOUND SWEEP -- THE BACKSTOP UNDER THE TICK TOWER, NEVER
-// ITS REPLACEMENT. ANY CPU WHOSE PER-CPU DSQ HEAD HAS WAITED >= lag_cap_ns
-// GETS A PREEMPT KICK, NO EXEMPTION. IT RUNS FROM DISPATCH ON EVERY CPU,
-// SO A CPU WALLED OFF BY A NON-YIELDING RESIDENT IS RESCUED BY ANY OTHER
-// CPU's DISPATCH -- OFF THE HELD CPU's OWN TICK, SO NO_HZ_FULL CANNOT
-// SUPPRESS IT. THIS IS THE FREEZE FIX: THE TICK TOWER'S 5ms BAND IS THE FAST
-// PATH, THIS IS THE TICK-INDEPENDENT GUARANTEE BENEATH IT. ROTATING BUDGET
-// WINDOWS: O(1) PER DISPATCH, FLAT AS N GROWS. UNCONDITIONAL AT DISPATCH
-// ENTRY -- MEASURED: GATED ON A STEP-0 MISS, EVERY CPU's STEP 0 KEEPS
-// HITTING UNDER SATURATION AND THE ENFORCER GOES DORMANT SYSTEM-WIDE. DO NOT
-// REORDER.
+// ITS REPLACEMENT. ANY CPU WHOSE SEAT OR LANE HAS WAITED >= lag_cap_ns
+// GETS A PREEMPT KICK, NO EXEMPTION BUT AN ORDER ALREADY SENT THERE WITHIN ONE
+// TARGET AND A RESIDENT STILL OWED ITS FIRST (order_claim), ONCE THE WINDOW
+// REACHES IT. IT RUNS FROM
+// DISPATCH ON EVERY CPU, SO A CPU WALLED OFF BY A NON-YIELDING RESIDENT IS
+// RESCUED BY ANY OTHER CPU's DISPATCH -- OFF THE HELD CPU's OWN TICK, SO
+// NO_HZ_FULL CANNOT SUPPRESS IT. THE TICK's codel_target_ns BAND IS THE FAST
+// PATH, THIS IS THE TICK-INDEPENDENT ORDER BENEATH IT. THE WINDOW IS 8
+// CPUs AND MOVES ON BY ONE EACH 2^20 NS: O(1) PER DISPATCH, AND EVERY CPU IS
+// REACHED WITHIN 4.2MS AT 12C AND 59MS AT 64C. UNCONDITIONAL AT DISPATCH ENTRY
+// -- MEASURED: GATED ON A STEP-0 MISS, EVERY CPU's STEP 0 KEEPS HITTING UNDER
+// SATURATION AND THE ENFORCER GOES DORMANT SYSTEM-WIDE. DO NOT REORDER.
 static __always_inline void sweep_bound_preempt(u64 now, u32 self)
 {
 	u32 nr = nr_cpu_ids;
@@ -2408,27 +2513,40 @@ static __always_inline void sweep_bound_preempt(u64 now, u32 self)
 		if (c == self)
 			continue;
 		u64 w = queue_wait(&pcpu_qclock[cpu_slot(c)], now);
+		// A CPU THAT IS OFF TAKES NO ORDER AND SERVES NEITHER QUEUE. A TASK
+		// SEATED THERE AS IT WENT, PAST cpu_offline()'s MOVE, COMES TO THIS
+		// CPU INSTEAD.
+		if (cpu_off[cpu_slot(c)]) {
+			if (w)
+				scx_bpf_dsq_move_to_local((u64)c, 0);
+			if (queue_wait(&lane_qclock[cpu_slot(c)], now))
+				scx_bpf_dsq_move_to_local(lane_dsq(c), 0);
+			continue;
+		}
 		// THE CLOCK's OWN BOUND, BETWEEN TICKS. A HEAD THAT HAS WAITED PAST
 		// codel_target_ns ON A SEAT WHOSE RESIDENT KEEPS RUNNING WAS RESCUED
 		// ONLY BY THAT CPU's TICK BAND, SO EVERY SUCH WAIT ROUNDED UP TO A
 		// TICK. THE SEAT's JUDGE PACES THIS ACT (CoDel's CONTROL LAW, PACE ONE
-		// TARGET), SO A QUEUE THAT KEEPS STANDING IS ACTED ON FASTER AND
-		// FASTER AND ONE THAT DRAINS IS LEFT ALONE. A RESIDENT STILL OWED
-		// ITS FIRST TARGET IS NOT PREEMPTED HERE (resident_owed); THE NEXT
-		// SWEEP JUDGES THE SEAT AGAIN. lag_cap_ns STAYS THE UNPACED BACKSTOP.
+		// TARGET) AND order_barred HOLDS IT TO ONE ORDER A CPU A TARGET, SO A
+		// QUEUE THAT DRAINS IS LEFT ALONE. A RESIDENT STILL OWED
+		// ITS FIRST TARGET IS NOT PREEMPTED, HERE AS AT EVERY CHECK
+		// (order_barred); THE NEXT SWEEP JUDGES THE SEAT AGAIN. AT lag_cap_ns
+		// THE JUDGE IS UNPACED AND THE ORDER STILL WAITS ON order_claim.
 		if (pcpu_kick_owed(c, w, lag_cap_ns, now))
 			continue;
-		// THE LANE'S STARVATION BOUND, UNPACED LIKE THE SEAT'S: A REQUEUE THAT
-		// HAS WAITED lag_cap_ns BEHIND A RESIDENT THAT NEVER YIELDS IS FORCED
-		// IN, AND THE KICKED CPU'S AGED-LANE SERVE TAKES IT.
+		// THE LANE'S STARVATION BOUND, ITS JUDGE UNPACED LIKE THE SEAT'S: FOR A
+		// REQUEUE THAT HAS WAITED lag_cap_ns BEHIND A RESIDENT THAT NEVER YIELDS
+		// THE CPU IS ORDERED (order_claim), AND ITS AGED-LANE SERVE TAKES IT.
 		struct queue_clock *lq = &lane_qclock[cpu_slot(c)];
-		if (queue_act(lq, queue_wait(lq, now), lag_cap_ns, 0, now)) {
+		if (queue_act(lq, queue_wait(lq, now), lag_cap_ns, 0, now) &&
+		    order_claim(c, now)) {
 			scx_bpf_kick_cpu((s32)c, SCX_KICK_PREEMPT);
 			continue;
 		}
-		if (!resident_owed(c, now) &&
+		if (!order_barred(c, now) &&
 		    queue_act(&pcpu_qclock[cpu_slot(c)], w, codel_target_ns,
-			      codel_target_ns, now))
+			      codel_target_ns, now) &&
+		    order_claim(c, now))
 			scx_bpf_kick_cpu((s32)c, SCX_KICK_PREEMPT);
 	}
 }
@@ -2445,13 +2563,14 @@ static __always_inline void sweep_bound_preempt(u64 now, u32 self)
 // RISE WITHOUT REOPENING THIS.
 struct steal_scan_ctx {
 	u64 now;
+	u64 over;
+	u64 cross;
 	u32 base;
 	u32 my_cpu;
+	u32 dom;
 	u32 checked;
 	u32 budget;
 	s32 best_peer;
-	u32 lost;
-	u32 held;
 	bool would_idle;
 	bool lanes;
 	bool rescue;
@@ -2513,7 +2632,8 @@ static int steal_scan_step(u32 i, void *ctx_)
 			// TARGET WHILE A FAR SPLIT ADDS ~0, BEING PRICED ALREADY BY
 			// THE DISTANCE. THE SENTINEL MEANS NO HOLD.
 			// A PRICE, NOT A GATE -- STARVATION TRIPS THE LONGER SOJOURN. A PAIR
-			// SITS ON A SEAT, SO A LANE OWES NO HOLD.
+			// SITS ON A SEAT, SO A LANE OWES NO HOLD, AND A DISPLACED
+			// PARTNER AT ITS HEAD RUNS SOONER FOR THE MOVE.
 			u64 pair_hold = 0;
 			u64 pw = pair_warm_ns[cpu_slot(peer)];
 			if (!c->lanes && pw && c->now >= pw && (c->now - pw) < codel_target_ns) {
@@ -2534,10 +2654,18 @@ static int steal_scan_step(u32 i, void *ctx_)
 			// PAST THE BUSY BUDGET A LANE IS PRICED AS A BUSY THIEF PRICES IT,
 			// EVEN FOR A CPU ABOUT TO IDLE: A FAR LANE HOLDS HOGS AS WELL AS
 			// DISPLACED WORK, AND TAKING ONE THERE AT THE BASE COST MOVES HOGS
-			// ACROSS THE BOX.
+			// ACROSS THE BOX. A THIEF WITH A LANE OF ITS OWN TO SERVE (lane_level)
+			// WEIGHS THE MOVE AGAINST THAT LANE TOO: over IS WHAT IT HAS WAITED,
+			// AND THE HEAD MUST HAVE WAITED THAT MUCH LONGER.
+			// AND HOWEVER THE THIEF STANDS, A HEAD ACROSS AN L3 MUST HAVE WAITED THE
+			// CROSSING THE LAYER MEASURED AS WELL: THE TASK REFILLS ITS CACHE THERE
+			// WHOEVER TOOK IT. WITH NO READING THERE IS NO CHARGE AND NO LOOKUP.
+			u64 cross = (c->cross && cpu_domain_of((s32)peer) != c->dom)
+				  ? c->cross : 0;
 			bool far_lane = c->lanes && c->checked >= pcpu_spill_search_budget;
-			u64 rest = ((c->would_idle && !far_lane) ? 0 : price) + pair_hold;
-			if (peer_wait >= phi_base_cost_ns + rest) {
+			u64 rest = ((c->would_idle && !far_lane) ? 0 : price) + pair_hold +
+				   c->over;
+			if (peer_wait >= phi_base_cost_ns + cross + rest) {
 				// THE MOVE IS TAKEN IN THE WALK, SO A RACE LOST TO ANOTHER
 				// THIEF OR TO THE PEER'S OWN STEP 0 WALKS ON TO THE NEXT
 				// QUALIFYING PEER INSTEAD OF ENDING THE SCAN.
@@ -2546,12 +2674,6 @@ static int steal_scan_step(u32 i, void *ctx_)
 					c->rescue = c->lanes && peer_wait > codel_target_ns;
 					return 1;
 				}
-				c->lost += 1;
-			} else if (peer_wait >= phi_base_tau_ns + rest) {
-				// tau's BASE WOULD HAVE TAKEN THIS HEAD AND THE LIVE COST HELD
-				// IT: THE PRICE's REFUSAL. THE HEAD IS TAKEN ONCE IT HAS WAITED
-				// THE LIVE BOUND.
-				c->held += 1;
 			}
 		}
 		if (++c->checked >= c->budget)
@@ -2563,10 +2685,8 @@ static int steal_scan_step(u32 i, void *ctx_)
 // TERM. EVERY DISPATCH THAT SERVES ONE, ITS OWN OR A PEER'S, IS A RESCUE, AND
 // THE RESCUE RATE IS WHAT PULLS THE TARGET DOWN UNDER LOAD. A SEAT SERVED LATE
 // IS NOT ONE: THE RESCUE MEASURES THE REQUEUE CLASS'S BACKLOG.
-static __always_inline void rescue_served(struct pandemonium_stats *s)
+static __always_inline void rescue_served(void)
 {
-	if (s)
-		s->nr_rescue += 1;
 	__sync_fetch_and_add(&global_rescue_count, 1);
 }
 
@@ -2574,38 +2694,52 @@ static __always_inline void rescue_served(struct pandemonium_stats *s)
 // MOVED. BLUMOFE AND LEISERSON'S WORK STEALING (1999), ORDERED AND PRICED: SLOT
 // 0 OF affinity_rank IS THE L2 SIBLING, SLOTS 1+ THE R_eff-RANKED PEERS, CROSS-
 // DOMAIN INCLUDED, SO THE FIRST QUALIFYING PEER IS THE CLOSEST -- MIN-COST
-// FLOW. A BUSY CPU's BUDGET IS pcpu_spill_search_budget (nr_cpu_ids/2 CLAMPED
-// TO [6, MAX_AFFINITY_CANDIDATES]), MATCHING THE ENQUEUE-SIDE SPILL HELPER. A
+// FLOW. A BUSY CPU's BUDGET IS pcpu_spill_search_budget (K_SPILL_BUDGET / tau,
+// NO FEWER THAN 6), MATCHING THE ENQUEUE-SIDE SPILL HELPER. A
 // CPU ABOUT TO IDLE WALKS THE WHOLE RANK: IT IS ON NO WAKE PATH, AN EMPTY PEER
 // COSTS ONE queue_wait READ, AND AT 12C SIX SLOTS REACH ONE PEER ACROSS THE L3.
+// over IS THE WAIT OF THE THIEF'S OWN LANE WHERE IT ASKS FOR ONE (lane_level), ELSE 0.
+// A PEER OUTSIDE THE THIEF'S DOMAIN OWES phi_cross_ns ON TOP OF THE BASE COST.
 static __always_inline bool steal_from(s32 cpu, u64 now, bool would_idle,
-				       bool lanes)
+				       bool lanes, u64 over)
 {
 	u32 my_cpu = (u32)cpu;
+	u64 cross = phi_cross_ns;
 	struct steal_scan_ctx sctx = {
-		.now = now, .base = my_cpu * MAX_AFFINITY_CANDIDATES,
-		.my_cpu = my_cpu, .checked = 0,
+		.now = now, .over = over, .cross = cross,
+		.base = my_cpu * MAX_AFFINITY_CANDIDATES,
+		.my_cpu = my_cpu, .dom = cross ? cpu_domain_of(cpu) : 0, .checked = 0,
 		.budget = would_idle ? nr_cpu_ids : pcpu_spill_search_budget,
-		.best_peer = -1, .lost = 0, .held = 0,
+		.best_peer = -1,
 		.would_idle = would_idle, .lanes = lanes, .rescue = false,
 	};
 	bpf_loop(MAX_AFFINITY_CANDIDATES, steal_scan_step, &sctx, 0);
-	if (!sctx.lost && !sctx.held && sctx.best_peer < 0)
+	if (sctx.best_peer < 0)
 		return false;
-	struct pandemonium_stats *s = get_stats();
-	if (s) {
-		s->nr_steal_lost += sctx.lost;
-		s->nr_steal_base_held += sctx.held;
-		if (sctx.best_peer >= 0) {
-			s->nr_dispatches += 1;
-			s->nr_steal += 1;
-			// STEAL: task's home is best_peer, now consumed by `cpu`.
-			cross_domain_bump(s, XDOM_STEAL, sctx.best_peer, cpu);
-		}
-	}
 	if (sctx.rescue)
-		rescue_served(s);
-	return sctx.best_peer >= 0;
+		rescue_served();
+	return true;
+}
+
+// THE LANES LEVELLED. dispatch SERVES ITS OWN LANE AHEAD OF A PEER'S, SO ONCE
+// EVERY LANE HELD A WAITER NO MOVE BETWEEN TWO OF THEM WAS EVER PRICED: FIVE TASKS
+// THAT NEVER SLEEP ON TWO CPUS STAYED THREE AND TWO, A THIRD OF A CPU EACH FOR THE
+// THREE AND HALF EACH FOR THE TWO. A CPU ABOUT TO SERVE ITS OWN LANE ASKS ITS
+// PEERS' LANES FIRST, ON THE STEAL'S WALK AND AT ITS PRICES, WITH ITS OWN LANE'S
+// WAIT ADDED TO THE BAR: A PEER'S HEAD THAT HAS WAITED LONGER THAN THAT BY MORE
+// THAN THE MOVE COSTS RUNS HERE NOW, AND THE OWN LANE IS SERVED NEXT. ONE ASK A
+// CPU PER lane_level_ns, WHETHER OR NOT IT MOVES A TASK: THE PACE KEEPS A TASK
+// FROM CROSSING BACK AND FORTH EVERY TURN, AND THE WALK OFF EVERY DISPATCH. THE
+// STAMP IS THE LANE CLOCK'S, ON THE LINE dispatch HAS READ.
+static __always_inline bool lane_level(s32 cpu, u64 now, u64 own_wait)
+{
+	struct queue_clock *lq = &lane_qclock[cpu_slot((u32)cpu)];
+	u64 last = lq->levelled_ns;
+
+	if (!own_wait || (now >= last && now - last < lane_level_ns))
+		return false;
+	lq->levelled_ns = now;
+	return steal_from(cpu, now, false, true, own_wait);
 }
 
 // DISPATCH: CPU IS IDLE AND NEEDS WORK. EVERY RUNNABLE TASK WAITS ON ONE CPU'S
@@ -2616,6 +2750,8 @@ static __always_inline bool steal_from(s32 cpu, u64 now, bool would_idle,
 //   1. STEAL A PEER'S SEAT
 //   2. OWN LANE
 //   3. STEAL A PEER'S LANE
+//   WHERE THE OWN LANE IS SERVED, A PEER'S OLDER LANE GOES AHEAD OF IT ONCE A
+//   tau (lane_level)
 //   KEEP_RUNNING IF PREV STILL WANTS CPU AND NOTHING QUEUED
 // ONE TASK INTO THE LOCAL DSQ PER DISPATCH. THE KERNEL RUNS A LOCAL TASK
 // WITHOUT CALLING dispatch(), SO A SECOND TASK MOVED HERE WOULD WAIT OUT THE
@@ -2623,7 +2759,6 @@ static __always_inline bool steal_from(s32 cpu, u64 now, bool would_idle,
 // ON THIS CPU AFTER IT, WHERE NO DECISION CAN READ THAT WAIT.
 void BPF_STRUCT_OPS(pandemonium_dispatch, s32 cpu, struct task_struct *prev)
 {
-	struct pandemonium_stats *s;
 	u64 now = bpf_ktime_get_ns();
 
 	// UNIFIED BOUND, FIRST: RESCUE ANY CPU WHOSE PER-CPU DSQ HEAD HAS WAITED
@@ -2643,8 +2778,8 @@ void BPF_STRUCT_OPS(pandemonium_dispatch, s32 cpu, struct task_struct *prev)
 	// STARVED THERE. THE SERVE IS A RESCUE.
 	// A CPU CARRYING A LIVE HANDOFF PAIR -- A PARTNER SEATED ON IT WITHIN ONE
 	// LIVE TARGET -- SERVES ITS SEAT FIRST, SO THE PARTNER THE TIGHT SEAT JUST
-	// PUT THERE IS NOT PASSED FOR A REQUEUE. PAST lag_cap_ns THE LANE IS SERVED
-	// ANYWAY, SO THE STARVATION BOUND STANDS.
+	// PUT THERE IS NOT PASSED FOR A REQUEUE. PAST lag_cap_ns THE PAIR HOLDS THE
+	// LANE BACK NO LONGER: IT IS JUDGED AGAINST THE SEAT AS ANY AGED LANE IS.
 	u64 lane_wait = queue_wait(&lane_qclock[slot], now);
 	// A RESUMED TASK AT THE LANE'S HEAD IS OUTSIDE THE LANE'S CLOCK, SO THE
 	// LANE IS AS OLD AS THE OLDER OF THE TWO.
@@ -2654,23 +2789,20 @@ void BPF_STRUCT_OPS(pandemonium_dispatch, s32 cpu, struct task_struct *prev)
 	u64 pw = pair_warm_ns[slot];
 	bool pair_live = pw && now >= pw && now - pw < codel_target_ns &&
 			 lane_wait < lag_cap_ns;
-	if (!pair_live && lane_wait > codel_target_ns &&
-	    lane_wait > queue_wait(&pcpu_qclock[slot], now) &&
-	    scx_bpf_dsq_move_to_local(lane_dsq((u32)cpu), 0)) {
-		s = get_stats();
-		if (s)
-			s->nr_dispatches += 1;
-		rescue_served(s);
+	bool aged = !pair_live && lane_wait > codel_target_ns &&
+		    lane_wait > queue_wait(&pcpu_qclock[slot], now);
+	// A PEER'S LANE THAT HAS WAITED LONGER THAN THIS ONE BY MORE THAN THE MOVE
+	// COSTS TAKES THE AGED LANE'S TURN (lane_level), AND THE OWN LANE THE NEXT.
+	if (aged && lane_level(cpu, now, lane_wait))
+		return;
+	if (aged && scx_bpf_dsq_move_to_local(lane_dsq((u32)cpu), 0)) {
+		rescue_served();
 		return;
 	}
 
 	// STEP 0: OWN SEAT -- HIGHEST PRIORITY, CACHE-HOT.
-	if (scx_bpf_dsq_move_to_local((u64)cpu, 0)) {
-		s = get_stats();
-		if (s)
-			s->nr_dispatches += 1;
+	if (scx_bpf_dsq_move_to_local((u64)cpu, 0))
 		return;
-	}
 
 	// A CPU WITH NO prev TO KEEP -- IT BLOCKED, IS EXITING OR NEVER WAS -- IS
 	// ABOUT TO IDLE.
@@ -2693,19 +2825,19 @@ void BPF_STRUCT_OPS(pandemonium_dispatch, s32 cpu, struct task_struct *prev)
 
 	// STEP 1: A PEER'S SEAT. A WAKE WAITING ELSEWHERE COMES BEFORE THIS CPU'S
 	// OWN REQUEUES, AS THE SEAT COMES BEFORE THE LANE.
-	if (scan && steal_from(cpu, now, would_idle, false))
+	if (scan && steal_from(cpu, now, would_idle, false, 0))
 		return;
 
-	// STEP 2: OWN LANE, WHATEVER ITS AGE -- THIS CPU'S OWN REQUEUES, WARM.
-	if (scx_bpf_dsq_move_to_local(lane_dsq((u32)cpu), 0)) {
-		s = get_stats();
-		if (s)
-			s->nr_dispatches += 1;
+	// STEP 2: OWN LANE, WHATEVER ITS AGE -- THIS CPU'S OWN REQUEUES, WARM. A
+	// PEER'S LANE THAT HAS WAITED LONGER BY MORE THAN THE MOVE COSTS GOES AHEAD
+	// OF IT (lane_level).
+	if (lane_level(cpu, now, lane_wait))
 		return;
-	}
+	if (scx_bpf_dsq_move_to_local(lane_dsq((u32)cpu), 0))
+		return;
 
 	// STEP 3: A PEER'S LANE, AT THE SAME PRICES.
-	if (scan && steal_from(cpu, now, would_idle, true))
+	if (scan && steal_from(cpu, now, would_idle, true, 0))
 		return;
 
 	// NOTHING QUEUED OR STEALABLE -- KEEP PREV RUNNING IF POSSIBLE
@@ -2716,24 +2848,19 @@ void BPF_STRUCT_OPS(pandemonium_dispatch, s32 cpu, struct task_struct *prev)
 		scx_bpf_task_set_slice(prev,
 			tctx ? task_slice(tctx, knobs)
 			     : (knobs ? knobs->slice_ns : 1000000));
-		s = get_stats();
-		if (s) {
-			s->nr_keep_running += 1;
-			s->nr_dispatches += 1;
-		}
 	}
 }
 
-// RUNNABLE: TASK WAKES UP -- PAIR LEDGER AND WAKE-EDGE UNPARK
+// RUNNABLE: TASK WAKES UP -- WAKE STAMP AND WAKE-EDGE UNPARK
 void BPF_STRUCT_OPS(pandemonium_runnable, struct task_struct *p,
 		    u64 enq_flags)
 {
 	// WAKE-EDGE DETECTOR: A WAKEE ARRIVING INTO A PARKED CONTROLLER IS THE
 	// DISTURBANCE THE DETECTOR MUST CATCH ON THE WAKE PATH. UN-PARK HERE, BEFORE
-	// ANY DISPATCH PRICES AGAINST codel_target_ns, AND KICK CPU 0 SO THE FULL
-	// RECOMPUTE RUNS THIS BEAT RATHER THAN WAITING FOR A CPU-0 TICK THAT MAY
-	// NEVER FIRE UNDER TICKLESS IDLE. GATED ON osc_env_parked, WHICH IS A
-	// PREDICTED-NOT-TAKEN BRANCH UNDER LOAD.
+	// ANY DISPATCH PRICES AGAINST codel_target_ns, AND KICK CPU 0: THE FULL
+	// RECOMPUTE RUNS IN ITS TICK, WHICH TICKLESS IDLE STOPS. THE KICK IS A
+	// PREEMPT, SO IT ALSO ENDS THE TURN OF WHATEVER RUNS THERE. GATED ON
+	// osc_env_parked, A PREDICTED-NOT-TAKEN BRANCH UNDER LOAD.
 	if (osc_env_parked) {
 		osc_env_unpark();
 		if (bpf_get_smp_processor_id() != 0)
@@ -2748,8 +2875,8 @@ void BPF_STRUCT_OPS(pandemonium_runnable, struct task_struct *p,
 	tctx->ran_since_wake = false;
 	tctx->wake_svc_ns = 0;
 
-	// last_woke_at HAS ONE JOB: WAKE LATENCY. STAMPED HERE, READ AND CLEARED IN
-	// running(). NOTHING ELSE READS IT.
+	// last_woke_at SAYS THAT THE NEXT RUN ENDS A WAKE, AND WHEN THE WAKE CAME.
+	// STAMPED HERE, READ AND CLEARED IN running(). NOTHING ELSE READS IT.
 	tctx->last_woke_at = now;
 
 	// TIER IS TWO DECLARATIONS, STATED DIRECTLY RATHER THAN SCORED:
@@ -2760,13 +2887,9 @@ void BPF_STRUCT_OPS(pandemonium_runnable, struct task_struct *p,
 	// SCHED_BATCH AND SCHED_IDLE, SO AN RT TASK NEVER REACHES THESE OPS.
 }
 
-// RUNNING: TASK STARTS EXECUTING -- RECORD WAKE LATENCY, SET RAN-SINCE-WAKE
+// RUNNING: TASK STARTS EXECUTING -- RECORD ITS WAIT, SET RAN-SINCE-WAKE
 void BPF_STRUCT_OPS(pandemonium_running, struct task_struct *p)
 {
-#if TRACE_SCHED
-	if (is_sched_task(p))
-		bpf_printk("PAND: running pid=%d cpu=%d", p->pid, bpf_get_smp_processor_id());
-#endif
 	struct task_ctx *tctx = lookup_task_ctx(p);
 	if (!tctx) {
 		struct tuning_knobs *knobs = get_knobs();
@@ -2778,12 +2901,11 @@ void BPF_STRUCT_OPS(pandemonium_running, struct task_struct *p)
 
 	u64 now = bpf_ktime_get_ns();
 
-#ifndef PAND_NO_RQ_DEPTH
 	// THE QUEUE CLOCK AND THE ARRIVAL COUNT INTO THE QUEUE RING. THE WAIT THIS
 	// RUN ENDS RUNS FROM THE TASK'S FIRST INSERT AFTER ITS LAST RUN, OR FROM
 	// ITS WAKE WHEN IT WAS SEATED WITHOUT ONE (THE IDLE FAST PATH). A RUN THAT
 	// ENDS A WAKE IS AN ARRIVAL, AND ONE select_cpu SEATED ON AN IDLE CPU IS AN
-	// IDLE HIT. FOUR ADDS AND A MINIMUM ON A SLOT THIS CPU OWNS.
+	// IDLE HIT. FOUR ADDS, A MINIMUM AND A MAXIMUM ON A SLOT THIS CPU OWNS.
 	{
 		u32 zero = 0;
 		struct depth_slot *sl = depth_slot_now(bpf_map_lookup_elem(&depth_ring, &zero), now);
@@ -2803,35 +2925,28 @@ void BPF_STRUCT_OPS(pandemonium_running, struct task_struct *p)
 			sl->wait_us += wait_us < room ? wait_us : room;
 			if (sl->runs == 1 || w32 < sl->min_wait_us)
 				sl->min_wait_us = w32;
-		}
-
-		// THE FLOW ROW: A WAKE COUNTS FROM ITS WAKER'S CPU, A RUN AWAY FROM
-		// THE LAST ONE FROM THAT CPU. last_cpu STILL HOLDS THE PREVIOUS RUN'S
-		// CPU HERE; stopping() MOVES IT.
-		struct flow_row *fr = bpf_map_lookup_elem(&flow_rows, &zero);
-
-		if (fr) {
-			u32 here = bpf_get_smp_processor_id();
-
-			if (tctx->last_woke_at && tctx->wake_cpu)
-				fr->wake[(tctx->wake_cpu - 1) & (MAX_CPUS - 1)]++;
-			if (tctx->last_cpu >= 0 && (u32)tctx->last_cpu != here)
-				fr->mig[(u32)tctx->last_cpu & (MAX_CPUS - 1)]++;
+			if (w32 > sl->max_wait_us)
+				sl->max_wait_us = w32;
 		}
 	}
-#endif
 
-	run_start_ns[cpu_slot(bpf_get_smp_processor_id())] = now;
+	// A TURN BEGINS WHERE THE TASK COMES IN OFF A QUEUE OR A WAKE. ONE A HIGHER
+	// CLASS TOOK THE CPU FROM, OR ONE TAKEN OFF AND PUT BACK FOR A CHANGE OF ITS
+	// POLICY, ITS NICE OR ITS CPUS, RUNS ON IN THE TURN IT HAD, BEGUN turn_ran
+	// BEFORE NOW (stopping()).
+	run_start_ns[cpu_slot(bpf_get_smp_processor_id())] = now - tctx->turn_ran;
 	resident_sleepless[cpu_slot(bpf_get_smp_processor_id())] =
 		tctx->sleepless_runs >= SLEEPLESS_CONFIRM;
 	tctx->run_exec_at = p->se.sum_exec_runtime;   // service base, see stopping()
 	tctx->ran_since_wake = true;   // is_wakeup = !ran_since_wake
 	tctx->sync_wake = 0;
 	tctx->fanout_wake = 0;
+	tctx->pair_wake = 0;
 	// THE STINT THIS RUN STARTS IS PRICED BY WHERE ITS WAKE CAME FROM: ANOTHER
-	// CPU IN THE WAKER's L3 (1) OR ACROSS IT (2). research t14 HOLDS OUT A WAKE
+	// CPU IN THE WAKER's L3 (1) OR ACROSS IT (2). THE LEDGER HOLDS OUT A WAKE
 	// ON THE WAKER's OWN CPU, ONE FROM IDLE (THE WAKER IS PID 0, wake_waker 1)
-	// AND A KTHREAD's RUN, AND THOSE SKIP BOTH DOMAIN LOOKUPS.
+	// AND A KTHREAD's RUN; ONE AN INTERRUPT ISSUED HAS NO WAKER (wake_cpu 0). ALL
+	// OF THOSE SKIP BOTH DOMAIN LOOKUPS.
 	tctx->wake_class = 0;
 	if (tctx->last_woke_at && tctx->wake_cpu && tctx->wake_waker > 1 &&
 	    !(p->flags & PF_KTHREAD)) {
@@ -2848,51 +2963,9 @@ void BPF_STRUCT_OPS(pandemonium_running, struct task_struct *p)
 	qclock_depart(tctx, now, true);   // LEFT ITS QUEUE TO RUN -- A SOJOURN
 	tctx->wait_since = 0;          // WAIT ENDED -- RELEASE THE SOJOURN CLAIM
 
-	// WAKEUP-TO-RUN LATENCY
-	// ONLY RECORD ONCE PER WAKEUP: CLEAR last_woke_at AFTER RECORDING.
-	if (tctx->last_woke_at && now > tctx->last_woke_at) {
-		u64 wake_lat = now - tctx->last_woke_at;
-		u8 path = tctx->dispatch_path;
-
-		// SLEEP DURATION: TIME BETWEEN quiescent() AND runnable()
-		u64 sleep_dur = 0;
-		if (tctx->sleep_start_ns > 0 &&
-		    tctx->last_woke_at > tctx->sleep_start_ns) {
-			sleep_dur = tctx->last_woke_at - tctx->sleep_start_ns;
-			tctx->sleep_start_ns = 0;
-		}
-
+	// A WAKE IS READ ONCE, BY THE RUN THAT ENDS IT: ITS STAMP CLEARS HERE.
+	if (tctx->last_woke_at && now > tctx->last_woke_at)
 		tctx->last_woke_at = 0;
-
-		struct pandemonium_stats *s = get_stats();
-		if (s) {
-			s->wake_lat_samples += 1;
-			s->wake_lat_sum += wake_lat;
-
-			if (path == 0) {
-				s->wake_lat_idle_sum += wake_lat;
-				s->wake_lat_idle_cnt += 1;
-			} else if (path == 1) {
-				s->wake_lat_kick_sum += wake_lat;
-				s->wake_lat_kick_cnt += 1;
-			}
-		}
-
-		// HISTOGRAM: BPF-SIDE LATENCY BUCKETING (NO RING BUFFER)
-		u32 tier_idx = (p->flags & PF_WQ_WORKER) ? 1 : 0;
-		u32 bucket = lat_bucket(wake_lat);
-		u32 hist_key = tier_idx * 12 + bucket;
-		u64 *hist_val = bpf_map_lookup_elem(&wake_lat_hist, &hist_key);
-		if (hist_val)
-			*hist_val += 1;
-
-		if (sleep_dur > 0) {
-			u32 sbucket = sleep_bucket(sleep_dur);
-			u64 *sval = bpf_map_lookup_elem(&sleep_hist, &sbucket);
-			if (sval)
-				*sval += 1;
-		}
-	}
 
 	struct tuning_knobs *knobs = get_knobs();
 	scx_bpf_task_set_slice(p, task_slice(tctx, knobs));
@@ -2924,11 +2997,11 @@ void BPF_STRUCT_OPS(pandemonium_stopping, struct task_struct *p,
 	// WOKE MUST NOT READ AS A WAKER THAT LEAVES (MEASURED: COUNTING PREEMPTIONS
 	// SEATED THE LATENCY PROBE BEHIND THE STRESS WORKERS, 8C LATENCY P99 2,268US).
 	if (tctx->woke_at) {
-		struct tuning_knobs *lk = get_knobs();
-		u64 bound = lk ? lk->waker_leave_ns : 0;
+		// A STAMP STANDS ONLY WHERE A BOUND DID: THE KNOB's, OR A SYNC WAKE's OWN.
+		u64 bound = waker_leave_bound(true);
 		u64 since = bpf_ktime_get_ns() - tctx->woke_at;
 
-		if (bound && since <= bound && !runnable) {
+		if (since <= bound && !runnable) {
 			if (tctx->leaves_after_wake < PAIR_OBS_CAP)
 				tctx->leaves_after_wake += 1;
 		} else {
@@ -2941,8 +3014,9 @@ void BPF_STRUCT_OPS(pandemonium_stopping, struct task_struct *p,
 	tctx->last_cpu = bpf_get_smp_processor_id();
 	// STABLE HOME: PIN ONCE TO THE FIRST CPU WE RUN ON; NEVER CHASE last_cpu
 	// (REWRITTEN EVERY STOP -> THE MIGRATION-STORM ROOT). RE-HOME ONLY IF THE OLD
-	// HOME WENT INVALID (HOTPLUG / AFFINITY CHANGE) SO WE NEVER STRAND THE TASK.
+	// HOME LEFT THE TASK'S MASK OR WENT OFF, SO WE NEVER STRAND IT.
 	if (tctx->home_cpu < 0 || (u32)tctx->home_cpu >= nr_cpu_ids ||
+	    cpu_off[cpu_slot((u32)tctx->home_cpu)] ||
 	    !bpf_cpumask_test_cpu(tctx->home_cpu, p->cpus_ptr))
 		tctx->home_cpu = tctx->last_cpu;
 
@@ -2956,6 +3030,20 @@ void BPF_STRUCT_OPS(pandemonium_stopping, struct task_struct *p,
 		? p->se.sum_exec_runtime - tctx->run_exec_at : 0;
 	tctx->wake_svc_ns += svc;
 
+	// A TASK A HIGHER CLASS TAKES THE CPU FROM STOPS RUNNABLE WITH ITS SLICE LEFT,
+	// AND THE KERNEL HOLDS IT AT THE HEAD OF THE CPU's OWN QUEUE TO RUN ON. IT
+	// KEEPS WHAT ITS TURN HAS RUN, SO ITS FIRST TARGET IS COUNTED ACROSS THE
+	// BORROW (resident_owed). BEGUN AGAIN AT EACH RETURN, A RESIDENT BORROWED FROM
+	// MORE OFTEN THAN ONCE A TARGET WAS OWED ITS FIRST FOR GOOD AND NO CLOCK
+	// ORDERED IT OFF: PINNED TASKS BEHIND IT WAITED SECONDS, AND LINUX 7.3 THREW
+	// THE SCHEDULER OUT. A RUNNING TASK WHOSE POLICY, NICE OR CPUS CHANGE IS TAKEN
+	// OFF AND PUT STRAIGHT BACK, NOT RUNNABLE IN BETWEEN, AND KEEPS ITS TURN THE
+	// SAME WAY: ONE THAT CHANGED ITS OWN POLICY EVERY 150 US WAS OWED ITS FIRST
+	// TARGET FOR GOOD. A STOP WITH THE SLICE SPENT ENDS THE TURN, AS DO A SLEEP
+	// (quiescent) AND A RETURN TO THE SCHEDULER (enqueue).
+	u64 ran = p->scx.slice ? tctx->turn_ran + svc : 0;
+	tctx->turn_ran = ran < 0xFFFFFFFFULL ? (u32)ran : 0xFFFFFFFFU;
+
 	// SERVICE LEDGER: A RUN THAT CONSUMED A FULL TARGET ADVANCES THE COUNT, ANY
 	// SHORTER RUN CLEARS IT. SATURATES SO A LONG HOG CANNOT BANK UNBOUNDED CREDIT.
 	if (svc >= codel_target_ns) {
@@ -2968,7 +3056,7 @@ void BPF_STRUCT_OPS(pandemonium_stopping, struct task_struct *p,
 	// THE REFILL LEDGER. A RUN THAT ENDED A CLASSED WAKE APPENDS ITS TASK, ITS
 	// CLASS AND THE SERVICE IT RENDERED TO THIS CPU's RING IN ONE 64-BIT STORE,
 	// SO A READER RACING IT NEVER SEES HALF A RECORD. NOTHING IS ESTIMATED HERE:
-	// THE LAYER PAIRS THE RECORDS PER TASK (research t14).
+	// THE LAYER PAIRS THE RECORDS PER TASK.
 	if (tctx->wake_class) {
 		u32 zero = 0;
 		struct refill_ring *rr = bpf_map_lookup_elem(&refill_ring, &zero);
@@ -2994,11 +3082,12 @@ void BPF_STRUCT_OPS(pandemonium_stopping, struct task_struct *p,
 //    PREEMPTED, PACED BY THE SEAT'S JUDGE.
 void BPF_STRUCT_OPS(pandemonium_tick, struct task_struct *p)
 {
-	struct pandemonium_stats *s = get_stats();
 	struct tuning_knobs *knobs = get_knobs();
 
-	// TAU-SCALING: RE-DERIVE THE TIMING STATICS IF RUST WROTE A NEW
-	// topology_tau_ns, AT INITIAL DETECT OR ON HOTPLUG. NOT GATED TO CPU 0 --
+	irq_ctx_learn();
+
+	// TAU-SCALING: RE-DERIVE THE TIMING STATICS IF RUST WROTE A NEW tau OR A NEW
+	// EQUILIBRIUM, AT INITIAL DETECT OR ON HOTPLUG. NOT GATED TO CPU 0 --
 	// A CPU-0 GATE LEAVES EVERY tau-DERIVED STATIC AT ITS 12C FALLBACK UNTIL THE
 	// FIRST CPU-0 TICK. IDEMPOTENT UNDER NO CHANGE, AND THE last_tau_snapshot CAS
 	// MAKES CONCURRENT CALLS SAFE: FIRST NON-ZERO CALL WINS, THE REST
@@ -3006,21 +3095,18 @@ void BPF_STRUCT_OPS(pandemonium_tick, struct task_struct *p)
 	apply_tau_scaling(knobs ? knobs->topology_tau_ns : 0,
 	                  knobs ? knobs->codel_eq_ns : 0);
 
-	// THE APPLIED BASE COST: THE REFILL THE LAYER MEASURED ONCE IT HAS WRITTEN
-	// ONE, ON intf.h's RAIL, ELSE tau's, SO A 0 WRITTEN AFTER A VALUE (A HOTPLUG's
-	// BASE SET, A SPAN WITHOUT A READING) RESTORES tau's. STORED ONLY ON A
-	// CHANGE: EVERY STEAL AND SPILL READS THE LINE.
+	// THE CROSSING THE LAYER MEASURED, ON intf.h's RAIL. A 0 WRITTEN AFTER A VALUE
+	// (A HOTPLUG's BASE SET, A SPAN WITHOUT A READING) CHARGES NONE. STORED ONLY
+	// ON A CHANGE: EVERY STEAL WALK READS THE LINE.
 	{
 		u64 v = knobs ? knobs->phi_base_ns : 0;
 
-		if (!v)
-			v = phi_base_tau_ns;
-		else if (v < PHI_BASE_MIN_NS)
+		if (v && v < PHI_BASE_MIN_NS)
 			v = PHI_BASE_MIN_NS;
 		else if (v > PHI_BASE_MAX_NS)
 			v = PHI_BASE_MAX_NS;
-		if (v != phi_base_cost_ns)
-			phi_base_cost_ns = v;
+		if (v != phi_cross_ns)
+			phi_cross_ns = v;
 	}
 
 	// PER-CPU RUNNABLE DEPTH SAMPLE, SEAT, LANE AND LOCAL DSQ, INTO THE QUEUE
@@ -3029,9 +3115,6 @@ void BPF_STRUCT_OPS(pandemonium_tick, struct task_struct *p)
 	// LOOKUP AND A DIVIDE PER TICK PER CPU, ALL THIS CPU'S OWN. THE TICK FIRES
 	// ONLY WHILE A sched_ext TASK RUNS, SO ticks PER BUCKET IS ALSO HOW BUSY
 	// THE CPU WAS.
-	// BUILD WITH -DPAND_NO_RQ_DEPTH TO COMPILE THE SAMPLE OUT AND A/B ITS COST
-	// AGAINST THE --no-adaptive ARM, WHICH RUNS NO RUST LOOP.
-#ifndef PAND_NO_RQ_DEPTH
 	{
 		u32 zero = 0;
 		struct depth_ring *r = bpf_map_lookup_elem(&depth_ring, &zero);
@@ -3054,10 +3137,9 @@ void BPF_STRUCT_OPS(pandemonium_tick, struct task_struct *p)
 			r->domain = dom;
 		}
 	}
-#endif
 
-	// STALL DECISION AND HARD STARVATION RESCUE. NO BURST DETECTOR. NO FLAGS.
-	// OSCILLATOR UPDATE STAYS GATED TO CPU 0 -- SINGLE-WRITER TO VELOCITY
+	// THE OSCILLATOR's UPDATE, WHICH MOVES codel_target_ns.
+	// IT STAYS GATED TO CPU 0 -- SINGLE-WRITER TO VELOCITY
 	// AND POSITION FIELDS, NO NEED FOR CAS IN THE INTEGRATION LOOP.
 	if (bpf_get_smp_processor_id() == 0) {
 		// DAMPED HARMONIC OSCILLATOR (FULL FORM):
@@ -3066,12 +3148,12 @@ void BPF_STRUCT_OPS(pandemonium_tick, struct task_struct *p)
 		// 2γẋ: DAMPING (v >> damping_shift)
 		// ω₀²(x - c_eq): SPRING (RESTORING TOWARD R_eff EQUILIBRIUM)
 		// BUTTERWORTH-OPTIMAL DAMPING (ζ ≈ 0.707) VIA
-		// spring_shift = 2*damping_shift + 1. ~4.3% STEP-RESPONSE
-		// OVERSHOOT PER IMPULSE KEEPS THE CONTROLLER PROBING THE
-		// CONVEX-RESPONSE BOUNDARY INSTEAD OF PARKING INSIDE IT
-		// (SONTAG'S LOGARITHMIC-RATE CONVEXITY).
-		// 2C (THIN): FAST RESTORE, LARGE SPRING SHIFT WINDOW.
-		// 12C (DENSE): GENTLE RESTORE, TARGET TRACKS STALL POINT.
+		// spring_shift = 2*damping_shift + 1: ~4.3% STEP-RESPONSE
+		// OVERSHOOT ON THE RETURN FROM AN IMPULSE. A LARGER SHIFT
+		// IS A WEAKER SPRING, SO THE TARGET COMES BACK LATER ON A
+		// THIN MACHINE THAN ON A DENSE ONE.
+		// 2C (THIN): damp 5, SPRING SHIFT 11, GENTLE RESTORE.
+		// 12C (DENSE): damp 1, SPRING SHIFT 3, FAST RESTORE.
 		{
 			u64 cur = __sync_fetch_and_add(&global_rescue_count, 0);
 			u64 delta = cur - prev_rescue_snapshot;
@@ -3129,8 +3211,6 @@ void BPF_STRUCT_OPS(pandemonium_tick, struct task_struct *p)
 					oscillator_velocity_ns = 0;
 					osc_env_parked = true;
 					osc_env_park_ticks = 0;
-					if (s)
-						s->nr_osc_park++;
 					goto osc_env_done;
 				}
 			} else {
@@ -3207,14 +3287,14 @@ void BPF_STRUCT_OPS(pandemonium_tick, struct task_struct *p)
 	// SELF-PREEMPTS THIS CPU, SO dispatch()'S AGED-LANE SERVE TAKES IT. IT
 	// PREEMPTS INTERACTIVE RUNNERS TOO: UNDER A FORK STORM THE CORES RUN A
 	// CONVEYOR BELT OF SHORT WORKERS, EACH YIELDING FAST ONLY FOR THE NEXT ONE,
-	// SO THE BURIED TASK NEVER GETS IN. A DECLARED RT POLICY ANSWERS TO
-	// lag_cap_ns INSTEAD: SCHED_FIFO/RR IS A CONTRACT USERSPACE STATED, AND IT
-	// IS STILL BOUNDED. THE LANE'S JUDGE PACES THIS TO ONE PREEMPT PER BOUND.
-	// A CPU CARRYING A LIVE HANDOFF PAIR ANSWERS TO lag_cap_ns TOO, THE RULE
+	// SO THE BURIED TASK NEVER GETS IN. THE LANE'S JUDGE PACES THIS TO ONE PREEMPT
+	// PER BOUND, AND A RESIDENT STILL OWED ITS FIRST TARGET IS LEFT TO A LATER
+	// TICK (order_barred).
+	// A CPU CARRYING A LIVE HANDOFF PAIR ANSWERS TO lag_cap_ns, THE RULE
 	// dispatch()'S AGED-LANE SERVE HOLDS. THE PAIR KEEPS THIS CPU BUSY, SO THE
 	// TASK IT DISPLACED STANDS IN THE LANE, AND A KICK AT THE TARGET LANDS ON
 	// AN EMPTY SEAT: STEP 2 THEN SERVES THE LANE AND THE PAIR LOSES A TICK AND
-	// ITS CPU, ONCE EVERY FEW TICKS. PAST lag_cap_ns THE LANE IS SERVED ANYWAY.
+	// ITS CPU, ONCE EVERY FEW TICKS. AT lag_cap_ns THE ORDER IS OWED, PAIR OR NOT.
 	{
 		u32 lcpu = bpf_get_smp_processor_id();
 		u32 lslot = cpu_slot(lcpu);
@@ -3226,15 +3306,11 @@ void BPF_STRUCT_OPS(pandemonium_tick, struct task_struct *p)
 			lw = lrw;
 		u64 lpw = pair_warm_ns[lslot];
 		bool lpair = lpw && lnow >= lpw && lnow - lpw < codel_target_ns;
-		u64 net_bound = (lpair || p->policy == SCHED_FIFO ||
-				 p->policy == SCHED_RR)
-			      ? lag_cap_ns : codel_target_ns;
-		if (lw > 0 && queue_act(lq, lw, net_bound, net_bound, lnow)) {
+		u64 net_bound = lpair ? lag_cap_ns : codel_target_ns;
+		if (lw > 0 && !order_barred(lcpu, lnow) &&
+		    queue_act(lq, lw, net_bound, net_bound, lnow) &&
+		    order_claim(lcpu, lnow)) {
 			scx_bpf_kick_cpu((s32)lcpu, SCX_KICK_PREEMPT);
-			if (!s)
-				s = get_stats();
-			if (s)
-				s->nr_preempt += 1;
 			return;
 		}
 	}
@@ -3263,8 +3339,8 @@ void BPF_STRUCT_OPS(pandemonium_tick, struct task_struct *p)
 		// THE NATURAL UNIT, NOT tau.
 		// AT nr_cpu_ids <= 4 THE BUDGET OF 4 ALREADY FITS THE WHOLE
 		// TOPOLOGY, SO COVER EVERY ACTIVE CPU EACH TICK; UNCONDITIONAL
-		// ROTATION OVER MAX_CPUS=64 WOULD WASTE 94-97% OF SCAN SLOTS
-		// ON NONEXISTENT CPUs.
+		// ROTATION OVER ALL OF MAX_CPUS WOULD SPEND NEARLY EVERY SCAN
+		// SLOT ON NONEXISTENT CPUs.
 		// AT nr_cpu_ids > 4, ROTATE 4 CPUs PER TICK; WRAP WITHIN THE
 		// ACTIVE RANGE VIA MODULO SO THE BUDGET IS SPENT ON REAL CPUs.
 		if (nr_cpu_ids > 0) {
@@ -3305,7 +3381,7 @@ void BPF_STRUCT_OPS(pandemonium_tick, struct task_struct *p)
 	// PER-CPU PREEMPT: THE SIGNAL IS THIS CPU'S OWN QUEUE WAIT, SO EACH CPU
 	// DECIDES FROM ITS OWN STATE WITH NO GLOBAL TOKEN.
 	// THE COARSE codel_thresh NET ABOVE HANDLES THE LONG WAIT; THIS IS THE TIGHT
-	// BAND, AND NOTHING IS EXEMPT FROM IT.
+	// BAND, AND NOTHING IS EXEMPT FROM IT BUT A RESIDENT STILL OWED ITS FIRST TARGET.
 	// THE BAND IS codel_target_ns, BPF-DERIVED AND ALWAYS LIVE.
 	u32 wcpu = bpf_get_smp_processor_id();
 	if (wcpu >= MAX_CPUS)
@@ -3315,25 +3391,12 @@ void BPF_STRUCT_OPS(pandemonium_tick, struct task_struct *p)
 	if (wait_age == 0)
 		return;
 
-	// TWO BOUNDS, NEITHER A CLASS. A DECLARED RT POLICY ANSWERS TO THE STARVATION
-	// BOUND, lag_cap_ns, 13.3MS AT THE 12C REFERENCE; EVERYTHING ELSE ANSWERS TO
-	// THE SERVICE BOUND, codel_target_ns, WHICH OSCILLATES INSIDE
-	// [codel_target_floor_ns, codel_target_max_ns] -- 233US TO 665US AT 12C.
-	// THE SPLIT IS THE AUDIO QUANTUM. codel_target FALLS INSIDE ONE PipeWire
-	// PERIOD, SO A UNIFORM BAND PREEMPTS AN RT THREAD MID-BUFFER WHENEVER A
-	// WAITER EXISTS. lag_cap FALLS OUTSIDE ONE, SO RT IS STILL FORCED OFF A CPU
-	// IT HAS CAMPED ON, JUST NEVER PART-WAY THROUGH A PERIOD.
-	// p->policy IS READ DIRECTLY, SO THE TICK NEEDS NO task_ctx LOOKUP.
-	u64 band = (p->policy == SCHED_FIFO || p->policy == SCHED_RR)
-		 ? lag_cap_ns : codel_target_ns;
-	if (wait_age >= band) {
-		if (pcpu_kick_owed(wcpu, wait_age, band, wnow)) {
-			if (!s)
-				s = get_stats();
-			if (s)
-				s->nr_preempt += 1;
-		}
-	}
+	// THE SERVICE BOUND, codel_target_ns, OSCILLATES INSIDE
+	// [codel_target_floor_ns, codel_target_max_ns] -- 233US TO 665US AT 12C. IT
+	// IS READ ONCE, SO THE COMPARISON AND THE KICK SEE ONE VALUE.
+	u64 band = codel_target_ns;
+	if (wait_age >= band)
+		pcpu_kick_owed(wcpu, wait_age, band, wnow);
 }
 
 // ENABLE: NEW TASK ENTERS SCHED_EXT. NO VTIME -- THE SOJOURN KEY IS COMPUTED
@@ -3352,7 +3415,6 @@ void BPF_STRUCT_OPS(pandemonium_enable, struct task_struct *p)
 		tctx->last_wakee_pid = -1;
 		tctx->same_wakee_runs = 0;
 		tctx->standing_runs = 0;   // NO SERVICE RENDERED YET
-		tctx->dispatch_path = 0;
 		// -1 = NEVER RAN. select_cpu's WARM PATH ANCHORS A last_cpu < 0 TASK
 		// ON prev_cpu, THE PARENT'S CPU AT FORK, SO IT WARM-ROUTES INSTEAD OF
 		// ALIASING CPU 0 OR SCATTERING VIA THE NODE-WIDE dfl PICK.
@@ -3380,20 +3442,27 @@ s32 BPF_STRUCT_OPS_SLEEPABLE(pandemonium_init)
 	//   1. L2 WORK STEALING IN DISPATCH -- IDLE CPUs PULL FROM SIBLINGS
 	//   2. ROTATING TICK SCAN -- CATCHES STALE TASKS ON IDLE CPUs
 	//   3. PER-CPU SOJOURN RESCUE -- THRESHOLD CEILING ON INVISIBILITY
+	// WHICH CPUS ARE OFF AS THE SCHEDULER LOADS. THE KERNEL HOLDS HOTPLUG OUT
+	// OF init AND CALLS cpu_online() AND cpu_offline() AT EVERY CHANGE AFTER.
+	const struct cpumask *online = scx_bpf_get_online_cpumask();
+
 	for (u32 i = 0; i < nr_cpu_ids && i < MAX_CPUS; i++) {
 		scx_bpf_create_dsq(i, -1);
 		scx_bpf_create_dsq(lane_dsq(i), -1);
+		cpu_off[cpu_slot(i)] = !bpf_cpumask_test_cpu(i, online);
 	}
+	scx_bpf_put_cpumask(online);
 
 	// ALL TIMING-CONSTANT AND OSCILLATOR-DYNAMICS STATICS BELOW ARE DERIVED
 	// FROM tau (Fiedler-based time constant) VIA apply_tau_scaling() AT THE
-	// FIRST CPU-0 TICK. MIDPOINT CONSTANTS HERE PROVIDE SANE BEHAVIOR DURING
-	// THE ~1MS WINDOW BETWEEN struct_ops ATTACH AND THAT FIRST TICK. THEY
-	// ARE OVERWRITTEN IMMEDIATELY -- DON'T READ SIGNIFICANCE INTO THEM.
+	// FIRST TICK ON ANY CPU AFTER RUST WRITES IT. MIDPOINT CONSTANTS HERE
+	// PROVIDE SANE BEHAVIOR BETWEEN struct_ops ATTACH AND THAT TICK. THEY
+	// ARE OVERWRITTEN THEN -- DON'T READ SIGNIFICANCE INTO THEM.
 	codel_target_floor_ns      =    500000ULL;  // 500us midpoint of [200, 800]
 	pcpu_spill_search_budget   = 6;             // 12C MIDPOINT
 	affinity_search_online     = 3;             // 12C MIDPOINT
 	lag_cap_ns                 = 40000000ULL;   // 40MS, MIDPOINT OF [8, 80]
+	lane_level_ns              = 40000000ULL;   // AS lag_cap_ns
 	oscillator_damping_shift   = 3;
 	oscillator_spring_shift    = 7;             // = 2*3+1, BUTTERWORTH-OPTIMAL
 	                                            //   (ζ ≈ 0.707, ~4.3% overshoot)
@@ -3427,7 +3496,6 @@ s32 BPF_STRUCT_OPS_SLEEPABLE(pandemonium_init)
 	// THE FIRST TICK AFTER RUST WRITES tau.
 	apply_tau_scaling(knobs ? knobs->topology_tau_ns : 0,
 	                  knobs ? knobs->codel_eq_ns : 0);
-	phi_base_cost_ns = phi_base_tau_ns;
 
 	return 0;
 }
@@ -3441,9 +3509,8 @@ void BPF_STRUCT_OPS(pandemonium_exit, struct scx_exit_info *ei)
 // EXIT_TASK: PER-TASK CLEANUP ON DEATH. BPF_F_NO_PREALLOC TASK
 // STORAGE AUTO-FREES task_ctx, SO THIS HOOK IS NOT REQUIRED FOR
 // MEMORY CORRECTNESS. WE STILL DEFINE IT TO:
-//   1. ZERO HOT-PATH TIMESTAMPS DEFENSIVELY (sleep_start_ns)
-//      -- ANY STALE READ IN THE NARROW WINDOW
-//      BEFORE STORAGE GC SEES ZEROS, NOT GARBAGE.
+//   1. TAKE A TASK THAT DIES QUEUED OFF THE QUEUE IT SAT ON
+//      (qclock_depart).
 //   2. PROVIDE A SYMMETRIC HOOK FOR FUTURE PER-TASK CLEANUP --
 //      MATCHES THE lavd / rusty / layered / flow PATTERN ACROSS
 //      THE SCHED_EXT ECOSYSTEM.
@@ -3454,36 +3521,40 @@ void BPF_STRUCT_OPS(pandemonium_exit_task, struct task_struct *p,
 	if (!tctx)
 		return;
 	qclock_depart(tctx, bpf_ktime_get_ns(), false);
-	tctx->sleep_start_ns = 0;
 }
 
-// QUIESCENT: TASK GOES TO SLEEP -- RECORD TIMESTAMP FOR SLEEP ANALYSIS
+// QUIESCENT: TASK STOPS BEING RUNNABLE, TO SLEEP OR FOR A CHANGE OF ITS POLICY,
+// ITS NICE OR ITS CPUS -- IT LEAVES ITS QUEUE AND ITS WAIT CLAIM, AND A SLEEP
+// ENDS ITS TURN
 void BPF_STRUCT_OPS(pandemonium_quiescent, struct task_struct *p,
 		    u64 deq_flags)
 {
 	struct task_ctx *tctx = lookup_task_ctx(p);
 	if (tctx) {
-		tctx->sleep_start_ns = bpf_ktime_get_ns();
-		qclock_depart(tctx, tctx->sleep_start_ns, false);
+		qclock_depart(tctx, bpf_ktime_get_ns(), false);
 		// A SLEEPING TASK IS NOT QUEUE-WAITING. WITHOUT THIS, A TASK QUEUED,
 		// DEQUEUED UNRUN (SETAFFINITY / CANCELLED WAKE) AND THEN SLEPT COMES
 		// BACK HOLDING A SECONDS-OLD CLAIM AND SORTS AHEAD OF THE MACHINE.
 		tctx->wait_since = 0;
+		// ONLY A SLEEP ENDS THE TURN. A RUNNING TASK TAKEN OFF FOR A CHANGE OF ITS
+		// POLICY, ITS NICE OR ITS CPUS COMES THROUGH HERE WITHOUT ONE AND RUNS ON
+		// IN THE TURN IT HAD (stopping()).
+		if (deq_flags & SCX_DEQ_SLEEP)
+			tctx->turn_ran = 0;
 	}
 }
 
-// CPU RELEASE: RESCUE STRANDED TASKS WHEN RT/DL PREEMPTS OUR CPU.
+// CPU RELEASE: RE-ENQUEUE LOCAL TASKS WHEN RT/DL PREEMPTS OUR CPU.
 // CALLED WHEN THE KERNEL TAKES A CPU AWAY FROM SCHED_EXT (DEADLINE
-// SERVER, RT CLASS). WITHOUT THIS, TASKS THAT dispatch() MOVED TO
-// THE LOCAL DSQ VIA scx_bpf_dsq_move_to_local() GET STUCK, TRIGGERING
-// THE WATCHDOG.
+// SERVER, RT CLASS). TASKS THAT dispatch() MOVED TO THE LOCAL DSQ VIA
+// scx_bpf_dsq_move_to_local() WOULD WAIT THE BORROW OUT THERE. PAST THE
+// RATE LIMIT BELOW THEY DO: A THROTTLED RELEASE LEAVES THEM LOCAL.
 void BPF_STRUCT_OPS(pandemonium_cpu_release, s32 cpu,
 		    struct scx_cpu_release_args *args)
 {
 	// PORTABLE CALL: scx_bpf_reenqueue_local() RETURNS void ON NEWER KERNELS AND
 	// THROUGH scx's compat.bpf.h SHIM, SO CAPTURING ITS RETURN COMPILES ONLY ON
-	// OLDER ONES. CALLED AS void -- THE RE-ENQUEUE STILL HAPPENS, BUT THE
-	// nr_reenqueue STAT IS NOT PORTABLY COUNTABLE HERE.
+	// OLDER ONES. CALLED AS void -- THE RE-ENQUEUE STILL HAPPENS.
 	// THE BUDGET IS PER TARGET CPU AND THE FALLBACK IS UNCONDITIONAL. A NEGATIVE
 	// cpu CARRIES NO SLOT TO CHARGE, SO IT REENQUEUES RATHER THAN BEING DROPPED
 	// -- THE THROTTLE BOUNDS A RATE, NEVER A TASK'S ONLY RESCUE.
@@ -3516,10 +3587,12 @@ void BPF_STRUCT_OPS(pandemonium_cpu_release, s32 cpu,
 
 void BPF_STRUCT_OPS(pandemonium_cpu_online, s32 cpu)
 {
-	// FORCE THE NEXT CPU-0 TICK TO RE-DERIVE tau-SCALED STATICS. RUST WILL
-	// HAVE RECOMPUTED lambda_2 AGAINST THE NEW TOPOLOGY AND WRITTEN A FRESH
-	// topology_tau_ns; CLEARING THE SNAPSHOT MAKES apply_tau_scaling() PICK
-	// IT UP INSTEAD OF SHORT-CIRCUITING ON THE STALE VALUE. ATOMIC STORE
+	cpu_off[cpu_slot((u32)cpu)] = 0;
+
+	// FORCE ANY CPU's NEXT TICK TO RE-DERIVE THE tau-SCALED STATICS FROM THE
+	// KNOBS AS THEY STAND. RUST POLLS FOR A HOTPLUG ONCE A SECOND AND THEN
+	// WRITES A FRESH topology_tau_ns AND EQUILIBRIUM, WHICH apply_tau_scaling()
+	// TAKES AT THE NEXT TICK BY ITS OWN COMPARE. ATOMIC STORE
 	// PAIRS WITH apply_tau_scaling()'s CAS SO A CONCURRENT TICK CAN'T
 	// OVERWRITE THIS CLEAR.
 	__sync_lock_test_and_set(&last_tau_snapshot, 0);
@@ -3527,6 +3600,19 @@ void BPF_STRUCT_OPS(pandemonium_cpu_online, s32 cpu)
 
 void BPF_STRUCT_OPS(pandemonium_cpu_offline, s32 cpu)
 {
+	struct task_struct *p;
+
+	// OFF BEFORE ITS QUEUES ARE EMPTIED, SO NOTHING MORE IS SEATED HERE. THIS
+	// CPU MAY NOT BE ASKED TO DISPATCH AGAIN (LINUX 6.13 STOPS AT ONCE) AND NO
+	// OTHER WALKS TO IT ONCE RUST HAS WRITTEN THE RANKS: WHAT STANDS ON ITS TWO
+	// QUEUES MOVES TO THE KERNEL'S GLOBAL QUEUE, WHICH EVERY CPU SERVES AHEAD
+	// OF ITS OWN.
+	cpu_off[cpu_slot((u32)cpu)] = 1;
+	bpf_for_each(scx_dsq, p, (u64)(u32)cpu, 0)
+		scx_bpf_dsq_move(BPF_FOR_EACH_ITER, p, SCX_DSQ_GLOBAL, 0);
+	bpf_for_each(scx_dsq, p, lane_dsq((u32)cpu), 0)
+		scx_bpf_dsq_move(BPF_FOR_EACH_ITER, p, SCX_DSQ_GLOBAL, 0);
+
 	__sync_lock_test_and_set(&last_tau_snapshot, 0);
 
 	// RESET OSCILLATOR FEEDBACK TO AVOID STALE DELTA POST-SUSPEND
