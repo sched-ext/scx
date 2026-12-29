@@ -77,6 +77,9 @@ const volatile u16	pco_nr_primary[LAVD_PCO_STATE_MAX];
 /* The PCO table */
 const volatile u16	pco_table[LAVD_PCO_STATE_MAX][LAVD_CPU_ID_MAX];
 
+/* Topological powersave CPU preference order (used in powersave mode with EM) */
+const volatile u16	pco_ps_order[LAVD_CPU_ID_MAX];
+
 /* The index for current PCO state */
 volatile static int	pco_idx;
 
@@ -208,7 +211,12 @@ bool is_perf_cri(task_ctx __arg_arena *taskc)
 __hidden
 const volatile u16 *get_cpu_order(void)
 {
-	int i = READ_ONCE(pco_idx);
+	int i;
+
+	if (!no_use_em && READ_ONCE(is_powersave_mode))
+		return pco_ps_order;
+
+	i = READ_ONCE(pco_idx);
 
 	if (i < 0 || i >= LAVD_PCO_STATE_MAX) {
 		scx_bpf_error("Incorrect PCO state: %d", i);
@@ -262,20 +270,25 @@ static int calc_nr_active_cpus(void)
 	/*
 	 * Then, determine the number of active CPUs that meet the required
 	 * compute capacity after updating the PCO index.
+	 *
+	 * In powersave mode, always walk the topological powersave order
+	 * (pco_table[0] when no_use_em, otherwise pco_ps_order) with tighter
+	 * per-CPU packing so low-power islands (e.g., LP-E cores on a separate
+	 * LLC) absorb light workloads before waking main compute-tile LLCs.
 	 */
-	if (no_use_em) {
-		/*
-		 * When the energy model is not available, update the PCO
-		 * index based on the power mode. Then, fill the required
-		 * effective capacity in the CPU preference order, utilizing
-		 * each CPU in a certain % (LAVD_CC_PER_CPU_UTIL).
-		 */
-		if (is_powersave_mode)
-			WRITE_ONCE(pco_idx, 0);
-		else
-			WRITE_ONCE(pco_idx, nr_pco_states - 1);
+	if (no_use_em || is_powersave_mode) {
+		const volatile u16 *cpu_order;
+		u64 per_cpu_util = is_powersave_mode ? LAVD_CC_PER_CPU_UTIL_PS
+						     : LAVD_CC_PER_CPU_UTIL;
 
-		const volatile u16 *cpu_order = get_cpu_order();
+		if (is_powersave_mode) {
+			WRITE_ONCE(pco_idx, 0);
+			cpu_order = no_use_em ? pco_table[0] : pco_ps_order;
+		} else {
+			WRITE_ONCE(pco_idx, nr_pco_states - 1);
+			cpu_order = get_cpu_order();
+		}
+
 		sum_eff_cap = 0;
 		bpf_for(i, 0, nr_cpu_ids) {
 			if (i >= LAVD_CPU_ID_MAX)
@@ -289,8 +302,8 @@ static int calc_nr_active_cpus(void)
 			if (!cpuc || !cpuc->is_online)
 				continue;
 
-			eff_cap = cpuc->effective_capacity; 
-			sum_eff_cap += (eff_cap * LAVD_CC_PER_CPU_UTIL) >> LAVD_SHIFT;
+			eff_cap = cpuc->effective_capacity;
+			sum_eff_cap += (eff_cap * per_cpu_util) >> LAVD_SHIFT;
 			if (sum_eff_cap >= req_cap)
 				return i + 1;
 		}
@@ -432,7 +445,14 @@ int do_core_compaction(void)
 		/*
 		 * Assign an online cpu to active and overflow cpumasks
 		 */
+		bool need_kick = false;
+		bool has_queued = scx_bpf_dsq_nr_queued(SCX_DSQ_LOCAL_ON | cpu) ||
+				  (use_per_cpu_dsq() &&
+				   scx_bpf_dsq_nr_queued(cpu_to_dsq(cpu)));
+
 		if (i < nr_active) {
+			bool was_active = bpf_cpumask_test_cpu(cpu, cast_mask(active));
+
 			bpf_cpumask_set_cpu(cpu, active);
 			ovrflw_test_and_clear(ovrflw, cpu);
 
@@ -446,38 +466,42 @@ int do_core_compaction(void)
 				cpdomc->nr_acpus_temp++;
 			}
 
+			/*
+			 * Kick a newly activated CPU or one with queued work,
+			 * avoiding periodic idle IPIs when nothing is queued.
+			 */
+			if (!was_active || has_queued ||
+			    (use_cpdom_dsq() &&
+			     (scx_bpf_dsq_nr_queued(cpdom_to_dsq(cpuc->cpdom_id)) ||
+			      scx_bpf_dsq_nr_queued(cpdom_to_turb_dsq(cpuc->cpdom_id)))))
+				need_kick = true;
+
 		} else {
 			bpf_cpumask_clear_cpu(cpu, active);
 
-			if (cpuc->nr_pinned_tasks ||
-			    scx_bpf_dsq_nr_queued(SCX_DSQ_LOCAL_ON | cpu) ||
-			    (use_per_cpu_dsq() &&
-			     scx_bpf_dsq_nr_queued(cpu_to_dsq(cpu)))) {
+			if (cpuc->nr_pinned_tasks || has_queued) {
 				/*
 				 * If there is something to run on this CPU,
 				 * add this CPU to the overflow set.
 				 */
 				ovrflw_test_and_set(ovrflw, cpu);
+				if (has_queued)
+					need_kick = true;
 			} else {
 				if (!bpf_cpumask_test_cpu(cpu, cast_mask(ovrflw)))
 					continue;
 				/* This CPU is in the overflow set. */
 
-				if ((bpf_get_prandom_u32() %
+				if (is_powersave_mode ||
+				    (bpf_get_prandom_u32() %
 					    LAVD_CC_CPU_PIN_INTERVAL_DIV)) {
 					/*
 					 * This is the case when a CPU belongs to the
 					 * overflow set even though that CPU was not an
-					 * overflow set initially. This can happen only
-					 * when a pinned userspace task ran on this
-					 * CPU. In this case, we keep the CPU in an
-					 * overflow set since the CPU will be used
-					 * anyway for the task. This will promote equal
-					 * use of all used CPUs, lowering the energy
-					 * consumption by avoiding a few CPUs being
-					 * turbo-boosted. Hence, we do not clear the
-					 * overflow cpumask here for a while,
-					 * approximately for LAVD_CC_CPU_PIN_INTERVAL.
+					 * overflow set initially. In powersave mode,
+					 * release idle overflow CPUs immediately so
+					 * inactive compute tiles can return to deep
+					 * C-states without attracting unpinned tasks.
 					 */
 					ovrflw_test_and_clear(ovrflw, cpu);
 					continue;
@@ -486,9 +510,10 @@ int do_core_compaction(void)
 		}
 
 		/*
-		 * When the CPU is in either an active or overflow set, kick it.
+		 * Kick the CPU only when there is work waiting for it.
 		 */
-		scx_bpf_kick_cpu(cpu, SCX_KICK_IDLE);
+		if (need_kick)
+			scx_bpf_kick_cpu(cpu, SCX_KICK_IDLE);
 
 		/*
 		 * Calculate big capacity ratio if a CPU is on.
