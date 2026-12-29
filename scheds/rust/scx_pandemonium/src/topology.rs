@@ -1,9 +1,8 @@
 // PANDEMONIUM CPU CACHE TOPOLOGY
 // PARSES SYSFS AT STARTUP, POPULATES BPF MAP FOR CACHE-AWARE DISPATCH
 //
-// BPF dispatch() USES THE CACHE DOMAIN MAP TO PREFER TASKS THAT LAST
-// RAN ON THE SAME CPU OR AN L2 SIBLING. THIS PRESERVES CACHE WARMTH
-// AND REDUCES THE THROUGHPUT GAP CAUSED BY BLIND NODE-DSQ CONSUMPTION.
+// BPF PLACES AND STEALS BY THE TABLES THIS FILE DERIVES FROM IT: EACH CPU's
+// PEERS IN ORDER, WHAT A MOVE TO EACH COSTS AND WHICH L3 EVERY CPU IS IN.
 
 use anyhow::Result;
 
@@ -20,11 +19,11 @@ use crate::scheduler::Scheduler;
 //
 // CARVE-OUT: ONLY ABSOLUTE-COUNT QUANTITIES KEEP nr_cpu_ids. GRAPH-SHAPE
 // QUANTITIES, SEARCH BUDGETS INCLUDED, GO THROUGH tau VIA
-// lambda_2 = TAU_SCALE_NS / tau. TWO SITES IN main.bpf.c KEEP nr_cpu_ids:
-//   select_cpu()'s wake_wide THRESHOLD, WHICH MATCHES A KERNEL CONVENTION
-//   tick()'s ROTATING-SCAN BUDGET, WHICH IS COVERAGE, NOT GRAPH SHAPE
+// sqrt(lambda_2 * N) = TAU_SCALE_NS / tau. main.bpf.c KEEPS nr_cpu_ids WHERE A
+// WALK IS TO REACH EVERY CPU, WHICH IS COVERAGE, NOT GRAPH SHAPE: tick()'s
+// ROTATING SCAN, THE BOUND SWEEP AND THE STEAL OF A CPU ABOUT TO IDLE.
 //
-// EXTRACTION IS O(n log n) ON TOP OF THE EXISTING O(n^3) JACOBI.
+// EXTRACTION IS O(n log n) ON TOP OF THE EXISTING O(n^4) JACOBI.
 // REFERENCE: CHEEGER'S INEQUALITY BOUNDS lambda_2 AGAINST GRAPH BOTTLENECK.
 const LAMBDA_ZERO_EPS: f64 = 1e-8;
 const TAU_SCALE_NS: f64 = 1.6e8; // 160MS. CAPACITY-AWARE ANCHOR: AT THE
@@ -46,18 +45,18 @@ pub struct TopologySpectrum {
     pub tau_ns: u64,      // clamped TAU_SCALE_NS / sqrt(fiedler * N)
     pub codel_eq_ns: u64, // A POSITION IN [K_CODEL_FLOOR, K_CODEL_MAX]*tau
     // SET BY THE SPECTRAL-GAP DEFICIT. NO CLAMP.
-    // Phi migration-potential distance->wait scale (Q16). The extra head-wait a
-    // steal must clear before crossing to a peer = (reff * this) >> 16 ns. Always
-    // computed now (T1): the continuous metric prices distance on every part, no
+    // Phi migration-potential distance->wait scale (Q16). (reff * this) >> 16 ns
+    // fills the reff_value map, whose slot 0 the requeue preempt reads; the steal
+    // prices distance by reff_frac. The continuous metric prices every part, no
     // binary topology gate -- on a monolithic part it calibrates to the L2 seam.
     pub phi_dist_scale_q16: u64,
 }
 
-// T2: the emergent domain tree. Leaves are tightly-coupled CPU sets (an L2 group
+// The emergent domain tree. Leaves are tightly-coupled CPU sets (an L2 group
 // / core -- nothing meaningful to partition below); internal nodes are a
-// min-conductance cut carrying its phi, the price to cross that seam. T3's
-// bounded-local steal climbs this tree: drain your leaf, then your subtree,
-// crossing a cut only when its phi says the imbalance pays. The discrete cache domain
+// min-conductance cut carrying its phi, the price to cross that seam. The domain
+// map is this tree partitioned at L3 granularity, and the steal's pair-split hold
+// reads the phi of the cut between two CPUs. The discrete cache domain
 // enum is gone -- this structure emerges from the cache graph, per machine.
 #[derive(Debug, Clone)]
 pub enum DomainNode {
@@ -82,8 +81,8 @@ impl DomainNode {
         }
     }
 
-    // Every cut's phi -- the crossing-price ladder (coarser seams cost less, so
-    // phi rises with depth as the steal climbs toward more tightly-coupled work).
+    // Every cut's phi, the root's first. phi rises with a set's size as well as with
+    // its coupling, so over many L3s a coarse seam can read above a fine one.
     pub fn cut_phis(&self) -> Vec<f64> {
         match self {
             DomainNode::Leaf(_) => Vec::new(),
@@ -111,13 +110,13 @@ fn extract_fiedler(eigenvalues: &[f64]) -> f64 {
 
 fn compute_tau_ns(fiedler: f64, n: usize) -> u64 {
     // CAPACITY-AWARE: tau = TAU_SCALE_NS / sqrt(lambda_2 * N) -- the geometric
-    // mean of connectivity (1/lambda_2) and capacity (1/sqrt(N)). The old
-    // pure-connectivity law gave a well-connected but capacity-starved
-    // topology (a 2-core L2 pair, lambda_2=20) a tiny tau (8ms) and thus tight
-    // tolerances exactly where scarce CPUs need loose ones -- which the
-    // apply_tau_scaling floors then patched back up. sqrt(N) penalizes small N,
-    // so 2C loosens to ~25ms with no floor needed. The 12C reference is
-    // preserved: lambda_2=12, N=12 -> sqrt(144)=12 -> 160ms/12 = 13.3ms.
+    // mean of connectivity (1/lambda_2) and capacity (1/sqrt(N)). sqrt(N)
+    // penalizes small N: Two CPUs of one L3 on separate cores (lambda_2=6)
+    // read 46ms and take the 40ms ceiling. Connectivity still rules where it
+    // is extreme: Two CPUs sharing an L2 (lambda_2=2000) read 2.5ms, inside
+    // the floor and the ceiling below.
+    // The 12C reference, two L3s of six CPUs each:
+    // lambda_2=12, N=12 -> sqrt(144)=12 -> 160ms/12 = 13.3ms.
     let denom = (fiedler.max(LAMBDA_ZERO_EPS) * (n.max(1) as f64)).sqrt();
     let raw = TAU_SCALE_NS / denom.max(LAMBDA_ZERO_EPS);
     (raw as u64).clamp(TAU_FLOOR_NS, TAU_CEIL_NS)
@@ -184,14 +183,19 @@ pub struct CpuTopology {
 }
 
 impl CpuTopology {
-    pub fn detect(nr_cpus: usize) -> Result<Self> {
+    // THE TOPOLOGY OF cpus, EACH A CPU'S NUMBER: THE ONES ONLINE, IN ORDER. EVERY
+    // FIELD BUT l2_groups, AND ALL THAT IS COMPUTED FROM THEM, IS INDEXED BY A
+    // CPU'S PLACE IN THAT LIST, AND ITS NUMBER RETURNS WHERE THE BPF's MAPS ARE
+    // FILLED. A CPU THAT IS OFF HAS NO CACHE TO READ, AND LISTED IT WOULD HIDE
+    // EVERY L3 AND STAND AS A PEER NO TASK CAN RUN ON.
+    pub fn detect(cpus: &[u32]) -> Result<Self> {
+        let nr_cpus = cpus.len();
         // TWO-PASS L2 DETECTION: A SINGLE PASS HAS TWO DEFECT CLASSES ON THE
-        // SYSFS-FAILURE PATH (THE NORMAL CASE FOR OFFLINE CPUs AND UNDER
-        // QEMU/KVM):
+        // SYSFS-FAILURE PATH (THE NORMAL CASE UNDER QEMU/KVM):
         //   1. CPU-0 ALIASING: A FAILED READ THAT ASSIGNS l2_domain[cpu] = cpu
         //      AS A SYNTHETIC ID NEVER REGISTERED IN l2_groups CAN COLLIDE
-        //      WITH A REAL GROUP ID, AND cache_domain THEN FILES THAT CPU IN
-        //      ANOTHER GROUP'S L2.
+        //      WITH A REAL GROUP ID, WHICH FILES THAT CPU IN ANOTHER GROUP'S
+        //      L2.
         //   2. ORDER DEPENDENCE: IF cpu A's READ TRANSIENTLY FAILS BUT cpu B's
         //      SUCCEEDS AND LISTS A AS A GENUINE SIBLING ("A,B"), THE TWO ARE
         //      NEVER UNIFIED -- AN ARTIFACT OF PROCESSING ORDER ALONE.
@@ -201,7 +205,7 @@ impl CpuTopology {
         let mut l2_domain = vec![u32::MAX; nr_cpus];
         let mut seen_groups: Vec<Vec<u32>> = Vec::new();
 
-        for cpu in 0..nr_cpus {
+        for (at, cpu) in cpus.iter().enumerate() {
             let path = format!(
                 "/sys/devices/system/cpu/cpu{}/cache/index2/shared_cpu_list",
                 cpu
@@ -223,18 +227,18 @@ impl CpuTopology {
                 }
             };
 
-            l2_domain[cpu] = group_id;
+            l2_domain[at] = group_id;
         }
-        for cpu in 0..nr_cpus {
-            if l2_domain[cpu] != u32::MAX {
+        for (at, cpu) in cpus.iter().enumerate() {
+            if l2_domain[at] != u32::MAX {
                 continue;
             }
-            if let Some(id) = seen_groups.iter().position(|g| g.contains(&(cpu as u32))) {
-                l2_domain[cpu] = id as u32;
+            if let Some(id) = seen_groups.iter().position(|g| g.contains(cpu)) {
+                l2_domain[at] = id as u32;
             } else {
                 let id = seen_groups.len() as u32;
-                seen_groups.push(vec![cpu as u32]);
-                l2_domain[cpu] = id;
+                seen_groups.push(vec![*cpu]);
+                l2_domain[at] = id;
             }
         }
 
@@ -242,7 +246,7 @@ impl CpuTopology {
         let mut socket_domain = vec![0u32; nr_cpus];
         let mut seen_sockets: Vec<u32> = Vec::new();
 
-        for cpu in 0..nr_cpus {
+        for (at, cpu) in cpus.iter().enumerate() {
             let path = format!(
                 "/sys/devices/system/cpu/cpu{}/topology/physical_package_id",
                 cpu
@@ -255,13 +259,13 @@ impl CpuTopology {
                 seen_sockets.push(pkg_id);
             }
             let socket_idx = seen_sockets.iter().position(|&s| s == pkg_id).unwrap() as u32;
-            socket_domain[cpu] = socket_idx;
+            socket_domain[at] = socket_idx;
         }
 
         let nr_sockets = seen_sockets.len() as u32;
 
-        // DETECT L3 / cache domain / cache domain DOMAIN (index3). ON AMD multi-domain PARTS index3
-        // SUBDIVIDES THE SOCKET INTO cache domain GROUPS; ON MONOLITHIC-L3 PARTS IT
+        // DETECT THE L3 DOMAIN (cache index3). ON AMD PARTS OF SEVERAL L3s index3
+        // SUBDIVIDES THE SOCKET INTO L3 GROUPS; ON MONOLITHIC-L3 PARTS IT
         // SPANS THE WHOLE SOCKET. USE THE TIER ONLY WHEN IT GENUINELY
         // SUBDIVIDES A SOCKET (MORE L3 GROUPS THAN SOCKETS) AND index3 WAS
         // PRESENT FOR EVERY CPU; OTHERWISE llc_domain == socket_domain SO THE
@@ -269,7 +273,7 @@ impl CpuTopology {
         let mut llc_domain = vec![0u32; nr_cpus];
         let mut seen_llc: Vec<Vec<u32>> = Vec::new();
         let mut llc_ok = true;
-        for cpu in 0..nr_cpus {
+        for (at, cpu) in cpus.iter().enumerate() {
             let path = format!(
                 "/sys/devices/system/cpu/cpu{}/cache/index3/shared_cpu_list",
                 cpu
@@ -290,7 +294,7 @@ impl CpuTopology {
                     id
                 }
             };
-            llc_domain[cpu] = group_id;
+            llc_domain[at] = group_id;
         }
         let llc_subdivides = llc_ok && seen_llc.len() > nr_sockets as usize;
         if !llc_subdivides {
@@ -307,38 +311,51 @@ impl CpuTopology {
         })
     }
 
-    // ONLINE CPU COUNT, UNPRIVILEGED READ. THE HOTPLUG POLL'S CHANGE SIGNAL.
-    pub fn online_cpu_count() -> usize {
+    // THE CPUS THAT ARE ONLINE, BY NUMBER, IN ORDER. UNPRIVILEGED READ, EMPTY WHERE
+    // THE KERNEL'S LIST CANNOT BE READ. THE HOTPLUG POLL'S CHANGE SIGNAL: TWO
+    // CHANGES CAN LEAVE THE COUNT WHERE IT WAS.
+    pub fn online_cpus() -> Vec<u32> {
         std::fs::read_to_string("/sys/devices/system/cpu/online")
-            .map(|s| parse_cpu_list(s.trim()).len())
-            .unwrap_or(0)
+            .map(|s| parse_cpu_list(s.trim()))
+            .unwrap_or_default()
+    }
+
+    // HOW MANY CPUS ARE ONLINE.
+    pub fn online_cpu_count() -> usize {
+        Self::online_cpus().len()
     }
 
     // DETECT-AND-POPULATE, THE ONE STARTUP/HOTPLUG SEQUENCE. ALL RUST-SIDE
     // COMPUTATION RUNS BEFORE ANY OF THE MAP WRITES: THERE IS NO CROSS-MAP
     // TRANSACTION PRIMITIVE IN eBPF, SO THE EXPOSURE WHILE MAPS DISAGREE IS
-    // BOUNDED BY WRITE TIME ALONE -- INTERLEAVING THE O(n^3)
+    // BOUNDED BY WRITE TIME ALONE -- INTERLEAVING THE O(n^4)
     // EIGENDECOMPOSITION OR THE DOMAIN-TREE CUTS BETWEEN WRITES WOULD STRETCH
-    // THAT WINDOW FOR NOTHING. WRITE ORDER:
-    // cache_domain, THE AFFINITY-RANK FAMILY,
+    // THAT WINDOW FOR NOTHING. WRITE ORDER: THE AFFINITY-RANK FAMILY,
     // cpu_domain, AND THE TUNING KNOBS LAST -- THE "GO" SIGNAL THAT TRIGGERS
     // BPF'S OWN tau-SCALED RE-DERIVATION.
+    // nr_cpus IS EVERY CPU THE MACHINE COULD HAVE, THE BOUND ON A CPU'S NUMBER. THE
+    // TOPOLOGY IS THAT OF THE ONES ONLINE: tau AND THE BASE KNOBS ARE THEIRS, AND A
+    // CPU THAT IS OFF IS GIVEN NO PEER AND IS NONE.
     pub fn detect_and_populate(sched: &mut Scheduler, nr_cpus: usize) -> Result<TopologySpectrum> {
-        let topo = Self::detect(nr_cpus)?;
+        let mut cpus = Self::online_cpus();
+        if cpus.is_empty() {
+            cpus = (0..nr_cpus as u32).collect();
+        }
+        let topo = Self::detect(&cpus)?;
         topo.log_summary();
         let (reff, rank, spectrum) = topo.compute_resistance_affinity();
-        topo.log_resistance_affinity(&reff, &rank, spectrum);
+        topo.log_resistance_affinity(&cpus, &reff, &rank, spectrum);
         let domains = topo.compute_domain_tree();
-        topo.log_domains(&domains);
+        topo.log_domains(&cpus, &domains);
         let domain_phi = topo.domain_cross_phi_matrix(&domains);
         let nr_domains = topo.domain_count();
         let cpu_dom = topo.domain_partition(&domains, nr_domains);
 
-        if let Err(e) = topo.populate_bpf_map(sched) {
-            log_warn!("CACHE TOPOLOGY MAP WRITE FAILED: {}", e);
-        }
+        topo.populate_bpf_map(sched);
         if let Err(e) = topo.populate_affinity_rank_map(
             sched,
+            &cpus,
+            nr_cpus,
             &reff,
             &rank,
             spectrum.phi_dist_scale_q16,
@@ -347,8 +364,8 @@ impl CpuTopology {
         ) {
             log_warn!("AFFINITY RANK MAP WRITE FAILED: {}", e);
         }
-        for (cpu, &d) in cpu_dom.iter().enumerate() {
-            if let Err(e) = sched.write_cpu_domain(cpu as u32, d) {
+        for (&cpu, &d) in cpus.iter().zip(&cpu_dom) {
+            if let Err(e) = sched.write_cpu_domain(cpu, d) {
                 log_warn!("CPU DOMAIN MAP WRITE FAILED (cpu {}): {}", cpu, e);
                 break;
             }
@@ -362,28 +379,28 @@ impl CpuTopology {
             dom_peers
         );
         if let Err(e) =
-            sched.write_topology_fields(spectrum.tau_ns, spectrum.codel_eq_ns, nr_cpus as u64)
+            sched.write_topology_fields(spectrum.tau_ns, spectrum.codel_eq_ns, cpus.len() as u64)
         {
             log_warn!("TOPOLOGY KNOB WRITE FAILED: {}", e);
         }
         Ok(spectrum)
     }
 
-    // HOTPLUG POLL, THE ONE IMPLEMENTATION: compare the online-CPU count
-    // against the last observed value; on change, log and re-run the full
+    // HOTPLUG POLL, THE ONE IMPLEMENTATION: compare the CPUs that are online
+    // against the last observed ones; on change, log and re-run the full
     // detect-and-populate so a CPU broken at boot (the L2 singleton fallback)
     // self-corrects once real sysfs data exists, and every R_eff/phi/domain
     // table tracks the live width. Called each tick by BOTH control loops.
     // Returns true when it fired -- the adaptive loop keys its tau refresh on it.
-    pub fn poll_hotplug(sched: &mut Scheduler, nr_cpus: usize, last_online: &mut usize) -> bool {
-        let now = Self::online_cpu_count();
-        if now == 0 || now == *last_online {
+    pub fn poll_hotplug(sched: &mut Scheduler, nr_cpus: usize, last_online: &mut Vec<u32>) -> bool {
+        let now = Self::online_cpus();
+        if now.is_empty() || now == *last_online {
             return false;
         }
         log_info!(
             "HOTPLUG: online CPUs {} -> {} -- re-deriving topology",
-            *last_online,
-            now
+            last_online.len(),
+            now.len()
         );
         *last_online = now;
         if let Err(e) = Self::detect_and_populate(sched, nr_cpus) {
@@ -392,11 +409,8 @@ impl CpuTopology {
         true
     }
 
-    // WRITE L2 DOMAIN MAP TO BPF ARRAY VIA SCHEDULER
-    pub fn populate_bpf_map(&self, sched: &mut Scheduler) -> Result<()> {
-        for cpu in 0..self.nr_cpus {
-            sched.write_cache_domain(cpu as u32, self.l2_domain[cpu])?;
-        }
+    // WRITE THE NUMBER OF L3 DOMAINS TO BPF VIA SCHEDULER
+    pub fn populate_bpf_map(&self, sched: &mut Scheduler) {
         // nr_domains = number of distinct llc_domain values
         let mut seen: Vec<u32> = Vec::new();
         for &g in &self.llc_domain {
@@ -405,27 +419,26 @@ impl CpuTopology {
             }
         }
         sched.write_nr_domains(seen.len() as u32);
-        Ok(())
     }
 
-    // RESISTANCE AFFINITY. EFFECTIVE RESISTANCE R_eff(u,v) IS THE MIGRATION COST
-    // BETWEEN TWO CPUs THROUGH ALL TOPOLOGY PATHS, FROM THE LAPLACIAN
+    // RESISTANCE AFFINITY. EFFECTIVE RESISTANCE R_eff(u,v) IS THE DISTANCE, WITH NO
+    // UNIT, BETWEEN TWO CPUs THROUGH ALL TOPOLOGY PATHS, FROM THE LAPLACIAN
     // PSEUDOINVERSE OF THE CPU GRAPH:
     //   L  = D - W          DEGREE MINUS WEIGHTED ADJACENCY
     //   L+ = sum_{lambda_i > 0} (1/lambda_i) * v_i * v_i^T
     //   R_eff(i,j) = L+[i,i] + L+[j,j] - 2*L+[i,j]
     //
     // EDGE CONDUCTANCES, THE INVERSE OF RESISTANCE:
-    //   L2 SIBLINGS          10.0   SHARED L2, NEAR-ZERO MIGRATION COST
+    //   L2 SIBLINGS          1000.0 SHARED L2, NEAR-ZERO MIGRATION COST
     //   SAME L3              3.0    SHARED LLC
     //   CROSS-DOMAIN SOCKET  1.0    INTERCONNECT HOP, ~8x CORE-TO-CORE LATENCY
     //   CROSS-SOCKET         0.3    NUMA HOP
     // THE SAME-DOMAIN RUNG IS RAISED RATHER THAN THE CROSS-DOMAIN CUT LOWERED, SO
     // SAME-L3 PEERS RANK AHEAD OF CROSS-L3 ONES WITHOUT MOVING lambda_2 -- THE
-    // CROSS-L3 CUT STAYS 1.0 AND tau AND codel_eq ARE UNCHANGED. ON A MONOLITHIC
+    // CROSS-L3 CUT STAYS 1.0 AND tau IS UNCHANGED. ON A MONOLITHIC
     // PART THE L3 RUNG COINCIDES WITH THE SOCKET RUNG.
     //
-    // O(n^3) FOR n CPUs, WHICH IS TRIVIAL AT STARTUP FOR n <= 256.
+    // O(n^4) FOR n CPUs BY THE JACOBI's PIVOT SEARCH, AT STARTUP AND AT A HOTPLUG.
     // REFERENCE: Christiano-Kelner-Madry-Spielman-Teng (STOC 2011),
     //            Chen-Kyng-Liu-Peng-Gutenberg-Sachdeva (FOCS 2022)
 
@@ -433,8 +446,8 @@ impl CpuTopology {
     // Make the edge very stiff -> R_eff(SMT-sib) ~ 0, which lands the Phi migration
     // barrier exactly at the physical-core / L2 boundary (a real cold-L2 refill)
     // instead of penalizing free intra-core moves. lambda_2 is the cross-domain Fiedler
-    // cut (independent of L2 stiffness) so tau is unchanged, and codel_eq is already
-    // clamped at its ceiling, so the oscillator timescales are invariant.
+    // cut (independent of L2 stiffness) so tau is unchanged; codel_eq reads the whole
+    // spectrum, so the stiff rung moves it up a little inside its band.
     const CONDUCTANCE_L2: f64 = 1000.0; // L2 / SMT SIBLINGS
     const CONDUCTANCE_LLC: f64 = 3.0; // SAME L3 (ABOVE SOCKET; always-on rung)
     const CONDUCTANCE_SOCKET: f64 = 1.0; // SAME SOCKET, CROSS-DOMAIN (IF HOP) -- OR MONOLITHIC SAME-SOCKET
@@ -453,18 +466,6 @@ impl CpuTopology {
     const ICOND_CROSS: i128 = 3;
     const ICOND_RECOVER: f64 = 10.0; // undo the x10 conductance scale
     const REFF_EXACT_MAX_CPUS: usize = 24;
-
-    // SPILL-Phi PLACEMENT DEPTH THRESHOLDS. RUST FOLDS R_eff INTO A PER-PEER
-    // DSQ-DEPTH CAP THE BPF SPILL HELPER APPLIES: NEAR PEERS (R_eff~0) ACCEPT
-    // SPILLS UP TO SPILL_NEAR_DEPTH, THE MOST DISTANT ONLY WHEN NEAR-EMPTY
-    // (SPILL_FAR_DEPTH). MONOLITHIC (NO DISTANCE STRUCTURE TO PRICE) -> FLAT
-    // SPILL_MONO_DEPTH.
-    // FAR_DEPTH=1 IS THE SHIPPED SETTING: THE STRICT FORM -- A FAR PEER TAKES
-    // A SPILL ONLY WHEN EMPTY. MEASURED ON IT: LOCALITY 77.9% CACHE-LOCAL AT
-    // 86k MIGRATIONS/s, LONGRUN p99 0.58x VS THE ARCHIVED PEAK, ipc NEUTRAL;
-    // AN UNPROVEN BURST/MIXED DRIFT (~1.2x, p >= 0.67 AT N=2) IS TRACKED,
-    // WITH A FAR_DEPTH=2 A/B QUEUED IN ROADMAP.md. CHANGE THIS VALUE ONLY
-    // WITH THAT A/B IN HAND.
 
     // BUILD WEIGHTED GRAPH LAPLACIAN FROM CPU TOPOLOGY
     // Conductance edge weight between two CPUs, derived from the cache hierarchy.
@@ -498,17 +499,16 @@ impl CpuTopology {
         l
     }
 
-    // ---- T2: emergent domain cut (SOSA min-conductance) --------------------
+    // THE EMERGENT DOMAIN CUT (SOSA min-conductance).
     // The discrete cache domain layer is replaced by domains that EMERGE from the
     // cache graph. The boundary is the min-conductance cut: phi = cut_weight /
     // min(vol_a, vol_b). Low phi = a loosely-coupled seam = a real domain edge;
     // the phi of the cut IS the cross-domain crossing price (THE FLAG: the price
-    // draws the boundary, no gate). Balance-free -- the seam falls where the
-    // silicon divides (asymmetric X3D / P+E included), not where volume balances.
+    // draws the boundary, no gate). phi alone leans to equal halves, so a cut over
+    // several L3s takes each of them whole: Every seam is one the silicon has.
 
     // Conductance phi of a bipartition of `members` (in_side[c] = c is on side A).
-    // O(|members|^2); boot-time only. The random-walk variant (next) avoids the
-    // full scan for large N -- this exact form is the ground-truth + the price.
+    // O(|members|^2), asked once a prefix by the sweep below; boot-time only.
     fn cut_conductance(&self, members: &[usize], in_side: &[bool]) -> f64 {
         let mut cut = 0.0f64;
         let (mut vol_a, mut vol_b) = (0.0f64, 0.0f64);
@@ -537,9 +537,9 @@ impl CpuTopology {
         }
     }
 
-    // Fiedler vector (eigenvector of lambda_2) of the full graph -- the ground
-    // truth the scalable random-walk cut is cross-checked against. eigenvectors
-    // are column-major: component i of eigenvector k is eigenvectors[i*n + k].
+    // Fiedler vector (eigenvector of lambda_2), the order domain_cut sweeps in.
+    // eigenvectors are column-major: component i of eigenvector k is
+    // eigenvectors[i*n + k].
     fn fiedler_vector(eigenvalues: &[f64], eigenvectors: &[f64], n: usize) -> Vec<f64> {
         let mut idx: Vec<usize> = (0..n).collect();
         idx.sort_by(|&a, &b| {
@@ -557,6 +557,13 @@ impl CpuTopology {
         members
             .windows(2)
             .all(|w| self.l2_domain[w[0]] == self.l2_domain[w[1]])
+    }
+
+    // True when every member shares one L3.
+    fn all_same_llc(&self, members: &[usize]) -> bool {
+        members
+            .windows(2)
+            .all(|w| self.llc_domain[w[0]] == self.llc_domain[w[1]])
     }
 
     // Min-conductance cut of an ARBITRARY CPU subset (recursion-safe). The global
@@ -582,35 +589,60 @@ impl CpuTopology {
         }
         let (ev, evec) = Self::symmetric_eigen(&lap, k);
         let fsub = Self::fiedler_vector(&ev, &evec, k); // local-indexed
+        self.sweep(members, &fsub)
+    }
+
+    // The sweep both cuts end in: members in the order of f, split at the prefix
+    // with the lowest phi. While the set spans L3s an L3 enters whole, at its mean f:
+    // phi is lowest near equal halves, and with an odd count of L3s a half ends
+    // inside the middle one, where the silicon has no seam.
+    fn sweep(&self, members: &[usize], f: &[f64]) -> Option<(Vec<usize>, Vec<usize>, f64)> {
+        let k = members.len();
+        let l3 = |i: usize| self.llc_domain[members[i]];
+        let spans = !self.all_same_llc(members);
+        let at: Vec<f64> = (0..k)
+            .map(|i| {
+                if !spans {
+                    return f[i];
+                }
+                let own: Vec<f64> = (0..k).filter(|&j| l3(j) == l3(i)).map(|j| f[j]).collect();
+                own.iter().sum::<f64>() / own.len() as f64
+            })
+            .collect();
         let mut order: Vec<usize> = (0..k).collect();
         order.sort_by(|&a, &b| {
-            fsub[a]
-                .partial_cmp(&fsub[b])
+            (at[a], l3(a), f[a])
+                .partial_cmp(&(at[b], l3(b), f[b]))
                 .unwrap_or(std::cmp::Ordering::Equal)
         });
         let mut in_side = vec![false; self.nr_cpus]; // global-indexed for cut_conductance
         let (mut best_phi, mut best_k) = (f64::INFINITY, 1usize);
         for s in 1..k {
             in_side[members[order[s - 1]]] = true; // grow the prefix (global id)
+            if spans && l3(order[s - 1]) == l3(order[s]) {
+                continue;
+            }
             let phi = self.cut_conductance(members, &in_side);
             if phi < best_phi {
                 best_phi = phi;
                 best_k = s;
             }
         }
-        let side_a: Vec<usize> = order[..best_k].iter().map(|&li| members[li]).collect();
-        let side_b: Vec<usize> = order[best_k..].iter().map(|&li| members[li]).collect();
-        Some((side_a, side_b, best_phi))
+        Some((
+            order[..best_k].iter().map(|&li| members[li]).collect(),
+            order[best_k..].iter().map(|&li| members[li]).collect(),
+            best_phi,
+        ))
     }
 
     // Below this many CPUs the exact eigen cut is cheap, so use it; above it,
-    // the O(n^3) Jacobi is the wall and the random-walk cut takes over. This is an
+    // the O(n^4) Jacobi is the wall and the random-walk cut takes over. This is an
     // implementation dispatch on cost, not a placement gate (THE FLAG untouched).
     const WALK_CUT_THRESHOLD: usize = 64;
 
     // SCALABLE min-conductance cut: the SAME sweep as domain_cut, but the vertex
     // ordering comes from a RANDOM WALK instead of an eigendecomposition -- no
-    // O(n^3) eigensolve, so it scales. Power iteration on the NORMALIZED operator
+    // O(n^4) eigensolve, so it scales. Power iteration on the NORMALIZED operator
     // M = 2I - L_sym, where L_sym = I - D^{-1/2} A D^{-1/2} is the symmetric
     // normalized Laplacian (eigenvalues in [0,2] regardless of edge-weight scale,
     // so stiff L2 edges don't dominate the shift the way a raw cI - L would). Its
@@ -620,7 +652,6 @@ impl CpuTopology {
     // The sweep order is f[i] = y[i] / sqrt(deg[i]) (un-normalizing back to the
     // walk eigenvector). Deterministic hash start (not a ramp -- ramps can align
     // with a non-Fiedler mode) so a topology yields the same domains every boot.
-    // Cross-checked against domain_cut as ground truth (the T2 gate).
     fn walk_cut(&self, members: &[usize]) -> Option<(Vec<usize>, Vec<usize>, f64)> {
         let k = members.len();
         if k < 2 {
@@ -660,10 +691,14 @@ impl CpuTopology {
             })
             .collect();
         deflate(&mut y);
+        // Unit length, as every step leaves it: the stop test below reads y as a unit
+        // vector, and a longer one passes it on the first step with nothing sorted.
+        let len = y.iter().map(|x| x * x).sum::<f64>().sqrt().max(1e-30);
+        y.iter_mut().for_each(|x| *x /= len);
         // A weak cut has a tiny normalized eigenvalue gap, so the per-iteration
         // rate is near 1 and convergence can take thousands of steps -- iterate to
         // CONVERGENCE (the direction stops moving), not a fixed count, capped high.
-        // Each step is O(k^2); a one-time boot cost, well under a millisecond.
+        // Each step is O(k^2), paid at boot and again at every hotplug.
         const MAX_ITERS: usize = 20_000;
         const TOL: f64 = 1e-10;
         let mut w = vec![0.0f64; k];
@@ -693,27 +728,11 @@ impl CpuTopology {
         }
         // Sweep order by the un-normalized walk eigenvector f[i] = y[i]/sqrt(deg).
         let f: Vec<f64> = (0..k).map(|i| y[i] * dis[i]).collect();
-        let mut order: Vec<usize> = (0..k).collect();
-        order.sort_by(|&a, &b| f[a].partial_cmp(&f[b]).unwrap_or(std::cmp::Ordering::Equal));
-        let mut in_side = vec![false; self.nr_cpus];
-        let (mut best_phi, mut best_k) = (f64::INFINITY, 1usize);
-        for s in 1..k {
-            in_side[members[order[s - 1]]] = true;
-            let phi = self.cut_conductance(members, &in_side);
-            if phi < best_phi {
-                best_phi = phi;
-                best_k = s;
-            }
-        }
-        Some((
-            order[..best_k].iter().map(|&li| members[li]).collect(),
-            order[best_k..].iter().map(|&li| members[li]).collect(),
-            best_phi,
-        ))
+        self.sweep(members, &f)
     }
 
     // Dispatch: exact eigen cut below the threshold, scalable random-walk cut
-    // above. Both produce the same boundary on real cache graphs (gate-tested).
+    // above. Both part the sockets first and keep every L3 whole (tests/topology.rs).
     fn best_cut(&self, members: &[usize]) -> Option<(Vec<usize>, Vec<usize>, f64)> {
         if members.len() <= Self::WALK_CUT_THRESHOLD {
             self.domain_cut(members)
@@ -724,8 +743,8 @@ impl CpuTopology {
 
     // Recurse the cut into the emergent domain tree. Leaf when the members are a
     // single L2 group (or one CPU) -- maximally coupled, no seam. Each Cut carries
-    // its phi (the crossing price). This IS de-facto NUMA: the boundary is drawn
-    // by the conductance landscape, not a hardcoded topology table.
+    // its phi (the crossing price). The boundary is drawn by the conductance
+    // landscape, one weight a cache rung, not by a table of domains.
     pub fn build_domain_tree(&self, members: &[usize]) -> DomainNode {
         if members.len() <= 1 || self.all_same_l2(members) {
             return DomainNode::Leaf(members.to_vec());
@@ -740,18 +759,22 @@ impl CpuTopology {
         }
     }
 
-    // Compute the emergent domain tree over all online CPUs -- the de-facto-NUMA
-    // hierarchy from which T3's bounded-local steal reads its locality clusters
-    // and per-cut crossing prices. Public: the T2 -> T3 hand-off point.
+    // Compute the emergent domain tree over every CPU id -- the L3s and the cores
+    // inside them, from which the domain map takes its partition and the steal's
+    // pair-split hold its per-cut crossing prices.
     pub fn compute_domain_tree(&self) -> DomainNode {
         self.build_domain_tree(&(0..self.nr_cpus).collect::<Vec<_>>())
     }
 
-    // Log the emergent domains at boot -- observability that the tree the steal
-    // will climb matches the silicon: atomic-domain count, cut depth, the
+    // Log the emergent domains at boot -- observability that the tree the domain
+    // map comes from matches the silicon: atomic-domain count, cut depth, the
     // crossing-price (phi) range, and the first leaves.
-    pub fn log_domains(&self, tree: &DomainNode) {
-        let leaves = tree.leaves();
+    pub fn log_domains(&self, cpus: &[u32], tree: &DomainNode) {
+        let leaves: Vec<Vec<u32>> = tree
+            .leaves()
+            .iter()
+            .map(|l| l.iter().map(|&at| cpus[at]).collect())
+            .collect();
         let phis = tree.cut_phis();
         let (pmin, pmax) = phis.iter().fold((f64::INFINITY, 0.0f64), |(lo, hi), &p| {
             (lo.min(p), hi.max(p))
@@ -767,11 +790,11 @@ impl CpuTopology {
         log_info!("EMERGENT DOMAINS: leaves {}", preview.join(" "));
     }
 
-    // T3b.1: the per-CPU-pair crossing-price matrix the bounded steal reads.
+    // The per-CPU-pair crossing-price matrix the bounded steal reads.
     // m[i*n + j] = (phi * 1e6) of the LCA cut separating CPU i and CPU j -- the
-    // price to steal across that emergent domain boundary. A LOW phi is a loose
-    // seam (a major boundary -- socket / cross-L3 -- far, needs more imbalance to
-    // cross); a HIGH phi is a tight seam (near). Same-leaf pairs share NO cut:
+    // price to split a pair across that boundary. phi rises with how tight a seam
+    // is and with the size of the set it cuts, so over many L3s a far seam can
+    // read above a near one. Same-leaf pairs share NO cut:
     // sentinel u32::MAX = maximally local, the steal never has to "cross" for them.
     // Replaces the discrete domain map's discrete same/different-cache domain test with a continuous,
     // emergent boundary price (THE FLAG: priced, not gated).
@@ -807,7 +830,7 @@ impl CpuTopology {
         v.len().max(1)
     }
 
-    // T3b.2: partition CPUs into emergent domains -- the discrete domain map
+    // Partition CPUs into emergent domains -- the discrete domain map
     // replacement. Descend the tree from the root, repeatedly splitting the
     // frontier subtree whose cut has the LOWEST phi (the coarsest, most-separable
     // seam) until `target` domains exist or no cut remains. Each resulting subtree
@@ -816,12 +839,15 @@ impl CpuTopology {
     pub fn domain_partition(&self, tree: &DomainNode, target: usize) -> Vec<u32> {
         let mut frontier: Vec<&DomainNode> = vec![tree];
         while frontier.len() < target.max(1) {
-            let mut best: Option<(usize, f64)> = None;
+            // A set that spans L3s goes ahead of any inside one: phi rises with a
+            // set's size, so the seam through one L3 can read lower than theirs.
+            let mut best: Option<(usize, (bool, f64))> = None;
             for (i, node) in frontier.iter().enumerate() {
-                if let DomainNode::Cut { phi, .. } = node
-                    && best.is_none_or(|(_, bp)| *phi < bp)
-                {
-                    best = Some((i, *phi));
+                if let DomainNode::Cut { phi, .. } = node {
+                    let at = (self.all_same_llc(&node.leaves().concat()), *phi);
+                    if best.is_none_or(|(_, b)| at < b) {
+                        best = Some((i, at));
+                    }
                 }
             }
             let Some((idx, _)) = best else { break }; // no cuts left to split
@@ -850,8 +876,8 @@ impl CpuTopology {
     // CPUs. COUNTED OFF THE SAME rank THE BPF WALK READS AND THE SAME cpu_dom THE
     // SPILL BOUNDS ITSELF BY, SO THE BOUND CANNOT DISAGREE WITH THE WALK.
     //
-    // THE PREFIX IS WHAT MATTERS. build_affinity_rank SORTS BY R_eff ASCENDING AND
-    // THE CACHE RUNGS ARE ORDERED, SO A CPU'S SAME-DOMAIN PEERS OCCUPY AN UNBROKEN
+    // THE PREFIX IS WHAT MATTERS. build_affinity_rank SORTS BY CACHE RUNG FIRST AND
+    // BY R_eff INSIDE A RUNG, SO A CPU'S SAME-DOMAIN PEERS OCCUPY AN UNBROKEN
     // PREFIX -- THE COUNT IS THEREFORE THE INDEX OF THE FIRST CROSS-DOMAIN SLOT,
     // WHICH IS THE BUDGET AT WHICH THE WALK LEAVES THE DOMAIN. THE LOOP STOPS AT
     // THE FIRST NON-MEMBER RATHER THAN COUNTING MEMBERSHIP ANYWHERE IN THE ROW.
@@ -1001,11 +1027,11 @@ impl CpuTopology {
     // ORDER THEY FOLLOW THIS CPU AROUND THE ID RING.
     // Returns flat array: affinity_rank[cpu * nr_cpus + slot] = target_cpu
     // RUNG FIRST: AN UNEVEN PART (5+3 L3s AT 8C) NEVER RANKS THE OTHER L3 AHEAD OF
-    // ITS OWN, AT ANY LOAD (research t10, t21d). ROTATED TIES: BROKEN BY THE LOWEST
+    // ITS OWN, AT ANY LOAD. ROTATED TIES: BROKEN BY THE LOWEST
     // ID, EVERY IDLE CPU OF A RUNG WALKS THE SAME VICTIMS IN THE SAME ORDER AND
     // THE FIRST QUALIFYING PEER TAKES EVERY STEAL; ROTATED, EACH CPU MEETS ITS
-    // EQUIDISTANT PEERS STARTING AT A DIFFERENT ONE (t21b, t21f).
-    fn build_affinity_rank(&self, reff: &[f64], n: usize) -> Vec<u32> {
+    // EQUIDISTANT PEERS STARTING AT A DIFFERENT ONE.
+    pub fn build_affinity_rank(&self, reff: &[f64], n: usize) -> Vec<u32> {
         let mut rank = vec![0u32; n * n];
         let rung = |a: usize, b: usize| -> u8 {
             if self.l2_domain[a] == self.l2_domain[b] {
@@ -1154,10 +1180,10 @@ impl CpuTopology {
         };
         let rank = self.build_affinity_rank(&reff, n);
         let codel_eq_ns = compute_codel_eq_ns(&eigenvalues, n, tau_ns);
-        // DISTANCE SCALE: calibrated so the most distant pair (max R_eff)
-        // maps to ~tau of required steal-wait, an SMT sibling (R_eff ~ 0) to ~0. Only
-        // sustained backlog (~tau) justifies a far move; a single queued slice does
-        // not. reff_norm uses the same 1e6 scale the BPF reff_value map stores.
+        // DISTANCE SCALE: calibrated so the most distant pair (max R_eff) maps to tau
+        // and an SMT sibling (R_eff ~ 0) to ~0. The emit caps what it gives at twice
+        // the CoDel equilibrium, which every non-sibling pair reaches on the 12C
+        // reference. reff_norm uses the 1e6 scale the emit prices R_eff on.
         // ALWAYS computed: on a single-L3 part the most distant pair is the cross-L2
         // (cross-core) max, so reff_norm auto-calibrates the brake to the L2 boundary
         // instead of vanishing -- the continuous metric drives placement on EVERY
@@ -1185,9 +1211,15 @@ impl CpuTopology {
     // topology end (nr_cpus - 1) are written as explicit u32::MAX
     // sentinels so the BPF early-exit fires correctly -- map zero-init
     // would otherwise alias to "CPU 0" and silently mis-route.
+    //
+    // cpus IS EACH PLACE'S CPU NUMBER, WHICH KEYS A ROW AND FILLS ITS SLOTS. A CPU
+    // BELOW nr_ids THAT IS NOT AMONG THEM IS OFF, AND ITS ROW IS CLOSED AT ITS
+    // FIRST SLOT: IT IS NO PEER, AND A WALK THAT STARTS FROM IT ENDS AT ONCE.
     pub fn populate_affinity_rank_map(
         &self,
         sched: &Scheduler,
+        cpus: &[u32],
+        nr_ids: usize,
         reff: &[f64],
         rank: &[u32],
         phi_dist_scale_q16: u64,
@@ -1216,10 +1248,12 @@ impl CpuTopology {
         let reff_floor = if rmin == f64::MAX { 0 } else { to_scaled(rmin) };
         let reff_span = to_scaled(rmax).saturating_sub(reff_floor);
         for cpu in 0..self.nr_cpus {
+            let id = cpus[cpu];
             for slot in 0..valid {
                 let val = rank[cpu * self.nr_cpus + slot];
-                sched.write_affinity_rank(cpu as u32, slot as u32, val)?;
-                // T3b.1: the emergent-domain crossing price to this ranked peer,
+                let peer = cpus.get(val as usize).copied().unwrap_or(u32::MAX);
+                sched.write_affinity_rank(id, slot as u32, peer)?;
+                // The emergent-domain crossing price to this ranked peer,
                 // 1:1 with the rank slot (sentinel for an out-of-range peer id).
                 // IF phi_dist_scale_q16 IS 0 (tau UNSET; ITS FLOOR PREVENTS IT) THE STEAL
                 // DOES NO R_eff DISTANCE PRICING; MAKE THE CROSSING PRICE
@@ -1234,20 +1268,20 @@ impl CpuTopology {
                         .copied()
                         .unwrap_or(u32::MAX)
                 };
-                sched.write_domain_phi(cpu as u32, slot as u32, dphi)?;
-                // FOLD THE PHI DISTANCE PENALTY AT INIT: reff_value stores the
-                // final steal extra-wait in ns, (R_eff * phi_dist_scale_q16) >> 16,
-                // so the BPF steal does one indexed read and no multiply. The 1e6
+                sched.write_domain_phi(id, slot as u32, dphi)?;
+                // FOLD THE PHI DISTANCE PENALTY AT DETECT: reff_value stores the
+                // final extra wait in ns, (R_eff * phi_dist_scale_q16) >> 16, so
+                // the requeue preempt does one indexed read and no multiply. The 1e6
                 // scale matches build_affinity_rank's sort key. phi_dist_scale_q16
-                // is computed on every part, a single-L3 one included; 0 only with tau unset -> flat
-                // codel_target (exact prior behavior).
-                // CEILING-ONLY CLAMP (shipped with SPILL-Phi; deliberately no
-                // floor): an unclamped toll scales toward tau itself (~40ms,
-                // the magnitude behind three hard freezes in the postmortem
-                // record); cap it at 2*codel_eq_ns. NO floor -- dist_extra is a
+                // is computed on every part, a single-L3 one included; it is 0 only
+                // with tau unset, which leaves a flat codel_target.
+                // CEILING-ONLY CLAMP, deliberately no floor: An unclamped toll
+                // scales toward tau itself (~40ms), so it is capped at
+                // 2*codel_eq_ns.
+                // NO floor -- dist_extra is a
                 // per-peer price that must reach ~0 for a genuinely near peer (an
-                // SMT sibling stays freely relievable), and STEP 1's phi_thresh
-                // already adds the uniform codel_target_ns base on top.
+                // SMT sibling stays freely relievable), and requeue_kick_flag
+                // adds the codel_target_ns base on top.
                 let r_scaled = (reff[cpu * self.nr_cpus + val as usize] * 1_000_000.0)
                     .round()
                     .clamp(0.0, u32::MAX as f64) as u64;
@@ -1259,13 +1293,13 @@ impl CpuTopology {
                         .min(codel_eq_ns.saturating_mul(2))
                         .min(u32::MAX as u64) as u32
                 };
-                sched.write_reff_value(cpu as u32, slot as u32, dist_extra)?;
+                sched.write_reff_value(id, slot as u32, dist_extra)?;
                 // THE SAME R_eff SHAPE, WITH NO TIME UNIT ON IT. reff_value folds
-                // the distance against TAU because that is the steal's question:
-                // only sustained backlog (~tau) justifies a far pull. The wake-path
-                // placement sites ask a different question against a comparand two
-                // orders smaller -- one codel_target (233-667us) -- so the tau fold
-                // is 20-170x oversized there and settles those tests by itself.
+                // the distance against TAU and caps it at two equilibria, which every
+                // non-sibling pair reaches at 12C. The steal and the warm stay ask how
+                // far a peer is against a comparand far smaller than tau, one
+                // codel_target (233-667us there), so the tau fold
+                // is oversized for them and settles those tests by itself.
                 // Emit the fraction instead and let each consumer multiply by the
                 // yardstick its own comparison uses. Q16, so 65536 == the most
                 // distant pair on this machine; bounded at every topology, which is
@@ -1277,19 +1311,33 @@ impl CpuTopology {
                 } else {
                     ((r_scaled.saturating_sub(reff_floor) << 16) / reff_span).min(65536) as u32
                 };
-                sched.write_reff_frac(cpu as u32, slot as u32, frac_q16)?;
+                sched.write_reff_frac(id, slot as u32, frac_q16)?;
             }
             for slot in valid..stride {
-                sched.write_affinity_rank(cpu as u32, slot as u32, u32::MAX)?;
-                sched.write_reff_value(cpu as u32, slot as u32, u32::MAX)?;
-                sched.write_reff_frac(cpu as u32, slot as u32, u32::MAX)?;
-                sched.write_domain_phi(cpu as u32, slot as u32, u32::MAX)?;
+                sched.write_affinity_rank(id, slot as u32, u32::MAX)?;
+                sched.write_reff_value(id, slot as u32, u32::MAX)?;
+                sched.write_reff_frac(id, slot as u32, u32::MAX)?;
+                sched.write_domain_phi(id, slot as u32, u32::MAX)?;
             }
+        }
+        // SLOT 0 CLOSES A ROW: EVERY WALK ENDS AT ITS FIRST SENTINEL, AND THE TWO
+        // READS THAT TAKE NO WALK (THE REQUEUE'S HOLD, THE WARM STAY) TAKE SLOT 0.
+        for id in (0..nr_ids as u32).filter(|id| !cpus.contains(id)) {
+            sched.write_affinity_rank(id, 0, u32::MAX)?;
+            sched.write_reff_value(id, 0, u32::MAX)?;
+            sched.write_reff_frac(id, 0, u32::MAX)?;
+            sched.write_domain_phi(id, 0, u32::MAX)?;
         }
         Ok(())
     }
 
-    pub fn log_resistance_affinity(&self, reff: &[f64], rank: &[u32], spectrum: TopologySpectrum) {
+    pub fn log_resistance_affinity(
+        &self,
+        cpus: &[u32],
+        reff: &[f64],
+        rank: &[u32],
+        spectrum: TopologySpectrum,
+    ) {
         log_info!(
             "TOPOLOGY SPECTRUM: lambda2={:.4} tau={}ms codel_eq={}us",
             spectrum.fiedler,
@@ -1297,7 +1345,7 @@ impl CpuTopology {
             spectrum.codel_eq_ns / 1_000
         );
         let n = self.nr_cpus;
-        // LOG TOP 3 AFFINITIES FOR CPU 0
+        // LOG TOP 3 AFFINITIES FOR THE FIRST CPU
         let mut parts = Vec::new();
         for slot in 0..3.min(n - 1) {
             let target = rank[slot] as usize;
@@ -1305,9 +1353,13 @@ impl CpuTopology {
                 break;
             }
             let r = reff[target];
-            parts.push(format!("CPU{}(R={:.3})", target, r));
+            parts.push(format!("CPU{}(R={:.3})", cpus[target], r));
         }
-        log_info!("RESISTANCE AFFINITY: CPU 0 rank: {}", parts.join(", "));
+        log_info!(
+            "RESISTANCE AFFINITY: CPU {} rank: {}",
+            cpus[0],
+            parts.join(", ")
+        );
 
         // LOG L2 VS NON-L2 R_EFF FOR FIRST CPU
         if n >= 2 {
@@ -1368,47 +1420,4 @@ fn parse_cpu_list(s: &str) -> Vec<u32> {
     result.sort();
     result.dedup();
     result
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn topo(l2: &[u32], llc: &[u32]) -> CpuTopology {
-        let n = l2.len();
-        let mut l2_groups = vec![Vec::new(); *l2.iter().max().unwrap() as usize + 1];
-        for (c, &g) in l2.iter().enumerate() {
-            l2_groups[g as usize].push(c as u32);
-        }
-        CpuTopology {
-            nr_cpus: n,
-            l2_domain: l2.to_vec(),
-            l2_groups,
-            socket_domain: vec![0; n],
-            llc_domain: llc.to_vec(),
-            nr_sockets: 1,
-        }
-    }
-
-    // AN UNEVEN 5+3 PART WHOSE R_eff RANKS A CROSS-L3 PEER AHEAD OF AN OWN-L3 ONE
-    // STILL WALKS L2, THEN ITS OWN L3, THEN THE OTHER; AND EQUIDISTANT PEERS MEET
-    // EACH CPU IN A DIFFERENT ORDER.
-    #[test]
-    fn rank_walks_rungs_in_order_and_rotates_ties() {
-        let t = topo(&[0, 0, 1, 1, 2, 3, 3, 4], &[0, 0, 0, 0, 0, 1, 1, 1]);
-        let n = 8;
-        let mut reff = vec![1.0; n * n];
-        reff[5] = 0.1;
-        reff[4] = 0.5;
-        let rank = t.build_affinity_rank(&reff, n);
-        assert_eq!(rank[0], 1);
-        assert!(rank[1..4].iter().all(|c| [2, 3, 4].contains(c)));
-        assert!(rank[4..7].iter().all(|c| [5, 6, 7].contains(c)));
-        assert_eq!(rank[7], u32::MAX);
-
-        let flat = topo(&[0, 1, 2, 3], &[0, 0, 0, 0]);
-        let rank = flat.build_affinity_rank(&vec![1.0; 16], 4);
-        assert_eq!(&rank[0..3], &[1, 2, 3]);
-        assert_eq!(&rank[4..7], &[2, 3, 0]);
-    }
 }

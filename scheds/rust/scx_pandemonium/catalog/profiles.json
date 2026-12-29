@@ -2,7 +2,7 @@
   {
     "id": "pandemonium-bpf",
     "label": "PANDEMONIUM, BPF only",
-    "description": "PANDEMONIUM without its adaptive layer.",
+    "description": "PANDEMONIUM without its Adaptive Layer.",
     "sched": "scx_pandemonium",
     "args": [
       "--no-adaptive"

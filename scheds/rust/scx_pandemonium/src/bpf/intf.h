@@ -27,9 +27,9 @@ typedef long long s64;
 // KERNEL PROCESS FLAGS (NOT IN vmlinux.h -- THESE ARE #define MACROS)
 #define PF_KTHREAD 0x00200000
 
-// THE PLACEMENT BASE COST's RAIL, ONE DEFINITION FOR BOTH SIDES: BPF HOLDS tau's
-// COST AND THE LAYER's phi_base_ns TO IT, AND THE LAYER HOLDS WHAT IT WRITES TO
-// IT. bpf_intf.rs MIRRORS IT AND ITS TEST READS THESE LINES.
+// THE PLACEMENT COST's RAIL, ONE DEFINITION FOR BOTH SIDES: BPF HOLDS tau's BASE
+// COST AND THE CROSSING THE LAYER WRITES (phi_base_ns) TO IT, AND THE LAYER HOLDS
+// WHAT IT WRITES TO IT. bpf_intf.rs MIRRORS IT AND ITS TEST READS THESE LINES.
 #define PHI_BASE_MIN_NS  5000ULL
 #define PHI_BASE_MAX_NS  100000ULL
 
@@ -41,8 +41,14 @@ typedef long long s64;
 #define SLICE_MIN_NS            100000ULL
 #define SLICE_STANDING_TARGETS  4ULL
 
+// HOW SOON AFTER ITS WAKES A WAKER MUST BLOCK TO READ AS ONE THAT LEAVES ITS CPU,
+// FOR A SYNC WAKE WHILE waker_leave_ns IS UNWRITTEN: THE LAYER'S OWN NUMBER, SO A
+// SYNC WAKER IS JUDGED ALIKE ON BOTH ARMS. tuning.rs MIRRORS IT AND bpf_intf.rs's
+// TEST READS THIS LINE.
+#define WAKER_LEAVE_NS          25000ULL
+
 // TUNING KNOBS -- RUST ADAPTIVE LOOP WRITES THESE, BPF READS THEM
-// SINGLE-ELEMENT BPF_MAP_TYPE_ARRAY, UPDATED EVERY 50-1000MS
+// ONE ELEMENT OF A BPF_MAP_TYPE_PERCPU_ARRAY, A SET PER CPU, WRITTEN AT 1HZ
 struct tuning_knobs {
 	u64 slice_ns;           // BASE TIME SLICE (DEFAULT 1MS)
 	u64 batch_slice_ns;     // BATCH TASK SLICE CEILING (DEFAULT 20MS)
@@ -51,67 +57,20 @@ struct tuning_knobs {
 	                        // 0 = UNWRITTEN, BPF FALLBACKS STAY IN EFFECT
 	u64 codel_eq_ns;        // CODEL EQUILIBRIUM, A POSITION IN THE TARGET BAND
 	                        // FROM THE SPECTRAL-GAP DEFICIT. 0 = UNWRITTEN
-	u64 phi_base_ns;        // THE PLACEMENT BASE COST THE LAYER MEASURED: THE
-	                        // MEDIAN OVER TASKS OF A TASK's MEDIAN STINT AFTER A
-	                        // CROSS-L3 WAKE LESS AFTER A SAME-L3 ONE (research
-	                        // t14), ON [PHI_BASE_MIN_NS, PHI_BASE_MAX_NS] ON BOTH
-	                        // SIDES. 0 = UNWRITTEN: tau's COST STANDS, AND A 0
-	                        // WRITTEN AFTER A VALUE RESTORES IT
+	u64 phi_base_ns;        // WHAT A MOVE ACROSS AN L3 PAYS ON TOP OF THE BASE
+	                        // COST, AS THE LAYER MEASURED IT: THE MEDIAN OVER
+	                        // TASKS OF A TASK's MEDIAN STINT AFTER A CROSS-L3
+	                        // WAKE LESS AFTER A SAME-L3 ONE, ON
+	                        // [PHI_BASE_MIN_NS, PHI_BASE_MAX_NS] ON BOTH SIDES.
+	                        // 0 = NO READING: A CROSSING PAYS THE BASE COST ALONE
 	u64 standing_targets;   // CoDel TARGETS A STANDING TASK MAY HOLD THE CPU
 	                        // FOR. 0 = UNWRITTEN, SLICE_STANDING_TARGETS STANDS
 	u64 waker_leave_ns;     // A WAKER THAT STOPS THIS SOON AFTER ITS WAKES SEATS
-	                        // A PARTNER AS A SYNC WAKER DOES. 0 = OFF
+	                        // A PARTNER AS A SYNC WAKER DOES, WHERE THE PARTNER
+	                        // RUNS NEXT. 0 = OFF, AND A SYNC WAKER IS JUDGED BY
+	                        // WAKER_LEAVE_NS
 	// THE PHI DISTANCE PENALTY IS NOT A KNOB: RUST PRE-FOLDS IT INTO THE
 	// reff_value MAP IN NS AT TOPOLOGY DETECT AND BPF READS THAT MAP.
-};
-
-// PER-CPU STATISTICS (BPF_MAP_TYPE_PERCPU_ARRAY VALUE)
-// RUST READS THESE FOR WORKLOAD REGIME DETECTION
-struct pandemonium_stats {
-	u64 nr_dispatches;      // TOTAL TASKS DISPATCHED (ALL PATHS)
-	u64 nr_idle_hits;       // SELECT_CPU FAST PATH -> SCX_DSQ_LOCAL
-	u64 nr_shared;          // ENQUEUE SEATS, EVERY TIER
-	u64 nr_preempt;         // TICK PREEMPTIONS (BATCH TASK YIELDED)
-	u64 wake_lat_sum;       // SUM WAKEUP->RUN LATENCY (NS)
-	u64 wake_lat_samples;   // COUNT OF WAKEUP LATENCY SAMPLES
-	u64 nr_keep_running;    // TASKS REPLENISHED VIA keep_running()
-	u64 nr_hard_kicks;      // ENQUEUE: SCX_KICK_PREEMPT (FRESH WAKEUP)
-	u64 nr_soft_kicks;      // ENQUEUE: SOFT NUDGE (RE-ENQUEUE)
-	u64 nr_enq_wakeup;      // ENQUEUE: TASK JUST WOKE UP (!ran_since_wake)
-	u64 nr_enq_requeue;     // ENQUEUE: TASK RE-ENQUEUED (ran_since_wake)
-	u64 wake_lat_idle_sum;  // LATENCY SUM: IDLE FAST PATH (NS)
-	u64 wake_lat_idle_cnt;  // LATENCY COUNT: IDLE FAST PATH
-	u64 wake_lat_kick_sum;  // LATENCY SUM: HARD-KICKED ENQUEUE (NS)
-	u64 wake_lat_kick_cnt;  // LATENCY COUNT: HARD-KICKED ENQUEUE
-	// L2 CACHE AFFINITY, COUNTED IN select_cpu() IDLE PATH AND enqueue() TIER 1
-	u64 nr_l2_hit_batch;
-	u64 nr_l2_miss_batch;
-	u64 nr_l2_hit_interactive;
-	u64 nr_l2_miss_interactive;
-	u64 nr_reenqueue;       // TASKS RESCUED BY scx_bpf_reenqueue_local()
-	u64 nr_rescue;          // DISPATCHES THAT SERVED A LANE PAST codel_target_ns,
-	                        // THE OSCILLATOR'S FORCING TERM
-	// CROSS-DOMAIN LANDINGS BY PLACEMENT PATH, INDEXED BY XDOM_* BELOW. THE
-	// [KNOBS] LINE's scatter_pct SUMS THE PLACEMENT PATHS XDOM_SEL_* AND
-	// XDOM_ENQ_T1; THE STEAL, XDOM_STEAL, IS EXCLUDED FROM IT. SLOTS 5 AND 7 ARE
-	// RETIRED AND STAY ZERO.
-	u64 nr_cross_domain[8];
-	u64 nr_osc_park;        // OSCILLATOR ENVELOPE PARK ENTRIES (CPU-0 TICK)
-	u64 nr_spill_kick_preempt; // select_cpu SEATS REDIRECTED OFF AN IDLE PICK
-	                        // ONTO A BUSY SPILL CPU, KICKED SCX_KICK_PREEMPT
-	u64 nr_steal;           // EVERY SUCCESSFUL STEP 1 PEER move_to_local,
-	                        // CROSS- AND SAME-DOMAIN
-	u64 nr_kick_declined;   // requeue_kick_flag RETURNING KICK_NONE,
-	                        // SELF-TARGETED ONLY. NO KFUNC WAS CALLED
-	u64 nr_steal_lost;      // STEP 1 MOVES LOST TO ANOTHER THIEF OR THE PEER'S
-	                        // OWN STEP 0; THE WALK WENT ON TO THE NEXT PEER
-	u64 nr_steal_base_held; // PEER HEADS A STEAL WALK LEFT THAT tau's BASE COST
-	                        // WOULD HAVE TAKEN: THE LIVE BASE COST's REFUSALS.
-	                        // ZERO WHILE THE APPLIED COST IS tau's (THE BPF ARM)
-	u64 nr_sleepless_cut;  // TIER 2 WAKES THAT MAY NOT CUT, SEATED BY THE CUT
-	                        // ON A CPU WHOSE RESIDENT DOES NOT SLEEP
-	u64 nr_sleepless_miss;  // THE SAME WAKES THAT FOUND NO SUCH RESIDENT WITHIN
-	                        // THE WALK AND WAITED IN ORDER
 };
 
 // PER-CPU QUEUE RING. EACH TICK ADDS THIS CPU'S SEAT DEPTH, ITS LANE'S DEPTH
@@ -136,10 +95,10 @@ struct depth_slot {
 	u32 wait_us;            // SUM OF THE QUEUE WAITS THOSE RUNS ENDED, IN US:
 	                        // THE QUEUE CLOCK, INSERT (OR WAKE) TO RUNNING
 	u32 idle;               // OF THE WAKES, THOSE select_cpu SEATED ON AN IDLE
-	                        // CPU: nr_idle_hits, PER BUCKET
+	                        // CPU: THE IDLE HITS, PER BUCKET
 	u32 min_wait_us;        // THE SHORTEST QUEUE WAIT THOSE RUNS ENDED, IN US:
 	                        // CoDel's STANDING-QUEUE TEST. MEANINGFUL WHEN runs > 0
-	u32 _pad;
+	u32 max_wait_us;        // THE LONGEST ONE, IN US: THE LAYER's TAIL
 };
 
 struct depth_ring {
@@ -148,22 +107,12 @@ struct depth_ring {
 	struct depth_slot slot[DEPTH_RING_SLOTS];
 };
 
-// PER-CPU FLOW ROW. running() COUNTS, ON THE CPU THE TASK NOW RUNS ON, WHERE
-// EACH ARRIVAL CAME FROM: wake[s] FOR A WAKE WHOSE WAKER RAN ON CPU s, mig[s]
-// FOR A RUN WHOSE PREVIOUS RUN WAS ON CPU s, ANOTHER CPU. CUMULATIVE AND
-// WRAPPING; THE LOOP TAKES PER-TICK DELTAS. CPU d's ROW IS THE FLOW GRAPH'S
-// EDGES INTO d.
-struct flow_row {
-	u32 wake[MAX_CPUS];
-	u32 mig[MAX_CPUS];
-};
-
 // PER-CPU REFILL LEDGER. stopping() APPENDS ONE RECORD PER RUN THAT ENDED A
-// CLASSED WAKE (running(): FROM ANOTHER CPU, NOT FROM THE IDLE TASK, NOT A
-// KTHREAD's): (pid << 1 | crossed) << 32 | service_ns, crossed WHEN THE WAKER's
-// CPU SITS IN ANOTHER DOMAIN (L3), THE SERVICE SATURATED AT u32. head COUNTS
-// EVERY APPEND AND WRAPS; THE NEWEST RECORD IS rec[(head - 1) % REFILL_RING_SLOTS].
-// POWER OF TWO.
+// CLASSED WAKE (running(): FROM A TASK ON ANOTHER CPU, NOT THE IDLE TASK, NOT AN
+// INTERRUPT AND NOT OF A KTHREAD): (pid << 1 | crossed) << 32 | service_ns,
+// crossed WHEN THE WAKER's CPU SITS IN ANOTHER DOMAIN (L3), THE SERVICE SATURATED
+// AT u32. head COUNTS EVERY APPEND AND WRAPS; THE NEWEST RECORD IS
+// rec[(head - 1) % REFILL_RING_SLOTS]. POWER OF TWO.
 #define REFILL_RING_SLOTS 1024
 
 struct refill_ring {
@@ -171,16 +120,5 @@ struct refill_ring {
 	u32 _pad;
 	u64 rec[REFILL_RING_SLOTS];
 };
-
-// XDOM PATH INDICES FOR pandemonium_stats.nr_cross_domain[] (DIAGNOSTIC).
-// THE INDICES ARE POSITIONAL IN ARCHIVED PROM LABELS: NEVER RENUMBER. 5 (THE
-// TIER 2 SPILL, NEVER COUNTED) AND 7 (THE OVERFLOW'S CROSS-DOMAIN TAKE) ARE
-// RETIRED, AND THEIR SLOTS STAY ZERO.
-#define XDOM_SEL_TIGHT   0   // select_cpu sync pipe-partner co-location
-#define XDOM_SEL_SYNC    1   // select_cpu WAKE_SYNC phi_warm_target
-#define XDOM_SEL_NORMAL  2   // select_cpu normal_path phi_warm_target
-#define XDOM_SEL_DFL     3   // select_cpu scx_bpf_select_cpu_dfl idle pick
-#define XDOM_ENQ_T1      4   // enqueue TIER 1 idle (pick_idle_cpu_node)
-#define XDOM_STEAL       6   // dispatch STEP 1 R_eff steal (this_cpu vs peer)
 
 #endif // __INTF_H

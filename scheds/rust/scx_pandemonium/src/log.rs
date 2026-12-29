@@ -1,6 +1,6 @@
 // PANDEMONIUM STRUCTURED LOGGING
 // TIMESTAMPED [HH:MM:SS] [LEVEL] FORMAT
-// MIRRORS pandemonium.py AND tests/scale.rs PATTERN
+// MIRRORS pandemonium.py's PATTERN
 
 pub fn _timestamp() -> String {
     unsafe {
@@ -12,14 +12,16 @@ pub fn _timestamp() -> String {
     }
 }
 
+#[macro_export]
 macro_rules! log_info {
     ($($arg:tt)*) => {
-        println!("{} [INFO]   {}", crate::log::_timestamp(), format!($($arg)*))
+        println!("{} [INFO]   {}", $crate::log::_timestamp(), format!($($arg)*))
     };
 }
 
+#[macro_export]
 macro_rules! log_warn {
     ($($arg:tt)*) => {
-        println!("{} [WARN]   {}", crate::log::_timestamp(), format!($($arg)*))
+        println!("{} [WARN]   {}", $crate::log::_timestamp(), format!($($arg)*))
     };
 }

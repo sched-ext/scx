@@ -6,8 +6,8 @@
 
 // HVG MEAN DEGREE / HVG ENTROPY (LUQUE-LACASA 2009): TWO STATISTICS OF
 // THE HORIZONTAL VISIBILITY GRAPH'S DEGREE DISTRIBUTION.
-//   - MEAN DEGREE LAMBDA = <k>. IID RANDOM SEQUENCES SATURATE AT 4 - 2/N
-//     (-> 4 IN THE LIMIT). PURELY PERIODIC SEQUENCES STAY NEAR 2.
+//   - MEAN DEGREE LAMBDA = <k>. IID RANDOM SEQUENCES SATURATE AT 4 - 2/N (-> 4
+//     IN THE LIMIT). A SEQUENCE OF PERIOD T READS 4 - 2/T: 2 FLAT, 3 AT T = 2.
 //   - SHANNON ENTROPY S OVER THE DEGREE DISTRIBUTION. IID HAS THE EXACT
 //     CLOSED FORM P(k) = (1/3)*(2/3)^(k-2), k >= 2, GIVING
 //     S_IID = LN(3) + 2*LN(3/2) ~= 1.910.
@@ -20,17 +20,15 @@
 // NORMALIZED TO [0, 1] BY LN(6). 0 IS MONOTONIC OR PERIODIC, 1 IS
 // MAXIMALLY DISORDERED.
 //
-// THE TWO ARE COMPLEMENTARY. HVG ENTROPY IS AMPLITUDE-SENSITIVE;
-// BANDT-POMPE IS AMPLITUDE-INVARIANT AND CAPTURES ORDINAL DYNAMICS.
-
-use std::sync::atomic::{AtomicU64, Ordering};
+// THE TWO ARE COMPLEMENTARY, AND BOTH READ ORDER ALONE. THE HVG SEES AS
+// FAR AS THE NEXT LARGER SAMPLE, BANDT-POMPE THREE SAMPLES AT A TIME.
 
 // CRITICAL VALUES
 
-// HVG MEAN-DEGREE THRESHOLDS. IID RANDOM SATURATES AT 4 - 2/N; PURELY
-// PERIODIC SEQUENCES STAY NEAR 2. THE TWO THRESHOLDS BELOW DEFINE A
-// DEAD ZONE FOR THE MIXED REGIME. THE BAND ITSELF IS THE HYSTERESIS:
-// A WINDOW MUST CROSS IT ENTIRELY TO CHANGE THE VERDICT.
+// HVG MEAN-DEGREE THRESHOLDS. IID RANDOM SATURATES AT 4 - 2/N; A FLAT
+// SEQUENCE READS 2 AND ONE OF PERIOD 4 ALREADY 3.5. PERIODIC_MAX, WHICH
+// ONLY A NEARLY FLAT WINDOW STAYS UNDER, IS THE QUIESCENCE GATE'S, AND
+// CHAOTIC_MIN, FROM WHICH THE REGIME MAY READ MIXED, detect_regime'S.
 pub const HVG_LAMBDA_PERIODIC_MAX: f64 = 2.6;
 pub const HVG_LAMBDA_CHAOTIC_MIN: f64 = 3.4;
 
@@ -129,16 +127,6 @@ impl<const N: usize> RawWindow<N> {
         self.filled == 0
     }
 
-    // THE NEWEST M SAMPLES AS A WINDOW OF THEIR OWN, OLDEST FIRST: for an
-    // estimator whose cost grows faster than the window it reads.
-    pub fn newest<const M: usize>(&self) -> RawWindow<M> {
-        let mut out = RawWindow::<M>::new();
-        for x in self.iter().skip(self.filled.saturating_sub(M)) {
-            out.push(x);
-        }
-        out
-    }
-
     // YIELD SAMPLES IN INSERTION ORDER (OLDEST -> NEWEST).
     pub fn iter(&self) -> RawWindowIter<'_, N> {
         // THE OLDEST HELD SAMPLE SITS filled SLOTS BEHIND head, WRAPPED OR NOT.
@@ -205,8 +193,8 @@ pub fn stdev<const N: usize>(w: &RawWindow<N>) -> Option<f64> {
 // hvg_degrees BUILDS THE DEGREE VECTOR ONCE; hvg_stats DERIVES BOTH
 // LAMBDA AND ENTROPY FROM IT IN A SINGLE O(N^2) PASS.
 //
-// BRUTE-FORCE O(N^2). AT N <= 128 (>1-MINUTE WINDOW AT 1HZ) THIS IS
-// UNDER 16K COMPARISONS, DONE ONCE PER SECOND.
+// BRUTE-FORCE O(N^2). AT N = 256 (DEPTH_WIN, THE LAYER's WINDOW) THIS IS
+// UNDER 33K PAIRS, DONE ONCE PER SECOND.
 
 fn hvg_degrees<const N: usize>(w: &RawWindow<N>) -> Option<([u32; N], usize)> {
     let n = w.filled;
@@ -285,7 +273,7 @@ pub fn bandt_pompe_d3<const N: usize>(w: &RawWindow<N>) -> f64 {
     let mut counts = [0u32; BP_D3_PATTERNS];
     let mut total = 0u32;
 
-    // COLLECT INTO LINEAR BUFFER ONCE; SAFE FOR N <= 128.
+    // COLLECT INTO LINEAR BUFFER ONCE: N f64 ON THE STACK, 2 KB AT N = 256.
     let mut s: [f64; N] = [0.0; N];
     let mut k = 0;
     for x in w.iter() {
@@ -521,7 +509,7 @@ fn confidence(filled: usize, math_min: usize, stat_floor: usize) -> f64 {
 //   r1 NEAR 0      MEMORYLESS, EACH SAMPLE INDEPENDENT OF THE LAST
 //   r1 TOWARD 1    CRITICAL SLOWING, PERTURBATIONS PERSISTING
 //   r1 NEGATIVE    OSCILLATION, EACH SAMPLE OVERSHOOTING THE LAST
-// ONE MULTIPLY-ACCUMULATE PER SAMPLE. NOT WIRED TO A DECISION.
+// ONE MULTIPLY-ACCUMULATE PER SAMPLE. ITS RISE ON RANKS LOWERS THE RESCUE.
 
 // LAG-1 NEEDS ENOUGH PAIRS THAT ONE OUTLIER CANNOT SET THE ANSWER.
 pub const ACF1_MIN_SAMPLES: usize = 8;
@@ -579,7 +567,7 @@ fn lag1_autocorr_raw<const N: usize>(w: &RawWindow<N>) -> Option<f64> {
 
 pub const BURSTINESS_MIN_SAMPLES: usize = 4;
 
-// THE CORRECTION ITSELF, SHARED BY THE LEVEL AND THE COUNTS FORMS.
+// THE CORRECTION ITSELF.
 fn kim_jo_a(nf: f64, r: f64) -> Option<f64> {
     let sp = (nf + 1.0).sqrt();
     let sm = (nf - 1.0).sqrt();
@@ -589,52 +577,6 @@ fn kim_jo_a(nf: f64, r: f64) -> Option<f64> {
     }
     Some(((sp * r - sm) / denom).clamp(-1.0, 1.0))
 }
-
-// Unfloored body -- the priced form supplies its own minimum.
-fn kim_jo_burstiness_raw<const N: usize>(w: &RawWindow<N>) -> Option<f64> {
-    let n = w.filled;
-    let mut s: [f64; N] = [0.0; N];
-    let mut k = 0;
-    for x in w.iter() {
-        s[k] = x;
-        k += 1;
-    }
-    let nf = n as f64;
-    let mut sum = 0.0;
-    for v in s.iter().take(n) {
-        sum += *v;
-    }
-    let mu = sum / nf;
-    // BURSTINESS IS DEFINED ON A POSITIVE INTERVAL SERIES (WAITING
-    // TIMES, QUEUE LENGTHS). A NON-POSITIVE MEAN MEANS THE CALLER HANDED
-    // OVER SOMETHING THAT IS NOT ONE, AND sigma/mu WOULD BE MEANINGLESS.
-    if mu <= 1e-12 {
-        return None;
-    }
-    let mut var = 0.0;
-    for v in s.iter().take(n) {
-        let d = *v - mu;
-        var += d * d;
-    }
-    // SAMPLE (n-1) STANDARD DEVIATION: THE KIM-JO CORRECTION IS DERIVED
-    // AGAINST THE UNBIASED VARIANCE.
-    let sigma = (var / (nf - 1.0)).sqrt();
-    kim_jo_a(nf, sigma / mu)
-}
-
-// FANO-FACTOR BURSTINESS AND PERSISTENCE: ONE ARRIVAL COUNTER, TWO LENSES.
-//
-// Kim-Jo's B is a statistic of the gaps between events. The queue ring carries
-// arrivals per bucket, not gaps, and Kim-Jo fed a level series reduces to a
-// coefficient-of-variation test (B < 0 exactly when CV < 1). For a renewal
-// process the Fano factor of the counts, F = var / mean, tends to the squared
-// CV of the gaps, so
-//   B = (sqrt(F) - 1) / (sqrt(F) + 1)
-// reads the same burstiness from the counts. For a fractal point process F
-// grows with the counting window as T^(2H - 1), so the slope of log F against
-// log T over aggregates of 1, 2, 4, ... buckets reads the Hurst exponent of the
-// same stream (the Allan-factor reading). A window with no arrivals has
-// nothing to read: None.
 
 // Sample (n-1) Fano factor of xs, None when the mean is not positive or the
 // counts are flat.
@@ -654,59 +596,6 @@ fn fano(xs: &[f64]) -> Option<f64> {
     Some(var / mean)
 }
 
-pub fn fano_burstiness_priced<const N: usize>(w: &RawWindow<N>) -> Option<Priced> {
-    let mut s: [f64; N] = [0.0; N];
-    for (k, x) in w.iter().enumerate() {
-        s[k] = x;
-    }
-    let f = fano(&s[..w.filled])?;
-    let r = f.sqrt();
-    Some(Priced {
-        value: ((r - 1.0) / (r + 1.0)).clamp(-1.0, 1.0),
-        confidence: confidence(w.filled, BURSTINESS_MATH_MIN, BURSTINESS_MIN_SAMPLES),
-    })
-}
-
-// The Fano-slope Hurst: The Fano factor of the counts grows as T^(2H-1) across
-// bucket widths T (Lowen and Teich 2005, Fractal-Based Point Processes).
-// The slope needs at least three aggregation levels with eight aggregates
-// each (a window of 32); it is worth full weight at six levels (256).
-const FANO_H_LEVELS_FULL: usize = 6;
-pub fn fano_hurst_priced<const N: usize>(w: &RawWindow<N>) -> Option<Priced> {
-    let mut s: [f64; N] = [0.0; N];
-    for (k, x) in w.iter().enumerate() {
-        s[k] = x;
-    }
-    let n = w.filled;
-    let mut agg: [f64; N] = [0.0; N];
-    let (mut sx, mut sy, mut sxx, mut sxy, mut pts) = (0.0, 0.0, 0.0, 0.0, 0usize);
-    let mut k = 1;
-    while n / k >= 8 {
-        let m = n / k;
-        for (j, a) in agg.iter_mut().enumerate().take(m) {
-            *a = s[j * k..(j + 1) * k].iter().sum();
-        }
-        if let Some(f) = fano(&agg[..m]) {
-            let (x, y) = ((k as f64).ln(), f.ln());
-            sx += x;
-            sy += y;
-            sxx += x * x;
-            sxy += x * y;
-            pts += 1;
-        }
-        k *= 2;
-    }
-    if pts < 3 {
-        return None;
-    }
-    let p = pts as f64;
-    let slope = (p * sxy - sx * sy) / (p * sxx - sx * sx);
-    Some(Priced {
-        value: ((slope + 1.0) / 2.0).clamp(0.0, 1.0),
-        confidence: confidence(pts, 2, FANO_H_LEVELS_FULL),
-    })
-}
-
 // VEITCH-ABRY HURST (WAVELET-VARIANCE / LOGSCALE-DIAGRAM ESTIMATOR)
 //
 // H IS THE LONG-RANGE-DEPENDENCE EXPONENT. FOR FRACTIONAL GAUSSIAN
@@ -724,8 +613,8 @@ pub fn fano_hurst_priced<const N: usize>(w: &RawWindow<N>) -> Option<Priced> {
 // AMORTIZATION PAY. H < 0.5 IS ANTI-PERSISTENT / MEAN-REVERTING, WHERE
 // A BUSY WINDOW PREDICTS AN IDLE ONE.
 //
-// IT READS EACH DOMAIN's ARRIVALS PER BUCKET AND SETS THAT DOMAIN's RESCUE
-// THRESHOLD. ON THE SAME COUNTS IT AGREES WITH fano_hurst_priced WITHIN 0.06
+// IT READS EACH DOMAIN's LANE DEPTH PER BUCKET AND SETS THAT DOMAIN's RESCUE
+// THRESHOLD. ON ARRIVAL COUNTS IT AGREES WITH THE FANO-SLOPE HURST WITHIN 0.06
 // (RESEARCH t17).
 
 // MINIMUM SAMPLES: 16 GIVES THREE USABLE OCTAVES (8, 4 AND 2 DETAIL
@@ -819,119 +708,6 @@ pub fn veitch_abry_hurst<const N: usize>(w: &RawWindow<N>) -> Option<f64> {
     Some(h.clamp(0.0, 1.0))
 }
 
-// PECORA-CARROLL COUPLING
-//
-// ASKS WHETHER ONE SERIES IS A FUNCTION OF ANOTHER: IF x_i AND x_j ARE
-// NEIGHBORS, ARE y_i AND y_j ALSO NEIGHBORS? WHEN y IS DRIVEN BY x THE
-// ANSWER IS YES AND THE CROSS-PREDICTION ERROR COLLAPSES; WHEN THE TWO
-// ARE INDEPENDENT AN x-NEIGHBOR SAYS NOTHING ABOUT y AND THE ERROR
-// RISES TO THE SERIES' OWN MEAN PAIRWISE SPREAD.
-//
-// BOTH SERIES ARE STANDARDIZED FIRST, SO THIS MEASURES SHARED DYNAMICS
-// AND NOT SHARED UNITS -- TWO CPUS' QUEUE LENGTHS COUPLE OR DO NOT
-// REGARDLESS OF WHICH ONE CARRIES MORE WORK.
-//
-// RETURNS [0, 1]: 1 IS FULLY SLAVED, 0 IS INDEPENDENT. THIS IS THE
-// PRIMITIVE BEHIND "ARE THESE TWO RUNQUEUES CONVERGING OR DIVERGING",
-// WHICH IS THE SHAPE OF BOTH THE SEAT-TOPOLOGY AND THE THRASHING
-// QUESTION.
-//
-// NOT WIRED TO ANY DECISION -- SAME REASON AS THE HURST ESTIMATOR.
-
-pub const PC_MIN_SAMPLES: usize = 8;
-
-fn standardize<const N: usize>(w: &RawWindow<N>, out: &mut [f64; N]) -> Option<usize> {
-    let n = w.filled;
-    if n == 0 {
-        return None;
-    }
-    let mut k = 0;
-    for x in w.iter() {
-        out[k] = x;
-        k += 1;
-    }
-    let nf = n as f64;
-    let mut sum = 0.0;
-    for v in out.iter().take(n) {
-        sum += *v;
-    }
-    let mean = sum / nf;
-    let mut var = 0.0;
-    for v in out.iter().take(n) {
-        let d = *v - mean;
-        var += d * d;
-    }
-    let sigma = (var / nf).sqrt();
-    // A FLAT SERIES HAS NO DYNAMICS TO COUPLE. REPORT IT AS SUCH RATHER
-    // THAN DIVIDING BY ZERO AND CALLING THE RESULT SYNCHRONY.
-    if sigma < 1e-9 {
-        return None;
-    }
-    for v in out.iter_mut().take(n) {
-        *v = (*v - mean) / sigma;
-    }
-    Some(n)
-}
-
-// Unfloored body -- the priced form supplies its own minimum.
-fn pecora_carroll_raw<const N: usize>(x: &RawWindow<N>, y: &RawWindow<N>) -> Option<f64> {
-    let n = x.filled.min(y.filled);
-    let mut xs: [f64; N] = [0.0; N];
-    let mut ys: [f64; N] = [0.0; N];
-    let nx = standardize(x, &mut xs)?;
-    let ny = standardize(y, &mut ys)?;
-    let n = n.min(nx).min(ny);
-    if n < PC_MIN_SAMPLES {
-        return None;
-    }
-
-    // CROSS-PREDICTION ERROR: FOR EACH i, THE NEAREST OTHER POINT IN x,
-    // SCORED BY HOW FAR APART THE MATCHING y VALUES ARE.
-    let mut err = 0.0;
-    for i in 0..n {
-        let mut best = f64::INFINITY;
-        let mut best_j = usize::MAX;
-        for j in 0..n {
-            if j == i {
-                continue;
-            }
-            let d = (xs[i] - xs[j]).abs();
-            if d < best {
-                best = d;
-                best_j = j;
-            }
-        }
-        if best_j == usize::MAX {
-            return None;
-        }
-        err += (ys[i] - ys[best_j]).abs();
-    }
-    err /= n as f64;
-
-    // BASELINE: THE MEAN PAIRWISE SPREAD OF y ITSELF, WHICH IS WHAT THE
-    // ERROR APPROACHES WHEN x CARRIES NO INFORMATION ABOUT y. TAKING THE
-    // SERIES' OWN SPREAD RATHER THAN A GAUSSIAN CONSTANT KEEPS THIS
-    // HONEST ON THE SHORT, NON-NORMAL WINDOWS THIS SCHEDULER ACTUALLY
-    // SEES.
-    let mut base = 0.0;
-    let mut pairs = 0u64;
-    for i in 0..n {
-        for j in (i + 1)..n {
-            base += (ys[i] - ys[j]).abs();
-            pairs += 1;
-        }
-    }
-    if pairs == 0 {
-        return None;
-    }
-    base /= pairs as f64;
-    if base < 1e-12 {
-        return None;
-    }
-
-    Some((1.0 - err / base).clamp(0.0, 1.0))
-}
-
 // PRICED ESTIMATOR FORMS
 //
 // Each pairs the existing computation with a confidence, and lowers the hard
@@ -963,22 +739,11 @@ pub fn lag1_autocorr_priced<const N: usize>(w: &RawWindow<N>) -> Option<Priced> 
 // Burstiness needs a sample stdev, so n >= 2. The Kim-Jo correction is defined
 // from there; four was a comfort floor, not a requirement.
 const BURSTINESS_MATH_MIN: usize = 2;
-pub fn kim_jo_burstiness_priced<const N: usize>(w: &RawWindow<N>) -> Option<Priced> {
-    let n = w.filled;
-    if n < BURSTINESS_MATH_MIN {
-        return None;
-    }
-    let v = kim_jo_burstiness_raw(w)?;
-    Some(Priced {
-        value: v,
-        confidence: confidence(n, BURSTINESS_MATH_MIN, BURSTINESS_MIN_SAMPLES),
-    })
-}
 
 // KIM-JO ON ARRIVALS PER BUCKET. FOR A RENEWAL PROCESS THE FANO FACTOR OF THE
 // COUNTS TENDS TO THE SQUARED CV OF THE GAPS, SO r = sqrt(F); n IS THE NUMBER
-// OF GAPS, THE ARRIVALS THE WINDOW HOLDS. PRICED ON THE BUCKETS AS THE LEVEL
-// FORM IS.
+// OF GAPS, THE ARRIVALS THE WINDOW HOLDS. PRICED ON THE BUCKETS THE WINDOW
+// HOLDS.
 pub fn kim_jo_counts_priced<const N: usize>(w: &RawWindow<N>) -> Option<Priced> {
     let n = w.filled;
     if n < BURSTINESS_MATH_MIN {
@@ -1000,20 +765,6 @@ pub fn kim_jo_counts_priced<const N: usize>(w: &RawWindow<N>) -> Option<Priced> 
     })
 }
 
-// Coupling needs a nearest neighbour that is not the point itself, so n >= 3.
-const PC_MATH_MIN: usize = 3;
-pub fn pecora_carroll_priced<const N: usize>(x: &RawWindow<N>, y: &RawWindow<N>) -> Option<Priced> {
-    let n = x.filled.min(y.filled);
-    if n < PC_MATH_MIN {
-        return None;
-    }
-    let v = pecora_carroll_raw(x, y)?;
-    Some(Priced {
-        value: v,
-        confidence: confidence(n, PC_MATH_MIN, PC_MIN_SAMPLES),
-    })
-}
-
 // Hurst: gated at 16, priced to 64. See above.
 const HURST_FULL_SAMPLES: usize = 64;
 pub fn veitch_abry_hurst_priced<const N: usize>(w: &RawWindow<N>) -> Option<Priced> {
@@ -1022,67 +773,4 @@ pub fn veitch_abry_hurst_priced<const N: usize>(w: &RawWindow<N>) -> Option<Pric
         value: v,
         confidence: confidence(n, HURST_MIN_SAMPLES - 1, HURST_FULL_SAMPLES),
     })
-}
-
-// CHAOS COUNTER (DIAGNOSTIC)
-//
-// MONOTONIC COUNTER OF "WINDOW IS CHAOTIC" CROSSINGS. INCREMENT WHEN
-// HVG ENTROPY CROSSES LN(3/2) UPWARD OR WHEN PERMUTATION ENTROPY
-// CROSSES BP_H_HIGH UPWARD. EXPOSED FOR THE TELEMETRY LINE.
-#[derive(Default, Debug)]
-pub struct ChaosCounter(AtomicU64);
-
-impl ChaosCounter {
-    pub const fn new() -> Self {
-        Self(AtomicU64::new(0))
-    }
-
-    pub fn bump(&self) {
-        self.0.fetch_add(1, Ordering::Relaxed);
-    }
-
-    pub fn load(&self) -> u64 {
-        self.0.load(Ordering::Relaxed)
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::RawWindow;
-
-    fn held<const N: usize>(w: &RawWindow<N>) -> Vec<f64> {
-        w.iter().collect()
-    }
-
-    #[test]
-    fn window_keeps_order_through_wrap_and_span() {
-        let mut w = RawWindow::<4>::new();
-        for x in 1..=6 {
-            w.push(x as f64);
-        }
-        assert_eq!(held(&w), vec![3.0, 4.0, 5.0, 6.0]);
-
-        // SHRINKING KEEPS THE NEWEST, OLDEST FIRST, EVEN ACROSS THE WRAP.
-        w.set_span(2);
-        assert_eq!(held(&w), vec![5.0, 6.0]);
-        w.push(7.0);
-        assert_eq!(held(&w), vec![6.0, 7.0]);
-
-        // GROWING FILLS FROM THE PUSHES THAT FOLLOW.
-        w.set_span(4);
-        w.push(8.0);
-        assert_eq!(held(&w), vec![6.0, 7.0, 8.0]);
-        w.push(9.0);
-        w.push(10.0);
-        assert_eq!(held(&w), vec![7.0, 8.0, 9.0, 10.0]);
-
-        // A SPAN SET BEFORE THE FIRST PUSH HOLDS FROM THE START.
-        let mut v = RawWindow::<8>::new();
-        v.set_span(3);
-        for x in 1..=5 {
-            v.push(x as f64);
-        }
-        assert_eq!(held(&v), vec![3.0, 4.0, 5.0]);
-        assert_eq!(held(&v.newest::<2>()), vec![4.0, 5.0]);
-    }
 }

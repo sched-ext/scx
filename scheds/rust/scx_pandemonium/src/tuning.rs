@@ -12,23 +12,17 @@ pub const HEAVY_ENTER_PCT: u64 = 10; // mean_idle <= THIS BAND -> CANDIDATE HEAV
 pub const LIGHT_ENTER_PCT: u64 = 50; // mean_idle >= THIS BAND -> CANDIDATE LIGHT
 
 // REGIME PROFILES
-// BATCH_SLICE_NS CONTROLS MAX UNINTERRUPTED BATCH RUN WHEN NO INTERACTIVE WAITING.
-// CPU_BOUND_THRESH_NS CONTROLS DEMOTION THRESHOLD PER REGIME (FEATURE 5).
+// THE SLICE A NON-STANDING TASK STARTS FROM IN EACH REGIME, AHEAD OF THE tau CAP
+// AND THE LOW-CORE CAP (scaled_regime_knobs), AND THE BATCH SLICE base_knobs HOLDS.
 
 const MIXED_SLICE_NS: u64 = 1_000_000; // 1MS: TIGHT INTERACTIVE CONTROL
 const LIGHT_SLICE_NS: u64 = 2_000_000; // 2MS: LITTLE CONTENTION, FEWER SWITCHES
 const HEAVY_SLICE_NS: u64 = 4_000_000; // 4MS: SATURATED, WIDER FOR THROUGHPUT
 const MIXED_BATCH_NS: u64 = 20_000_000; // 20MS: MATCHES LIGHT/HEAVY/BPF DEFAULT
 
-// P99 CEILINGS
-
-const LIGHT_P99_CEIL_NS: u64 = 3_000_000; // 3MS
-const MIXED_P99_CEIL_NS: u64 = 5_000_000; // 5MS: BELOW 16MS FRAME BUDGET
-const HEAVY_P99_CEIL_NS: u64 = 10_000_000; // 10MS: HEAVY LOAD, REALISTIC
-
-// CLASSIFIER THRESHOLDS
-// LAT_CRI SCORE BOUNDARIES FOR TIER CLASSIFICATION
-// EXPOSED AS TUNING KNOBS FOR RUNTIME ADJUSTMENT
+// THE KNOB STRUCT AND ITS BASE VALUES
+// base_knobs() IS THE SET A MACHINE STARTS FROM AND scaled_regime_knobs()
+// SCALES IT TO THE REGIME, THE CPU COUNT AND tau. THE LAYER MOVES IT FROM THERE.
 
 // TUNING KNOBS
 // MATCHES struct tuning_knobs IN BPF (intf.h)
@@ -42,16 +36,16 @@ pub struct TuningKnobs {
     // FIEDLER-DERIVED TOPOLOGY TIME CONSTANT, CAPACITY-AWARE IN N.
     // ZERO MEANS RUST HAS NOT YET WRITTEN tau; BPF USES THE PRE-FIRST-TICK
     // FALLBACK CONSTANTS UNTIL A NONZERO VALUE LANDS. WRITTEN BY RUST AT
-    // TOPOLOGY DETECT AND ON HOTPLUG; READ BY BPF AT THE FIRST CPU-0 TICK.
+    // TOPOLOGY DETECT AND ON HOTPLUG; READ BY BPF AT ANY CPU's NEXT TICK.
     pub topology_tau_ns: u64,
     // CODEL EQUILIBRIUM, A POSITION INSIDE THE TARGET BAND SET BY THE
     // SPECTRAL-GAP DEFICIT. CO-LOCATED WITH topology_tau_ns; SAME ZERO/WRITE/
     // CLAMP SEMANTICS.
     pub codel_eq_ns: u64,
-    // THE PLACEMENT BASE COST THE LAYER MEASURED: THE PAIRED REFILL (adaptive.rs
-    // RefillPairs), ON bpf_intf.rs's [PHI_BASE_MIN_NS, PHI_BASE_MAX_NS] AS BOTH
-    // SIDES CLAMP IT. ZERO MEANS UNWRITTEN: BPF APPLIES ITS tau-DERIVED COST, SO
-    // THE BPF ARM NEVER MOVES IT, AND A ZERO WRITTEN AFTER A VALUE RESTORES IT.
+    // WHAT A MOVE ACROSS AN L3 PAYS ON TOP OF BPF's BASE COST, AS THE LAYER
+    // MEASURED IT: THE PAIRED REFILL (adaptive.rs RefillPairs), ON bpf_intf.rs's
+    // [PHI_BASE_MIN_NS, PHI_BASE_MAX_NS] AS BOTH SIDES CLAMP IT. ZERO MEANS NO
+    // READING: A CROSSING PAYS THE BASE COST ALONE, SO THE BPF ARM NEVER CHARGES IT.
     pub phi_base_ns: u64,
     // CoDel TARGETS A STANDING TASK MAY HOLD THE CPU FOR: task_slice's BOUND,
     // THE ONE THAT BINDS (batch_slice_ns SITS ABOVE IT AT EVERY WIDTH).
@@ -69,8 +63,9 @@ pub const SLICE_MIN_NS: u64 = 100_000;
 
 // THE DEPARTURE BOUND THE ADAPTIVE LAYER WRITES. On the captures the waker of a
 // cross-L3 seat left its CPU within 25us on 99.6% of ipc's and 56-71% of
-// frame's (research t30b), and within it a seat on the waker's own CPU waits
-// for nothing.
+// frame's, and within it a seat on the waker's own CPU waits
+// for nothing. intf.h's WAKER_LEAVE_NS, WHICH BPF JUDGES A SYNC WAKER BY ON BOTH
+// ARMS; bpf_intf.rs's TEST READS IT AGAINST THE HEADER.
 pub const WAKER_LEAVE_NS: u64 = 25_000;
 
 impl Default for TuningKnobs {
@@ -92,7 +87,7 @@ impl TuningKnobs {
     // WHAT BPF APPLIES FOR A WRITTEN SET, ON intf.h's RAILS: EVERY SLICE IT
     // GRANTS FLOORS AT SLICE_MIN_NS, AND AN UNWRITTEN HOLD STANDS AT
     // SLICE_STANDING_TARGETS. THE REST IT APPLIES AS WRITTEN, AND phi_base_ns
-    // RESOLVES IN BPF's tick() (Scheduler::read_phi_base_applied). THE LAYER
+    // RESOLVES IN BPF's tick() (main.bpf.c phi_cross_ns). THE LAYER
     // WRITES THIS, SO THE MAP HOLDS THE VALUE APPLIED.
     pub fn applied(&self) -> Self {
         let mut k = *self;
@@ -115,34 +110,16 @@ pub enum Regime {
     Heavy = 2,
 }
 
-impl Regime {
-    pub fn label(self) -> &'static str {
-        match self {
-            Self::Light => "LIGHT",
-            Self::Mixed => "MIXED",
-            Self::Heavy => "HEAVY",
-        }
-    }
-
-    pub fn p99_ceiling(self) -> u64 {
-        match self {
-            Self::Light => LIGHT_P99_CEIL_NS,
-            Self::Mixed => MIXED_P99_CEIL_NS,
-            Self::Heavy => HEAVY_P99_CEIL_NS,
-        }
-    }
-}
-
 // REGIME KNOBS
 
 // THE BASE KNOB PROFILE.
 //
-// This was three profiles selected by a Regime enum. An audit of what actually
-// varied across Light/Mixed/Heavy found only slice, preempt and batch. Slice and
-// batch are now derived from measured queue depth and traffic shape; preempt
-// had no BPF reader and is gone.
-// codel_thresh_ns was IDENTICAL in all three, so it was never
-// regime-dependent -- a default wearing a selector.
+// One profile for every regime. Only the slice differs by regime, and
+// scaled_regime_knobs() sets it; the Adaptive Layer derives the slice and the
+// batch ceiling from measured queue depth and traffic shape from there.
+// codel_thresh_ns is the same in every regime: A default, which the layer
+// moves per domain by persistence, the tail and critical slowing.
+// The other fields start at zero or at their constants.
 //
 // What remains is a starting point the derivations move from. It is not a
 // policy choice; it is the value a knob holds on a machine we have not measured
@@ -230,8 +207,8 @@ pub fn scaled_regime_knobs(r: Regime, nr_cpus: u64, tau_ns: u64) -> TuningKnobs 
 //
 // THE chaos_low PREDICATE IS lambda < CHAOTIC_MIN OR bp_h < BP_H_HIGH.
 // EITHER PRIMITIVE INDICATING ORDER IS ENOUGH; THEY MEASURE DIFFERENT
-// THINGS (AMPLITUDE-AWARE VS AMPLITUDE-INVARIANT) AND THE FIRST TO
-// FIRE LATCHES THE REGIME TO LIGHT/HEAVY INSTEAD OF MIXED.
+// THINGS (HOW FAR A SAMPLE SEES VS THE ORDER OF THREE IN A ROW), AND
+// EITHER ONE KEEPS THE REGIME TO LIGHT/HEAVY INSTEAD OF MIXED.
 
 pub fn detect_regime(mean_idle_pct: f64, hvg_lambda: f64, bp_h: f64) -> Regime {
     let chaos_low =
@@ -246,121 +223,28 @@ pub fn detect_regime(mean_idle_pct: f64, hvg_lambda: f64, bp_h: f64) -> Regime {
     }
 }
 
-// STABILITY MODE
-
-pub const STABILITY_THRESHOLD: u32 = 10; // CONSECUTIVE STABLE TICKS BEFORE HIBERNATE
-
-pub fn compute_stability_score(
-    prev_score: u32,
-    regime_changed: bool,
-    reflex_events_delta: u64,
-    p99_ns: u64,
-    p99_ceiling_ns: u64,
-) -> u32 {
-    if regime_changed || reflex_events_delta > 0 || p99_ns > p99_ceiling_ns / 2 {
-        return 0;
-    }
-    (prev_score + 1).min(STABILITY_THRESHOLD)
-}
-
-// TELEMETRY GATING
-
-pub fn should_print_telemetry(tick_counter: u64, stability_score: u32) -> bool {
-    if stability_score >= STABILITY_THRESHOLD {
-        tick_counter.is_multiple_of(2)
-    } else {
-        true
-    }
-}
-
-// P99 HISTOGRAM
-
-pub const HIST_BUCKETS: usize = 12;
-pub const HIST_EDGES_NS: [u64; HIST_BUCKETS] = [
-    10_000,     // 10us
-    25_000,     // 25us
-    50_000,     // 50us
-    100_000,    // 100us
-    250_000,    // 250us
-    500_000,    // 500us
-    1_000_000,  // 1ms
-    2_000_000,  // 2ms
-    5_000_000,  // 5ms
-    10_000_000, // 10ms
-    20_000_000, // 20ms
-    u64::MAX,   // +inf
-];
-
-// COMPUTE P99 FROM DRAINED HISTOGRAM COUNTS. PURE FUNCTION.
-// CAP AT 20MS (LAST REAL BUCKET) -- +INF WOULD POISON EVERY COMPARISON.
-pub fn compute_p99_from_histogram(counts: &[u64; HIST_BUCKETS]) -> u64 {
-    let total: u64 = counts.iter().sum();
-    if total == 0 {
-        return 0;
-    }
-    let threshold = (total * 99).div_ceil(100);
-    let mut cumulative = 0u64;
-    for i in 0..HIST_BUCKETS {
-        cumulative += counts[i];
-        if cumulative >= threshold {
-            return HIST_EDGES_NS[i].min(HIST_EDGES_NS[HIST_BUCKETS - 2]);
-        }
-    }
-    HIST_EDGES_NS[HIST_BUCKETS - 2]
-}
-
 // OSCILLATOR STATE, READ FROM BPF
-// The BPF damped-harmonic oscillator owns codel_target_ns. The adaptive layer
-// reads its position so nothing upstream re-derives a target the oscillator is
+// The BPF damped-harmonic oscillator owns codel_target_ns. The Adaptive Layer
+// reads it so nothing upstream re-derives a target the oscillator is
 // already moving.
 #[derive(Default, Clone, Copy, Debug)]
 pub struct OscillatorState {
     pub codel_target_ns: u64,
     pub codel_target_floor_ns: u64,
     pub codel_target_max_ns: u64,
-    // HOME NEAREST-PEER PHI HOLD (reff_value SLOT 0, ns). THE BPF WARM-STAY
-    // AND STEP-1 R_eff STEAL RELEASE AT codel_target_ns + THIS, NOT AT THE
-    // BARE CODEL WINDOW. position() MEASURES THE BARE WINDOW; THE ABSOLUTE
-    // CHECKS BELOW ADD THIS TERM SO THE DEFER DECISION IS TAKEN AGAINST THE
-    // EFFECTIVE PHI RELEASE POINT THE BPF ACTUALLY USES. 0 = READBACK
-    // UNAVAILABLE -> TREATED AS NO EXTRA HOLD (NEUTRAL).
-    pub home_dist_extra_ns: u64,
 }
 
 impl OscillatorState {
-    // 0.0 = AT FLOOR (TIGHTENED), 1.0 = AT MAX (RELAXED).
-    // SENTINEL OR DEGENERATE RANGE -> 0.5 (CENTER, NEUTRAL).
-    pub fn position(&self) -> f64 {
-        if self.codel_target_max_ns == 0 || self.codel_target_floor_ns >= self.codel_target_max_ns {
-            return 0.5;
-        }
-        let range = (self.codel_target_max_ns - self.codel_target_floor_ns) as f64;
-        let pos = self
-            .codel_target_ns
-            .saturating_sub(self.codel_target_floor_ns) as f64;
-        (pos / range).clamp(0.0, 1.0)
-    }
-
-    // EFFECTIVE PHI RELEASE POINT: WHERE WARM-STAY / STEP-1 STEAL ACTUALLY LET
-    // A TASK LEAVE HOME (codel_target + NEAREST-PEER HOLD). THE DEFER GATE
-    // COMPARES THIS AGAINST codel_eq TO DECIDE WHETHER THE BPF HAS GENUINELY
-    // RESPONDED, RATHER THAN TRUSTING THE BARE-WINDOW position() ALONE.
-    pub fn effective_release_ns(&self) -> u64 {
-        self.codel_target_ns.saturating_add(self.home_dist_extra_ns)
-    }
-
-    // THE BPF IS RESPONDING WHILE ITS EFFECTIVE RELEASE POINT SITS BELOW ITS
-    // AT-REST ONE. The oscillator rests at codel_eq clamped into its own window
-    // (codel_seed_ns, the value the envelope parks it at exactly); rescues pull
-    // the target below that and the spring restores it. Both sides carry the
-    // same nearest-peer hold, so the comparison is release point to release
-    // point. No equilibrium written yet, or a degenerate window: not responding.
+    // THE BPF IS RESPONDING WHILE ITS TARGET SITS BELOW ITS AT-REST ONE. The
+    // oscillator rests at codel_eq clamped into its own window (codel_seed_ns,
+    // the value the envelope parks it at exactly); rescues pull the target
+    // below that and the spring restores it. No equilibrium written yet, or a
+    // degenerate window: not responding.
     pub fn responding(&self, codel_eq_ns: u64) -> bool {
         if codel_eq_ns == 0 || self.codel_target_floor_ns >= self.codel_target_max_ns {
             return false;
         }
-        let rest = self.applied_eq(codel_eq_ns);
-        self.effective_release_ns() < rest.saturating_add(self.home_dist_extra_ns)
+        self.codel_target_ns < self.applied_eq(codel_eq_ns)
     }
 
     // THE EQUILIBRIUM BPF APPLIES FOR A WRITTEN codel_eq_ns: apply_tau_scaling's
@@ -389,7 +273,7 @@ impl OscillatorState {
 // FREEZE ON OCCUPANCY, NOT PATTERN. A pegged box pins idle_pct flat, and a
 // flat window reads lambda ~2 and DET 1.0, both in band, so the chaos band
 // alone froze a saturated loop on 54-74% of its ticks. Occupancy is the
-// predicate: any depth sample this tick, own queue or domain queue, above zero
+// predicate: any depth sample this tick, seat, lane or local DSQ, above zero
 // means work is waiting and the box is not steady. Zero is the boundary, not a
 // tuned threshold. The pattern lenses then corroborate, each only where it has
 // a reading: a lens below its validity floor drops out of the verdict rather

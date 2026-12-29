@@ -2,32 +2,17 @@
 // ADAPTIVE DESKTOP SCHEDULING FOR LINUX
 //
 // SCHEDULING DECISIONS HAPPEN IN BPF (ZERO KERNEL-USERSPACE ROUND TRIPS)
-// RUST USERSPACE HANDLES: ADAPTIVE CONTROL LOOP, MONITORING, BENCHMARKING
-
-#[allow(non_upper_case_globals)]
-#[allow(non_camel_case_types)]
-#[allow(non_snake_case)]
-mod bpf_skel;
-
-mod bpf_intf;
-
-#[macro_use]
-mod log;
-mod adaptive;
-mod chaos;
-mod scheduler;
-mod topology;
-mod tuning;
-mod watchdog;
+// RUST USERSPACE HANDLES: ADAPTIVE CONTROL LOOP
 
 use std::mem::MaybeUninit;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
-use anyhow::Result;
+use anyhow::{Result, bail};
 use clap::Parser;
 
-use scheduler::Scheduler;
+use scx_pandemonium::scheduler::Scheduler;
+use scx_pandemonium::{adaptive, log_info, log_warn, topology, watchdog};
 use scx_utils::build_id;
 
 static SHUTDOWN: AtomicBool = AtomicBool::new(false);
@@ -40,20 +25,13 @@ static SHUTDOWN: AtomicBool = AtomicBool::new(false);
     about = "PANDEMONIUM -- ADAPTIVE LINUX SCHEDULER"
 )]
 struct Cli {
-    #[arg(short, long)]
-    verbose: bool,
+    /// Accepted and ignored: sched_ext's CI starts every scheduler with -v
+    #[arg(short = 'v', long = "verbose")]
+    _verbose: bool,
 
     /// Print scheduler version and exit.
     #[arg(long)]
     version: bool,
-
-    /// Internal: dump in-memory ring log on shutdown
-    #[arg(long, hide = true)]
-    dump_log: bool,
-
-    /// Internal: override CPU count for scaling formulas (test harness use)
-    #[arg(long, hide = true)]
-    nr_cpus: Option<u64>,
 
     /// Run BPF scheduler only, disable Rust adaptive control loop
     #[arg(long)]
@@ -71,36 +49,19 @@ fn main() -> Result<()> {
         return Ok(());
     }
 
-    let verbose = cli.verbose;
-    let dump_log = cli.dump_log;
-    let nr_cpus = cli.nr_cpus;
     let no_adaptive = cli.no_adaptive;
 
-    run_scheduler(verbose, dump_log, nr_cpus, no_adaptive)
+    run_scheduler(no_adaptive)
 }
 
-fn run_scheduler(
-    verbose: bool,
-    dump_log: bool,
-    nr_cpus: Option<u64>,
-    no_adaptive: bool,
-) -> Result<()> {
+fn run_scheduler(no_adaptive: bool) -> Result<()> {
     ctrlc::set_handler(move || {
         SHUTDOWN.store(true, Ordering::Relaxed);
     })?;
-    // A PHASE CUT, NEVER SIGUSR1's DEFAULT EXIT, ON EITHER ARM.
-    let cut: extern "C" fn(libc::c_int) = adaptive::on_phase_cut;
-    if unsafe { libc::signal(libc::SIGUSR1, cut as libc::sighandler_t) } == libc::SIG_ERR {
-        anyhow::bail!("SIGUSR1 handler: {}", std::io::Error::last_os_error());
-    }
 
-    // WATCHDOG: ABORTS IF THE CONTROL LOOP STALLS FOR MORE THAN 10 SECONDS.
-    // LIBBPF MAP OPERATIONS CAN HANG ON KERNEL STALL / VERIFIER RELOAD /
-    // PERCPU CONTENTION; WITHOUT THIS, TELEMETRY AND KNOB WRITES STOP SILENTLY.
-    watchdog::spawn(&SHUTDOWN, Duration::from_secs(10));
-
-    let nr_cpus_display =
-        nr_cpus.unwrap_or_else(|| libbpf_rs::num_possible_cpus().unwrap_or(1) as u64);
+    // EVERY CPU THE MACHINE COULD HAVE, THE BOUND ON A CPU'S NUMBER. HOW MANY ARE
+    // ONLINE IS ANOTHER VALUE: THE TOPOLOGY AND THE KNOBS ARE THEIRS.
+    let nr_cpus_display = libbpf_rs::num_possible_cpus().unwrap_or(1) as u64;
     let governor = std::fs::read_to_string("/sys/devices/system/cpu/cpu0/cpufreq/scaling_governor")
         .unwrap_or_default()
         .trim()
@@ -116,7 +77,8 @@ fn run_scheduler(
         if smt_on { "on" } else { "off" }
     );
     log_info!(
-        "CPUS: {} (governor: {})",
+        "CPUS: {} ONLINE OF {} (governor: {})",
+        topology::CpuTopology::online_cpu_count(),
         nr_cpus_display,
         if governor.is_empty() {
             "unknown"
@@ -124,221 +86,66 @@ fn run_scheduler(
             &governor
         }
     );
-    log_info!("VERBOSE: {}", verbose);
 
-    let mut is_restart = false;
-    loop {
-        // ON RESTART, WAIT FOR KERNEL STRUCT_OPS CLEANUP.
-        // DETACH IS ASYNCHRONOUS -- UNDER HEAVY LOAD (12C SATURATED),
-        // THE KERNEL NEEDS TIME TO FULLY UNREGISTER THE OLD SCHEDULER.
-        if is_restart {
-            std::thread::sleep(Duration::from_secs(2));
-        }
+    let mut open_object = MaybeUninit::uninit();
+    let mut sched = Scheduler::init(&mut open_object)?;
 
-        let mut open_object = MaybeUninit::uninit();
-        let mut sched = Scheduler::init(&mut open_object, nr_cpus)?;
+    // POPULATE CACHE TOPOLOGY AT STARTUP -- the one detect-and-populate
+    // sequence (topology.rs owns it: all computes before any map write,
+    // tuning knobs written last as the "go" signal). The SAME sequence
+    // re-runs on hotplug via CpuTopology::poll_hotplug from both control
+    // loops, so a CPU broken at boot self-corrects and the R_eff/phi/
+    // domain tables track the live width.
+    let mut last_online = topology::CpuTopology::online_cpus();
+    if let Err(e) = topology::CpuTopology::detect_and_populate(&mut sched, nr_cpus_display as usize)
+    {
+        log_warn!("CACHE TOPOLOGY DETECT FAILED: {}", e);
+    }
 
-        // POPULATE CACHE TOPOLOGY AT STARTUP -- the one detect-and-populate
-        // sequence (topology.rs owns it: all computes before any map write,
-        // tuning knobs written last as the "go" signal). The SAME sequence
-        // re-runs on hotplug via CpuTopology::poll_hotplug from both control
-        // loops, so a CPU broken at boot self-corrects and the R_eff/phi/
-        // domain tables track the live width.
-        let mut last_online = topology::CpuTopology::online_cpu_count();
-        if let Err(e) =
-            topology::CpuTopology::detect_and_populate(&mut sched, nr_cpus_display as usize)
-        {
-            log_warn!("CACHE TOPOLOGY DETECT FAILED: {}", e);
-        }
+    // WATCHDOG: ABORTS IF THE CONTROL LOOP STALLS FOR MORE THAN 10 SECONDS.
+    // LIBBPF MAP OPERATIONS CAN HANG ON KERNEL STALL / VERIFIER RELOAD /
+    // PERCPU CONTENTION; WITHOUT THIS, KNOB WRITES STOP SILENTLY. IT STARTS WITH
+    // THE LOOP: THE BPF's LOAD AND THE TOPOLOGY SOLVE ABOVE ARE NOT THE LOOP's TIME.
+    watchdog::spawn(&SHUTDOWN, Duration::from_secs(10));
 
-        let should_restart = if no_adaptive {
-            // BPF-ONLY MODE: SCHEDULER RUNS THE TOPOLOGY BASE KNOBS, NO RUST TUNING
-            // STILL PRINTS STATS SO BENCHMARKS GET TELEMETRY FOR BOTH PHASES
-            log_info!("PANDEMONIUM IS ACTIVE (BPF ONLY, CTRL+C TO EXIT)");
-            let mut prev = scheduler::PandemoniumStats::default();
-            while !SHUTDOWN.load(Ordering::Relaxed) && !sched.exited() {
-                watchdog::LOOP_HEARTBEAT.fetch_add(1, Ordering::Relaxed);
-                std::thread::sleep(Duration::from_secs(1));
+    let failed = if no_adaptive {
+        // BPF-ONLY MODE: SCHEDULER RUNS THE TOPOLOGY BASE KNOBS, NO RUST TUNING
+        log_info!("PANDEMONIUM IS ACTIVE (BPF ONLY, CTRL+C TO EXIT)");
+        while !SHUTDOWN.load(Ordering::Relaxed) && !sched.exited() {
+            watchdog::LOOP_HEARTBEAT.fetch_add(1, Ordering::Relaxed);
+            std::thread::sleep(Duration::from_secs(1));
 
-                // HOTPLUG: re-derive topology when the online set changes
-                // (BPF-only mode has no adaptive loop to carry the poll).
-                topology::CpuTopology::poll_hotplug(
-                    &mut sched,
-                    nr_cpus_display as usize,
-                    &mut last_online,
-                );
-
-                let stats = sched.read_stats();
-
-                let delta_d = stats.nr_dispatches.wrapping_sub(prev.nr_dispatches);
-                let delta_idle = stats.nr_idle_hits.wrapping_sub(prev.nr_idle_hits);
-                let delta_shared = stats.nr_shared.wrapping_sub(prev.nr_shared);
-                let delta_preempt = stats.nr_preempt.wrapping_sub(prev.nr_preempt);
-                let delta_keep = stats.nr_keep_running.wrapping_sub(prev.nr_keep_running);
-                let delta_parks = stats.nr_osc_park.wrapping_sub(prev.nr_osc_park);
-                let delta_wake_sum = stats.wake_lat_sum.wrapping_sub(prev.wake_lat_sum);
-                let delta_wake_samples = stats.wake_lat_samples.wrapping_sub(prev.wake_lat_samples);
-                let delta_hard = stats.nr_hard_kicks.wrapping_sub(prev.nr_hard_kicks);
-                let delta_soft = stats.nr_soft_kicks.wrapping_sub(prev.nr_soft_kicks);
-                let delta_steal = stats.nr_steal.wrapping_sub(prev.nr_steal);
-                let delta_enq_wake = stats.nr_enq_wakeup.wrapping_sub(prev.nr_enq_wakeup);
-                let delta_enq_requeue = stats.nr_enq_requeue.wrapping_sub(prev.nr_enq_requeue);
-                let wake_avg_us = if delta_wake_samples > 0 {
-                    delta_wake_sum / delta_wake_samples / 1000
-                } else {
-                    0
-                };
-
-                let d_idle_sum = stats.wake_lat_idle_sum.wrapping_sub(prev.wake_lat_idle_sum);
-                let d_idle_cnt = stats.wake_lat_idle_cnt.wrapping_sub(prev.wake_lat_idle_cnt);
-                let d_kick_sum = stats.wake_lat_kick_sum.wrapping_sub(prev.wake_lat_kick_sum);
-                let d_kick_cnt = stats.wake_lat_kick_cnt.wrapping_sub(prev.wake_lat_kick_cnt);
-                let lat_idle_us = if d_idle_cnt > 0 {
-                    d_idle_sum / d_idle_cnt / 1000
-                } else {
-                    0
-                };
-                let lat_kick_us = if d_kick_cnt > 0 {
-                    d_kick_sum / d_kick_cnt / 1000
-                } else {
-                    0
-                };
-                let delta_reenq = stats.nr_reenqueue.wrapping_sub(prev.nr_reenqueue);
-
-                // L2 CACHE AFFINITY DELTAS
-                let dl2_hb = stats.nr_l2_hit_batch.wrapping_sub(prev.nr_l2_hit_batch);
-                let dl2_mb = stats.nr_l2_miss_batch.wrapping_sub(prev.nr_l2_miss_batch);
-                let dl2_hi = stats
-                    .nr_l2_hit_interactive
-                    .wrapping_sub(prev.nr_l2_hit_interactive);
-                let dl2_mi = stats
-                    .nr_l2_miss_interactive
-                    .wrapping_sub(prev.nr_l2_miss_interactive);
-                let l2_pct_b = if dl2_hb + dl2_mb > 0 {
-                    dl2_hb * 100 / (dl2_hb + dl2_mb)
-                } else {
-                    0
-                };
-                let l2_pct_i = if dl2_hi + dl2_mi > 0 {
-                    dl2_hi * 100 / (dl2_hi + dl2_mi)
-                } else {
-                    0
-                };
-
-                let idle_pct = if delta_d > 0 {
-                    delta_idle * 100 / delta_d
-                } else {
-                    0
-                };
-
-                if verbose {
-                    println!(
-                        "d/s: {:<8} idle: {}% shared: {:<6} preempt: {:<4} keep: {:<4} kick: H={:<4} S={:<4} enq: W={:<4} R={:<4} wake: {}us lat_idle: {}us lat_kick: {}us reenq: {} l2: B={}% I={}% [BPF]",
-                        delta_d,
-                        idle_pct,
-                        delta_shared,
-                        delta_preempt,
-                        delta_keep,
-                        delta_hard,
-                        delta_soft,
-                        delta_enq_wake,
-                        delta_enq_requeue,
-                        wake_avg_us,
-                        lat_idle_us,
-                        lat_kick_us,
-                        delta_reenq,
-                        l2_pct_b,
-                        l2_pct_i,
-                    );
-                }
-
-                sched.log.snapshot(
-                    delta_d,
-                    delta_idle,
-                    delta_shared,
-                    delta_preempt,
-                    delta_keep,
-                    delta_parks,
-                    wake_avg_us,
-                    delta_hard,
-                    delta_soft,
-                    lat_idle_us,
-                    lat_kick_us,
-                    delta_steal,
-                );
-
-                prev = stats;
-            }
-
-            // KNOBS SUMMARY: CAPTURED BY TEST HARNESS FOR ARCHIVE
-            let knobs = sched.read_tuning_knobs();
-            let final_stats = sched.read_stats();
-            let l2_total_b = final_stats.nr_l2_hit_batch + final_stats.nr_l2_miss_batch;
-            let l2_total_i = final_stats.nr_l2_hit_interactive + final_stats.nr_l2_miss_interactive;
-            let l2_cum_b = if l2_total_b > 0 {
-                final_stats.nr_l2_hit_batch * 100 / l2_total_b
-            } else {
-                0
-            };
-            let l2_cum_i = if l2_total_i > 0 {
-                final_stats.nr_l2_hit_interactive * 100 / l2_total_i
-            } else {
-                0
-            };
-            // CROSS-DOMAIN SCATTER ATTRIBUTION (PER XDOM_* PATH), ON THE [KNOBS]
-            // LINE SO THE BENCH SUITE CAPTURES IT UNIFORMLY ACROSS BPF/ADAPTIVE
-            // (LETS THE SUITE COMPARE SCATTER BETWEEN MODES). scatter_pct IS THE
-            // PLACEMENT-SIDE FRACTION (idx 0..6).
-            let x = &final_stats.nr_cross_domain;
-            let x_scatter: u64 = x[0..6].iter().sum();
-            let x_scatter_pct = if final_stats.nr_dispatches > 0 {
-                x_scatter * 100 / final_stats.nr_dispatches
-            } else {
-                0
-            };
-            println!(
-                "[KNOBS] regime=BPF slice_ns={} batch_ns={} l2_hit=B:{}%/I:{}% cross_domain_scatter_pct={} cross_domain_sel_tight={} cross_domain_sel_sync={} cross_domain_sel_normal={} cross_domain_sel_dfl={} cross_domain_enq_t1={} cross_domain_enq_t2={} cross_domain_steal={} cross_domain_step5={} steal={} spill={} kick_declined={} dispatches={}",
-                knobs.slice_ns,
-                knobs.batch_slice_ns,
-                l2_cum_b,
-                l2_cum_i,
-                x_scatter_pct,
-                x[0],
-                x[1],
-                x[2],
-                x[3],
-                x[4],
-                x[5],
-                x[6],
-                x[7],
-                final_stats.nr_steal,
-                final_stats.nr_spill_kick_preempt,
-                final_stats.nr_kick_declined,
-                final_stats.nr_dispatches,
+            // HOTPLUG: re-derive topology when the online set changes
+            // (BPF-only mode has no adaptive loop to carry the poll).
+            topology::CpuTopology::poll_hotplug(
+                &mut sched,
+                nr_cpus_display as usize,
+                &mut last_online,
             );
+        }
 
-            sched.read_exit_info()
-        } else {
-            // ADAPTIVE MODE: BPF + SINGLE-THREAD MONITOR LOOP
-            log_info!("PANDEMONIUM IS ACTIVE (CTRL+C TO EXIT)");
-            adaptive::monitor_loop(&mut sched, &SHUTDOWN, verbose, nr_cpus_display)?
+        sched.read_exit_info()
+    } else {
+        // ADAPTIVE MODE: BPF + SINGLE-THREAD MONITOR LOOP
+        log_info!("PANDEMONIUM IS ACTIVE (CTRL+C TO EXIT)");
+        // THE LOOP SCALES ITS KNOBS BY THE CPUS THAT ARE ONLINE, ALL OF THEM
+        // WHERE THE KERNEL'S LIST COULD NOT BE READ.
+        let nr_online = match last_online.len() {
+            0 => nr_cpus_display,
+            n => n as u64,
         };
+        adaptive::monitor_loop(&mut sched, &SHUTDOWN, nr_online)?
+    };
 
-        log_info!("PANDEMONIUM IS SHUTTING DOWN");
+    log_info!("PANDEMONIUM IS SHUTTING DOWN");
 
-        if dump_log {
-            sched.log.dump();
-        }
-        sched.log.summary();
+    // THE BPF IS UNLOADED HERE, AHEAD OF THE LAST LINE AND OF THE EXIT.
+    drop(sched);
 
-        if !should_restart || SHUTDOWN.load(Ordering::Relaxed) {
-            break;
-        }
-
-        // RESET SHUTDOWN FOR RESTART
-        SHUTDOWN.store(false, Ordering::Relaxed);
-        log_info!("RESTARTING PANDEMONIUM...");
-        is_restart = true;
+    // THE KERNEL ENDED THE SCHEDULER ON AN ERROR: A FAILED EXIT, SO A SERVICE
+    // THAT RESTARTS ON FAILURE LOADS IT AGAIN.
+    if failed {
+        bail!("the kernel ended the scheduler on an error");
     }
 
     log_info!("Shutdown complete");
