@@ -404,6 +404,8 @@ s32 find_cpu_in(const struct cpumask *src_mask, struct cpu_ctx *cpuc_cur)
 			break;
 
 		cpu = cpu_order[i];
+		if (cpu >= LAVD_CPU_ID_MAX)
+			break;
 		if (bpf_cpumask_test_cpu(cpu, cast_mask(online_src_mask)))
 			return cpu;
 	};
@@ -462,6 +464,8 @@ static s32 find_cpu_for_ovrflw_extend(struct pick_ctx *ctx)
 		if (i >= LAVD_CPU_ID_MAX)
 			break;
 		cpu = cpu_order[i];
+		if (cpu >= LAVD_CPU_ID_MAX)
+			break;
 		/* Cheaper cpumask bit test first; LLC lookup is multi-load. */
 		if (!bpf_cpumask_test_cpu(cpu, cast_mask(online_src_mask)))
 			continue;

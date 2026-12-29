@@ -692,17 +692,19 @@ impl<'a> Scheduler<'a> {
         let cpus_perf = pco.cpus_perf.borrow();
         let cpus_ovflw = pco.cpus_ovflw.borrow();
         let pco_nr_primary = cpus_perf.len();
+        let rodata = skel.maps.rodata_data.as_mut().unwrap();
 
-        skel.maps.rodata_data.as_mut().unwrap().pco_bounds[i] = pco.perf_cap as u32;
-        skel.maps.rodata_data.as_mut().unwrap().pco_nr_primary[i] = pco_nr_primary as u16;
+        rodata.pco_bounds[i] = pco.perf_cap as u32;
+        rodata.pco_nr_primary[i] = pco_nr_primary as u16;
+        rodata.pco_table[i].fill(LAVD_CPU_ID_MAX as u16);
 
         for (j, &cpu_adx) in cpus_perf.iter().enumerate() {
-            skel.maps.rodata_data.as_mut().unwrap().pco_table[i][j] = cpu_adx as u16;
+            rodata.pco_table[i][j] = cpu_adx as u16;
         }
 
         for (j, &cpu_adx) in cpus_ovflw.iter().enumerate() {
             let k = j + pco_nr_primary;
-            skel.maps.rodata_data.as_mut().unwrap().pco_table[i][k] = cpu_adx as u16;
+            rodata.pco_table[i][k] = cpu_adx as u16;
         }
     }
 
