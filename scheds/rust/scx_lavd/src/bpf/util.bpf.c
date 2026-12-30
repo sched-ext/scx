@@ -45,6 +45,7 @@ const volatile bool	no_wake_sync;
 const volatile bool	no_slice_boost;
 const volatile bool	per_cpu_dsq;
 const volatile bool	enable_cpu_bw;
+const volatile u32	watchdog_timeout_ms; /* ops.timeout_ms, for cgroup_bw */
 const volatile bool	is_autopilot_on;
 const volatile u8	verbose;
 
