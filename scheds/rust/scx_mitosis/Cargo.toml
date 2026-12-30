@@ -18,6 +18,7 @@ libc = "0.2"
 inotify = "0.11"
 nix = { version = "0.32", features = ["event"] }
 regex = "1"
+scx_arena = { path = "../../../rust/scx_arena/scx_arena", version = "1.1.5" }
 scx_stats = { path = "../../../rust/scx_stats", version = "2.0.0" }
 scx_stats_derive = { path = "../../../rust/scx_stats/scx_stats_derive", version = "2.0.0" }
 scx_utils = { path = "../../../rust/scx_utils", version = "1.1.5" }
