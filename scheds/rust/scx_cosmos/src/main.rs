@@ -140,6 +140,20 @@ struct Opts {
     #[clap(long, default_value = "1000")]
     primary_overload_us: u64,
 
+    /// Allow tasks to leave the primary domain to avoid SMT contention.
+    ///
+    /// Tasks are normally contained in the primary domain (option -m) even if they have to share
+    /// SMT cores there. With this option enabled, a fully idle core outside the primary domain is
+    /// preferred over a CPU in the domain with a busy SMT sibling. Tasks return to the primary
+    /// domain when one of its cores is fully idle.
+    ///
+    /// This can improve throughput when the non-primary cores are faster than a shared primary
+    /// core, at the cost of using more cores.
+    ///
+    /// This option is ignored when no primary domain is defined or when SMT is disabled.
+    #[clap(long, action = clap::ArgAction::SetTrue)]
+    primary_smt_spill: bool,
+
     /// Hardware perf event to monitor (0x0 = disabled). Accepts hex (0xN) or symbolic names
     /// (e.g. cache-misses, LLC-load-misses, page-faults, branch-misses).
     #[clap(short = 'e', long, default_value = "0x0", value_parser = parse_perf_event)]
@@ -617,6 +631,9 @@ impl<'a> Scheduler<'a> {
 
         // Maximum shared DSQ backlog before spilling outside the primary domain.
         rodata.overload_thresh_ns = opts.primary_overload_us * 1000;
+
+        // Allow tasks to leave the primary domain for a fully idle core.
+        rodata.primary_smt_spill = opts.primary_smt_spill && smt_enabled;
 
         // Generate the list of available CPUs sorted by capacity in descending order.
         let mut cpus: Vec<_> = topo.all_cpus.values().collect();

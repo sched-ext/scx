@@ -63,6 +63,12 @@ private(COSMOS) struct bpf_cpumask __kptr *nonprimary_cpumask;
 const volatile bool primary_all = true;
 
 /*
+ * Allow tasks to leave the primary domain for a full-idle core, instead of
+ * sharing an SMT core in the domain.
+ */
+const volatile bool primary_smt_spill;
+
+/*
  * Enable flat iteration to find idle CPUs (fast but inaccurate).
  */
 const volatile bool flat_idle_scan = false;
@@ -980,6 +986,16 @@ static s32 pick_idle_cpu_flat(struct task_struct *p, s32 prev_cpu)
 			cpu = pick_idle_cpu_pref_smt(p, prev_cpu, is_prev_allowed, primary, smt);
 			if (cpu >= 0)
 				goto out;
+
+			/*
+			 * Try to pick a full-idle core outside the primary
+			 * domain before sharing a core in it.
+			 */
+			if (primary_smt_spill) {
+				cpu = pick_idle_cpu_pref_smt(p, prev_cpu, is_prev_allowed, NULL, smt);
+				if (cpu >= 0)
+					goto out;
+			}
 		}
 
 		/*
@@ -1099,6 +1115,26 @@ static s32 pick_idle_cpu(struct task_struct *p, s32 prev_cpu, s32 this_cpu,
 	 * first.
 	 */
 	if (!primary_all && mask && bpf_cpumask_intersects(p->cpus_ptr, mask)) {
+		/*
+		 * Try to pick a full-idle core, first in the primary domain
+		 * and then outside of it, before sharing a core in the
+		 * domain.
+		 *
+		 * A sync wakeup can return the waker's CPU even if its core
+		 * is not idle: allow this only in the primary domain.
+		 */
+		if (primary_smt_spill) {
+			cpu = scx_bpf_select_cpu_and(p, prev_cpu, wake_flags, mask,
+						     SCX_PICK_IDLE_CORE);
+			if (cpu >= 0)
+				return cpu;
+
+			cpu = scx_bpf_select_cpu_and(p, prev_cpu, wake_flags & ~SCX_WAKE_SYNC,
+						     p->cpus_ptr, SCX_PICK_IDLE_CORE);
+			if (cpu >= 0)
+				return cpu;
+		}
+
 		cpu = scx_bpf_select_cpu_and(p, prev_cpu, wake_flags, mask, 0);
 		if (cpu >= 0)
 			return cpu;
@@ -1511,6 +1547,73 @@ void BPF_STRUCT_OPS(cosmos_enqueue, struct task_struct *p, u64 enq_flags)
 }
 
 /*
+ * Return true if @idle has a CPU of the primary domain that @p can use,
+ * false otherwise.
+ */
+static bool has_idle_primary_cpu(const struct task_struct *p,
+				 const struct cpumask *idle,
+				 const struct cpumask *primary)
+{
+	s32 cpu;
+
+	if (!bpf_cpumask_intersects(idle, primary))
+		return false;
+
+	if (bpf_cpumask_subset(primary, p->cpus_ptr))
+		return true;
+
+	bpf_for(cpu, 0, nr_cpu_ids) {
+		if (bpf_cpumask_test_cpu(cpu, idle) &&
+		    bpf_cpumask_test_cpu(cpu, primary) &&
+		    bpf_cpumask_test_cpu(cpu, p->cpus_ptr))
+			return true;
+	}
+
+	return false;
+}
+
+/*
+ * Return true if a task that can use the primary domain can keep running on
+ * @cpu when @primary_smt_spill is enabled, false if it should migrate.
+ *
+ * This must match the order used by pick_idle_cpu(), otherwise the task
+ * gives up its CPU without finding a better one.
+ */
+static bool keep_running_smt_spill(const struct task_struct *p, s32 cpu,
+				   const struct cpumask *primary)
+{
+	const struct cpumask *idle = get_idle_cpumask(cpu);
+	const struct cpumask *smt = get_idle_smtmask(cpu);
+	s32 sibling = smt_sibling(cpu);
+	bool is_shared, keep = true;
+
+	/*
+	 * Cores without SMT have no valid sibling and are never shared.
+	 */
+	is_shared = sibling != cpu && sibling < nr_cpu_ids &&
+		    !bpf_cpumask_test_cpu(sibling, idle);
+
+	/*
+	 * Leave a shared core only for a full-idle one.
+	 */
+	if (is_shared && bpf_cpumask_intersects(smt, p->cpus_ptr))
+		keep = false;
+
+	/*
+	 * Outside the primary domain, return there only if the task doesn't
+	 * end up sharing a core, unless it is already sharing one.
+	 */
+	if (!bpf_cpumask_test_cpu(cpu, primary) &&
+	    has_idle_primary_cpu(p, is_shared ? idle : smt, primary))
+		keep = false;
+
+	scx_bpf_put_cpumask(smt);
+	scx_bpf_put_cpumask(idle);
+
+	return keep;
+}
+
+/*
  * Return true if the task can keep running on its current CPU from
  * ops.dispatch(), false if the task should migrate.
  */
@@ -1538,6 +1641,14 @@ static bool keep_running(const struct task_struct *p, s32 cpu)
 	primary = !primary_all ? cast_mask(primary_cpumask) : NULL;
 	if (!primary)
 		return !is_smt_contended(cpu);
+
+	/*
+	 * If the task can leave the primary domain to avoid SMT contention,
+	 * keep it running unless there is a better CPU for it.
+	 */
+	if (primary_smt_spill && bpf_cpumask_intersects(p->cpus_ptr, primary))
+		return bpf_cpumask_test_cpu(cpu, p->cpus_ptr) &&
+		       keep_running_smt_spill(p, cpu, primary);
 
 	/*
 	 * If the task is in the primary domain, it is contained there: an
