@@ -1283,11 +1283,15 @@ static void direct_dispatch_local(struct task_struct *p, s32 cpu)
  * tasks. Affinity-constrained and migration-disabled tasks can otherwise end
  * up waiting in a shared DSQ with no eligible CPU checking it, so always kick
  * their previous CPU.
+ *
+ * The same applies to the last runnable task of a CPU (%SCX_ENQ_LAST): the
+ * CPU goes idle right after the task is queued, and nothing else makes it
+ * check the shared DSQ.
  */
 static bool task_needs_shared_dsq_kick(struct task_struct *p, u64 enq_flags)
 {
 	return p->nr_cpus_allowed != nr_cpu_ids || is_migration_disabled(p) ||
-	       task_should_migrate(p, enq_flags);
+	       task_should_migrate(p, enq_flags) || (enq_flags & SCX_ENQ_LAST);
 }
 
 /*
