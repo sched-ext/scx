@@ -1544,8 +1544,9 @@ static bool keep_running(const struct task_struct *p, s32 cpu)
 	 * idle CPU outside of it doesn't help.
 	 */
 	if (bpf_cpumask_test_cpu(cpu, primary))
-		return bpf_cpumask_test_cpu(cpu, p->cpus_ptr) &&
-		       !is_smt_contended_in_domain(cpu, primary);
+		return !smt_enabled ||
+		       (bpf_cpumask_test_cpu(cpu, p->cpus_ptr) &&
+			!is_smt_contended_in_domain(cpu, primary));
 
 	/*
 	 * If the task is not in the primary domain, give it a chance to
