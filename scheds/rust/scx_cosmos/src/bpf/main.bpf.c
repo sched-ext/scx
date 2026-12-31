@@ -792,13 +792,16 @@ static inline const struct cpumask *get_idle_smtmask(s32 cpu)
  * Return true if the CPU is part of a fully busy SMT core, false
  * otherwise.
  *
+ * If @primary is set, only consider the idle CPUs in the primary domain,
+ * unless the domain is overloaded and tasks are allowed to leave it.
+ *
  * If SMT is disabled or SMT contention avoidance is disabled, always
  * return false (since there's no SMT contention or it's ignored).
  */
-static bool is_smt_contended(s32 cpu)
+static bool is_smt_contended_in_domain(s32 cpu, const struct cpumask *primary)
 {
 	const struct cpumask *idle_mask;
-	bool is_contended;
+	bool is_contended = false;
 
 	if (!smt_enabled)
 		return false;
@@ -808,11 +811,20 @@ static bool is_smt_contended(s32 cpu)
 	 * SMT cores available, consider the current CPU as contended.
 	 */
 	idle_mask = get_idle_cpumask(cpu);
-	is_contended = !bpf_cpumask_test_cpu(smt_sibling(cpu), idle_mask) &&
-		       !bpf_cpumask_empty(idle_mask);
+	if (!bpf_cpumask_test_cpu(smt_sibling(cpu), idle_mask)) {
+		if (primary && !is_primary_overloaded(cpu_node(cpu)))
+			is_contended = bpf_cpumask_intersects(idle_mask, primary);
+		else
+			is_contended = !bpf_cpumask_empty(idle_mask);
+	}
 	scx_bpf_put_cpumask(idle_mask);
 
 	return is_contended;
+}
+
+static bool is_smt_contended(s32 cpu)
+{
+	return is_smt_contended_in_domain(cpu, NULL);
 }
 
 /*
@@ -1504,7 +1516,7 @@ void BPF_STRUCT_OPS(cosmos_enqueue, struct task_struct *p, u64 enq_flags)
  */
 static bool keep_running(const struct task_struct *p, s32 cpu)
 {
-	const struct cpumask *mask = cast_mask(primary_cpumask);
+	const struct cpumask *primary;
 
 	/*
 	 * Do not keep running if the task doesn't need to run.
@@ -1523,18 +1535,27 @@ static bool keep_running(const struct task_struct *p, s32 cpu)
 	 * full-idle SMT cores available in the system, give it a chance to
 	 * migrate elsewhere.
 	 */
-	if (is_smt_contended(cpu))
-		return false;
+	primary = !primary_all ? cast_mask(primary_cpumask) : NULL;
+	if (!primary)
+		return !is_smt_contended(cpu);
+
+	/*
+	 * If the task is in the primary domain, it is contained there: an
+	 * idle CPU outside of it doesn't help.
+	 */
+	if (bpf_cpumask_test_cpu(cpu, primary))
+		return !smt_enabled ||
+		       (bpf_cpumask_test_cpu(cpu, p->cpus_ptr) &&
+			!is_smt_contended_in_domain(cpu, primary));
 
 	/*
 	 * If the task is not in the primary domain, give it a chance to
 	 * migrate.
 	 */
-	if (!is_primary_cpu(cpu) &&
-	    mask && bpf_cpumask_intersects(p->cpus_ptr, mask))
+	if (bpf_cpumask_intersects(p->cpus_ptr, primary))
 		return false;
 
-	return true;
+	return !is_smt_contended(cpu);
 }
 
 void BPF_STRUCT_OPS(cosmos_dispatch, s32 cpu, struct task_struct *prev)
