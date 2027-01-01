@@ -133,7 +133,9 @@ Two balancers move tasks toward idle CPUs, and neither compares loads:
 - **Active balancing at the tick:** a task that never sleeps is never placed
   again, so its CPU moves it when a better CPU is idle in the LLC. That is a
   whole idle core while an SMT sibling is busy, or an idle core of a better
-  rank on a hybrid CPU.
+  rank on a hybrid CPU. With `--balance-llcs` it also looks for a better rank
+  in the rest of the node, for machines whose fast and slow cores do not share
+  an LLC.
 
 When neither local work nor stealing selects another task, the previous
 runnable task keeps the CPU even if it is ahead of the virtual clock.
