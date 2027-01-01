@@ -106,6 +106,12 @@ struct Opts {
     #[clap(long)]
     no_asym_packing: bool,
 
+    /// Also move a CPU-bound task to an idle CPU of a better tier in another LLC of its node, for
+    /// machines whose fast and slow cores do not share an LLC. Has no effect where the CPUs do
+    /// not rank.
+    #[clap(long)]
+    balance_llcs: bool,
+
     /// Do not let a waking task with a shorter request and an earlier deadline take the CPU from
     /// the running task.
     #[clap(long)]
@@ -367,6 +373,7 @@ impl<'a> Scheduler<'a> {
         rodata.vtime_borrowing_ns = opts.vtime_borrowing_us * 1000;
         rodata.rotate_ns = opts.rotate_us * 1000;
         rodata.no_asym_packing = opts.no_asym_packing;
+        rodata.balance_llcs = opts.balance_llcs;
         rodata.no_preempt = opts.no_preempt;
         rodata.no_eligibility = opts.no_eligibility;
         rodata.no_vlag = opts.no_vlag;

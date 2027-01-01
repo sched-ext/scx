@@ -39,8 +39,9 @@
  * whole machine, see steal(). And an active balancer at the tick, for a task
  * that never sleeps and so is never placed again: its CPU moves it to a
  * whole idle core while its SMT sibling is busy, or to an idle CPU of a
- * better rank, in the LLC, see balance_target(). Neither balancer compares
- * loads, so nothing moves a task between two CPUs that both stay busy.
+ * better rank, in the LLC or, with --balance-llcs, in the node, see
+ * balance_target(). Neither balancer compares loads, so nothing moves a task
+ * between two CPUs that both stay busy.
  *
  * A task that moves keeps its lag: its virtual time is restated in the clock
  * of the CPU it moved to. A task that sleeps keeps it too: it wakes as far
@@ -102,6 +103,7 @@ const volatile u64 vtime_borrowing_ns = 20ULL * NSEC_PER_MSEC;
  */
 const volatile u64 rotate_ns;
 const volatile bool no_asym_packing;
+const volatile bool balance_llcs;
 const volatile bool no_preempt;
 const volatile bool no_eligibility;
 const volatile bool no_vlag;
@@ -1260,6 +1262,11 @@ static bool siblings_idle(s32 cpu, const struct cpumask *idle)
  * whole idle core while a sibling of @src is busy, or one of a better packing
  * tier where the CPUs rank, a whole core on SMT, so that a move never lands
  * beside a busy sibling. The best tier there is, the first of it.
+ *
+ * With @balance_llcs, a task on one of the best CPUs of its LLC also moves to
+ * an idle CPU of a better tier in the rest of the node. That is for machines
+ * whose fast and slow cores do not share an LLC, where the search above finds
+ * no better tier.
  */
 static __noinline s32 balance_target(const struct task_struct *p, s32 src)
 {
@@ -1277,7 +1284,7 @@ static __noinline s32 balance_target(const struct task_struct *p, s32 src)
 	shared = smt_enabled && !siblings_idle(src, idle) && llc_has_idle_cores(src);
 	best = llc_tier_of(src);
 	if (!shared && !(pack && tier_of(src) > best))
-		goto out;
+		goto beyond;
 
 	/* Any whole idle core is better than a shared one, else only a better tier is. */
 	rank = shared ? U32_MAX : tier_of(src);
@@ -1293,6 +1300,23 @@ static __noinline s32 balance_target(const struct task_struct *p, s32 src)
 		if (tier < rank && fits(p, cpu, smt_enabled, idle, smt)) {
 			found = cpu;
 			rank = tier;
+		}
+	}
+beyond:
+	if (found >= 0 || !balance_llcs || !pack || !tier_of(src))
+		goto out;
+
+	rank = tier_of(src);
+	base = node_base[idx(node_of(src))];
+	len = node_len[idx(node_of(src))];
+	bpf_for(i, 0, len) {
+		s32 cpu = node_cpus[idx(base + i)];
+
+		if (!rank)
+			break;
+		if (tier_of(cpu) < rank && fits(p, cpu, smt_enabled, idle, smt)) {
+			found = cpu;
+			rank = tier_of(cpu);
 		}
 	}
 out:
